@@ -24,7 +24,7 @@
   (:import (java.lang ProcessHandle)
            (java.io IOException)
            (java.nio.file Files InvalidPathException OpenOption Path StandardCopyOption StandardOpenOption)
-           (java.nio.channels FileChannel)
+           (java.nio.channels FileChannel OverlappingFileLockException)
            (java.security MessageDigest)
            (java.time Instant)
            (java.util UUID Properties)))
@@ -63,18 +63,24 @@
 (declare begin!)
 
 (def ^:dynamic *run-state* nil)
+(def ^:dynamic ^:private *calling-run* nil)
 (def ^:dynamic *run-observer* nil)
+
+(defn- same-run? [active state]
+  (and (:lease active)
+       (= (:run-id active) (:run-id state))
+       (identical? (:lease active) (:lease state))))
 
 ;; INTENT: AGENT-LEASE-014
 (defn- release! [state]
   (when-let [{:keys [lock channel released?]} (:lease state)]
     (when (compare-and-set! released? false true)
+      (swap! image/active #(when-not (same-run? % state) %))
       (try
         (when (.isValid ^java.nio.channels.FileLock lock) (.release ^java.nio.channels.FileLock lock))
         (finally
           (try (.close ^FileChannel channel)
-               (finally (.unlock image/run-lock)))))))
-  (when (= (:run-id state) (:run-id @image/active)) (reset! image/active nil)))
+               (finally (.unlock image/run-lock))))))))
 
 (defn- cleanup! [state]
   (when state
@@ -87,7 +93,8 @@
       (finally (release! state)))))
 
 (defn- guarded-run [f config]
-  (binding [*run-state* (atom (get-in config [:kaocha.watch/tracker ::pending-state]))]
+  (binding [*calling-run* (some-> *run-state* deref)
+            *run-state* (atom (get-in config [:kaocha.watch/tracker ::pending-state]))]
     (try (f config)
          (finally
            (try (cleanup! @*run-state*)
@@ -222,17 +229,34 @@
           :jvm-pid (.pid (ProcessHandle/current))
           :process-start (str (.get (.startInstant (.info (ProcessHandle/current)))))}))
 
+;; INTENT: LOOP-NESTED-PROBE-022
 (defn- reserve-lock! [dir]
-  (let [channel (FileChannel/open (.toPath (io/file dir "LOCK"))
-                                  (into-array StandardOpenOption [StandardOpenOption/CREATE StandardOpenOption/WRITE]))]
-    (try
-      (if-let [lock (.tryLock channel)]
-        (if (and (zero? (.getHoldCount image/run-lock)) (.tryLock image/run-lock))
+  (when-not (and (zero? (.getHoldCount image/run-lock)) (.tryLock image/run-lock))
+    (let [caller (or (some-> *run-state* deref) *calling-run*)
+          ;; A future retains its originating run's binding after that run finishes.
+          [active _] (swap-vals! image/active
+                                 (fn [state]
+                                   (if (same-run? state caller)
+                                     (update state :nested-probe-refusals (fnil inc 0))
+                                     state)))]
+      (throw (ex-info "Another invocation owns this JVM"
+                      {:reason (if active :nested-probe :protocol-error)}))))
+  (try
+    (let [channel (FileChannel/open (.toPath (io/file dir "LOCK"))
+                                    (into-array StandardOpenOption [StandardOpenOption/CREATE StandardOpenOption/WRITE]))]
+      (try
+        (if-let [lock (try (.tryLock channel)
+                           (catch OverlappingFileLockException e
+                             (throw (ex-info "This JVM already owns the receipt directory lock"
+                                             {:reason :protocol-error} e))))]
           {:channel channel :lock lock :released? (atom false)}
-          (do (.release lock) (.close channel)
-              (throw (ex-info "Another invocation owns this JVM" {:reason :protocol-error}))))
-        (do (.close channel) (throw (ex-info "Another run owns this image" {:reason :protocol-error}))))
-      (catch Exception e (.close channel) (throw e)))))
+          (throw (ex-info "Another run owns this image" {:reason :protocol-error})))
+        (catch Throwable t
+          (.close channel)
+          (throw t))))
+    (catch Throwable t
+      (.unlock image/run-lock)
+      (throw t))))
 
 (defn- begin! [config]
   (let [started (str (Instant/now))
@@ -548,6 +572,10 @@
         coverage (when (:events state) (coverage-data r))
         diagnostic (when (:events state) (agent/seal-diagnostics! state))
         identity (when (:events state) (image/finish-identity! state))
+        ;; Remove the active image and take the count in one step. Refusals
+        ;; race this transition, so they cannot land after the count is read.
+        [active] (when (:events state) (swap-vals! image/active (constantly nil)))
+        nested-probe-refusals (get active :nested-probe-refusals 0)
         receipt (cond-> {:run-id run-id :started started :finished (str (Instant/now))
                          :wall-ms (/ (- (System/nanoTime) nano) 1e6)
                          :trigger trigger :auto-followup? auto-followup?
@@ -571,6 +599,7 @@
                          (if auto-followup? (parent-evidence followup-of)
                              {:parent nil :parent-sha256 nil}))
                   git-sha (assoc :git-sha git-sha)
+                  (pos? nested-probe-refusals) (assoc :nested-probe-refusals nested-probe-refusals)
                   ;; INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
                   (seq (outside-scope-load-errors r))
                   (assoc :outside-scope-load-errors (outside-scope-load-errors r))

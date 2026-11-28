@@ -374,7 +374,10 @@ def render_failures(receipt):
     if counts:
         out.append('test-focus: %s -- %s tests, %s fail, %s error' % (
             receipt.get('status', '').upper(), counts.get('tests'), counts.get('fail'), counts.get('error')))
-    if receipt.get('error') and not failures:
+    # INTENT: LOOP-NESTED-PROBE-022
+    if receipt.get('stage') == 'nested-probe' and receipt.get('error'):
+        out.append(one_line(receipt['error'], 600))
+    elif receipt.get('error') and not failures:
         stage = ' at stage ' + receipt['stage'] if receipt.get('stage') else ''
         out.append('test-focus: %s%s: %s' % (receipt.get('status', '').upper(), stage,
                                               one_line(receipt['error'], 600)))
@@ -1168,10 +1171,15 @@ class Loop:
         # runner says whether the JVM is still usable (older runners do not: tainted).
         if receipt.get('reload-failure') and receipt.get('status') == 'pass':
             receipt['status'] = 'fail'
-        terminal = ((receipt.get('status') in ('pass', 'fail') and receipt.get('counts') is not None)
+        # INTENT: LOOP-NESTED-PROBE-022
+        # The outer run completed and released the lease. Only the verdict is unknown.
+        nested_probe = (receipt.get('status') == 'unknown' and receipt.get('stage') == 'nested-probe'
+                        and not receipt.get('reload-failure'))
+        terminal = (nested_probe
+                    or (receipt.get('status') in ('pass', 'fail') and receipt.get('counts') is not None)
                     or (receipt.get('status') == 'fail' and receipt.get('stage') == 'focus')
                     or reload_failure_is_terminal(receipt))
-        if before != after:
+        if before != after and not nested_probe:
             receipt['status'] = 'stale'
         if terminal:
             self.taint.unlink()
@@ -1220,7 +1228,8 @@ class Loop:
         always reloads the target test namespaces, so state held there starts fresh). Stops early when a run gives no
         terminal result or no per-test outcomes (a reload failure or a focus refusal).
         The top-level fields are those of the first run that did not pass (else the last
-        run); `repeat` carries the per-test tally and the verdict."""
+        run). A nested probe prevents the repeat from giving a verdict and takes precedence.
+        `repeat` carries the per-test tally and the verdict."""
         runs, outcomes, receipts = [], [], []
         first = loaded = None
         changed = False
@@ -1246,9 +1255,14 @@ class Loop:
             outcomes.append(timings)
         tally = repeat_tally(outcomes)
         statuses = [r['status'] for r in runs]
-        complete = len(outcomes) == n
+        last = receipts[-1]
+        nested_probe = terminal and last.get('status') == 'unknown' and last.get('stage') == 'nested-probe'
+        complete = not nested_probe and len(outcomes) == n
         verdict = repeat_verdict(tally, statuses) if complete else 'incomplete'
-        base = next((r for r in receipts if r.get('status') != 'pass'), receipts[-1])
+        if nested_probe:
+            base = last
+        else:
+            base = next((r for r in receipts if r.get('status') != 'pass'), last)
         receipt = dict(base)
         if complete:
             receipt['status'] = 'stale' if changed else ('pass' if verdict == 'stable-pass' else 'fail')

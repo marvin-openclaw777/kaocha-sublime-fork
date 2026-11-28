@@ -28,7 +28,8 @@
   Options are Kaocha config overrides, plus :suite (default :unit).
   ::allow-meta (a collection of metadata keywords) un-skips tests that tests.edn's
   :skip-meta would skip. Returns :events, :path, :exit, and :result or :error. Relay
-  only :events; :exit describes this run, not token-bound image acceptance."
+  only :events; :exit describes this run, not token-bound image acceptance.
+  A typed refusal also returns :reason."
   ([targets] (run targets {}))
   ([targets {:keys [suite] :or {suite :unit} :as options}]
    (let [observed (atom nil)]
@@ -58,4 +59,6 @@
              {:events (:events @observed) :path path :result result
               :exit (case outcome :pass 0 (:fail :error) 1 2)}))
          (catch Throwable t
-           {:events (:events @observed) :path nil :error t :exit 2}))))))
+           (let [reason (:reason (ex-data t))]
+             (cond-> {:events (:events @observed) :path nil :error t :exit 2}
+               reason (assoc :reason reason)))))))))

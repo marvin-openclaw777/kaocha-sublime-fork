@@ -683,6 +683,7 @@
                                            (:fail-on-leak opts) (assoc ::leak/fail-on-leak true)))
                        receipt (when (:path result) (edn/read-string (slurp (:path result))))
                        counts (:totals receipt)
+                       probe-error (some-> ^Throwable (:error result) .getMessage)
                        details (try (some-> (:result result) failure-details)
                                     (catch Throwable t
                                       {:failures [{:kind "error" :test "kaocha-sublime.runner/failure-details"
@@ -698,7 +699,15 @@
                                   :events (:events result) :counts counts
                                   :reload-targets (mapv str targets)
                                   :slowest (slowest (or timed []) slowest-n)
-                                  :error (some-> ^Throwable (:error result) .getMessage))
+                                  :error probe-error)
+                     ;; INTENT: LOOP-NESTED-PROBE-022
+                     (:nested-probe-refusals receipt)
+                     (assoc :nested-probe-refusals (:nested-probe-refusals receipt)
+                            :status "unknown" :stage "nested-probe" :exit 2
+                            :error (str "these tests start their own Kaocha run; only the cold gate gives a verdict: "
+                                        "clojure -J-Xms64m -J-Xmx512m -M:test"))
+                     (and (:nested-probe-refusals receipt) probe-error)
+                     (assoc :probe-error probe-error)
                      ;; INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
                      (outside-scope-load-errors receipt)
                      (assoc :outside-scope-load-errors (outside-scope-load-errors receipt))

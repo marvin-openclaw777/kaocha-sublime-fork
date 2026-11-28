@@ -1267,11 +1267,12 @@ class ReceiptLoadSlowestTest(ScriptedCheckTest):
     def invoke_check(self, answer, *args, loads=({'load_1m': 2.4, 'cpus': 8, 'per_core': 0.3},
                                                  {'load_1m': 2.6, 'cpus': 8, 'per_core': 0.33})):
         loads = list(loads)
+        answers = iter(answer if isinstance(answer, list) else [answer])
         err = io.StringIO()
         out = io.StringIO()
         with mock.patch.object(cli, 'load_per_core', lambda: loads.pop(0)), \
                 mock.patch.object(cli.Loop, 'load_session', lambda loop: (self.session, None)), \
-                mock.patch.object(cli.Loop, 'evaluate', lambda loop, s, e, budget=None: self.sent.append(e) or dict(answer)), \
+                mock.patch.object(cli.Loop, 'evaluate', lambda loop, s, e, budget=None: self.sent.append(e) or dict(next(answers))), \
                 redirect_stdout(out), redirect_stderr(err):
             code = cli.main(['--root', str(self.root), *args])
         return json.loads(out.getvalue().strip().splitlines()[-1]), code, err.getvalue()
@@ -1281,6 +1282,35 @@ class ReceiptLoadSlowestTest(ScriptedCheckTest):
         self.sent = []
         self.session = dict(record(self.root, os.getpid()), aliases=':test',
                             environment=cli.environment_fingerprint(self.root))
+
+    # INTENT-TEST: LOOP-NESTED-PROBE-022
+    def test_nested_probe_guidance_is_printed_once_and_the_jvm_stays_usable(self):
+        guidance = ('these tests start their own Kaocha run; only the cold gate gives a verdict: '
+                    'clojure -J-Xms64m -J-Xmx512m -M:test')
+        for failures in ([], [{'test': 'a.core-test/example', 'kind': 'fail', 'message': 'assertion failed'}]):
+            with self.subTest(failures=failures):
+                answer = run_receipt('unknown', timing('a.core-test/example', 'fail'),
+                                     stage='nested-probe', error=guidance, failures=failures,
+                                     **{'nested-probe-refusals': 1})
+                receipt, code, err = self.invoke_check(answer, 'check', 'a.core-test')
+                self.assertEqual(('unknown', 'nested-probe', 2), (receipt['status'], receipt['stage'], code))
+                self.assertEqual(1, receipt['nested-probe-refusals'])
+                self.assertEqual(1, receipt['counts']['fail'])
+                self.assertEqual(1, err.count(guidance))
+                self.assertIn(guidance, err.splitlines())
+                self.assertFalse((self.run_dir / 'tainted').exists())
+                following, code, _ = self.invoke_check(run_receipt('pass', timing('a.core-test/example')),
+                                                       'check', 'a.core-test')
+                self.assertEqual(('pass', 0), (following['status'], code))
+
+    # INTENT-TEST: LOOP-NESTED-PROBE-022
+    def test_nested_probe_in_the_final_repeat_iteration_exits_unknown(self):
+        passed = run_receipt('pass', timing('a.core-test/example'))
+        refused = dict(passed, status='unknown', stage='nested-probe', exit=2, **{'nested-probe-refusals': 1})
+        receipt, code, _ = self.invoke_check([passed, refused], '--repeat', '2', 'check', 'a.core-test')
+        self.assertEqual(('unknown', 'nested-probe', 2), (receipt['status'], receipt['stage'], code))
+        self.assertEqual(('incomplete', 2), (receipt['repeat']['verdict'], receipt['repeat']['runs']))
+        self.assertEqual(1, receipt['nested-probe-refusals'])
 
     # INTENT-TEST: LOOP-RECEIPT-LOAD-SLOWEST-006
     def test_a_check_receipt_records_load_at_start_and_end_and_the_slowest_tests(self):
@@ -1416,6 +1446,17 @@ class RepeatTest(ScriptedCheckTest):
         unknown = self.loop({'status': 'unknown', 'stage': 'probe'}).command('check', ['a.core-test'], {'repeat': 5})
         self.assertEqual(('unknown', 'incomplete'), (unknown['status'], unknown['repeat']['verdict']))
         self.assertTrue((self.run_dir / 'tainted').exists(), 'a non-terminal run still taints')
+
+    # INTENT-TEST: LOOP-NESTED-PROBE-022
+    def test_nested_probe_stops_repeat_with_unknown_even_after_an_assertion_failure(self):
+        failed = run_receipt('fail', timing(self.A, 'fail'))
+        nested = run_receipt('unknown', timing(self.A, 'fail'), stage='nested-probe',
+                             **{'nested-probe-refusals': 1})
+        receipt = self.loop(failed, nested).command('check', ['a.core-test'], {'repeat': 3})
+        self.assertEqual(('unknown', 'nested-probe', 'incomplete'),
+                         (receipt['status'], receipt['stage'], receipt['repeat']['verdict']))
+        self.assertEqual(2, len(self.sent))
+        self.assertFalse((self.run_dir / 'tainted').exists())
 
     # INTENT-TEST: LOOP-REPEAT-007
     def test_repeat_is_bounded(self):

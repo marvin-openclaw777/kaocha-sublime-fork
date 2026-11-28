@@ -334,4 +334,14 @@
            :test_a_different_generation_at_the_deadline_is_reported :test_an_exit_at_the_deadline_is_a_definite_failure
            :test_a_boot_timeout_escalates_and_reports_uncertain_cleanup :test_a_boot_timeout_survives_a_disappearing_group
            :test_unavailable_load_at_spawn_or_during_boot_gives_a_busy_budget]
-   :rationale "ks-9yd, reddit-scraper-fulcro, 2026-10-31: two warm JVMs exceeded 90 seconds to start while their machine was heavily loaded and swapping."}]}
+   :rationale "ks-9yd, reddit-scraper-fulcro, 2026-10-31: two warm JVMs exceeded 90 seconds to start while their machine was heavily loaded and swapping."}
+  {:id :LOOP-NESTED-PROBE-022 :status :active
+   :ears "When an invocation cannot take the JVM run lock while an image is active, it shall refuse admission with reason nested-probe. A refusal originating in that active run shall increment its nested-probe-refusals count. When that count is positive, the run receipt shall include it and a warm check shall report unknown at stage nested-probe, with exit 2 and a message naming the cold gate, while retaining the counts. The CLI shall print the cold gate guidance on stderr and leave the completed run's JVM usable."
+   :misreadings ["A nested probe can reload or run tests under the outer lease." "The outer failed assertion counts are a warm verdict." "A future from a completed run can charge a later run for its refusal."]
+   :boundaries ["Probe inside a probe, including the same receipt directory" "Kaocha API call under an active run" "Contention without an active image retains protocol-error" "A normal probe can run after the refusal" "Late future from a previous run" "An invocation from a raw thread without conveyed run context is refused while the image is active, with no attribution to that run" "A refusal during finalization counts up to the atomic removal of the active run"]
+   :tests [:a-probe-inside-a-probe-is-refused-as-nested :warm-check-projects-nested-probe-refusals :contention-without-an-active-image-is-a-protocol-error :a-late-probe-does-not-count-against-a-different-run
+           :test_nested_probe_guidance_is_printed_once_and_the_jvm_stays_usable
+           :test_nested_probe_stops_repeat_with_unknown_even_after_an_assertion_failure
+           :test_nested_probe_in_the_final_repeat_iteration_exits_unknown
+           :emergency-cleanup-releases-only-the-matching-lease :nested-refusal-during-finalization-is-counted]
+   :rationale "ks-56q: a nested admission refusal has no events file. It needs a typed reason and a warm check verdict that directs callers to the cold gate."}]}

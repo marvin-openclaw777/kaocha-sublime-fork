@@ -169,5 +169,4 @@
            (merge after {:generation (:generation state)
                          :filemap (:filemap @(:attestation state))
                          :trusted? (boolean (and exact? (not (:load-error? @(:attestation state)))))}))
-    (reset! active nil)
     (if exact? :exact :unknown)))
