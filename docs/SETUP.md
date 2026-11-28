@@ -230,8 +230,8 @@ $KS/bin/test-focus --root server2 --aliases :run-tests:dev:test \
   the cold gate. Repair is off by default. A definition that was removed and that nothing
   maps is only a warning line: `test-focus: unmapped 1 definition(s) the files no longer
   have: ...`.
-- stdout is exactly one JSON receipt. Exit code: `0` pass, `1` fail/stale/tainted,
-  `2` unknown.
+- stdout is exactly one JSON receipt. Exit code: `0` pass, `1` fail/stale/tainted, or
+  failed (the warm JVM did not start), `2` unknown.
 - A failing receipt carries `failures`: one entry per failing or erroring assertion, in
   run order, at most 10 (the rest are counted in `failures-omitted`). Blank fields are
   left out:
@@ -406,12 +406,18 @@ Every command prints one `dev-loop.v1` JSON receipt and also writes it to
 | `tainted` | A check did not reach a terminal result; the JVM may be half-loaded. | `sublime-loop down`, then `warm-jvm` (or just run `test-focus`). |
 | `stopped` | `down` worked, or a stale session record was archived. | — |
 | `unverified` | The JVM process is alive and owns its port, but no nREPL answer arrived in time (machine under load). Not ready, not gone. | Retry later. `evidence` has the pid, port, attempts and load. To replace it: `down`, then `up`. |
-| `unknown` | The loop itself failed (no JVM, lock timeout, startup failure). | Read `error`. |
+| `failed` | `stage: boot`: the launcher exited before the JVM started (`cause`: `classpath`, `killed` or `exited`). Certain, not a guess. | Read `error_detail` (also on stderr) and `error_context`; the whole log is `boot_log`. Fix the cause; do not retry blindly. |
+| `unknown` | The loop itself failed and could not tell why (lock timeout, startup past 90 seconds, an unexpected error). | Read `error`. |
 
 Useful fields in a check receipt: `counts` (tests, assertions, pass, fail, error,
 skipped-by-focus), `failures` and `failures-omitted` (see section 7), `wall_s` (time for
 this check), `reload-targets` (namespaces reloaded), `path` (Kaocha run receipt, EDN),
-`checks` (the targets you named), `unmapped` (vars the reload removed because their file no
+`checks` (the targets you named), `not-loaded-namespaces` (test namespaces you did not
+name: a focused check never loads them, so another seat's broken file cannot block yours;
+the cold gate still does), `outside-scope-load-errors` (unnamed test files whose `ns` form
+cannot be read: skipped and named, with a stderr line; the cold suite will fail on them),
+`runner` (`commit`, `dirty` for any uncommitted change in the kaocha-sublime checkout,
+`dirty_code` for changes under `bin/`, `src/`, `deps.edn` or `tests.edn` only), `unmapped` (vars the reload removed because their file no
 longer defines them; section 7), `stale` (below), `leaks` / `leak-count` / `leaks-omitted` /
 `leaks-allowed` (tests that returned with background work still running: each `test`,
 `pools` `{"send-off": {"submitted", "in-flight"}}`, `threads` and `new-threads` with `name`,
@@ -470,7 +476,8 @@ most 3 attempts.
   `session.json` to `session.stale-<pid>-<UTC>.json` and reports `stale_record`.
   `up` then starts fresh. A process that is not proven to be this loop's JVM is never
   signalled.
-- **`startup failed` / `startup exceeded 90 seconds`** — read `<root>/.dev-loop/boot.log`.
+- **`status: failed` (stage boot) / `startup exceeded 90 seconds`** — the receipt's
+  `error_detail` names the line that matters; the whole log is `<root>/.dev-loop/boot.log`.
   Common causes: an alias that does not exist, a dep that does not resolve (check with
   `clojure -Spath -M<aliases>` in the root), a `:local/root` that does not exist in this
   checkout, or a slow first deps download (run `clojure -P -M<aliases>` once, then retry).
@@ -510,7 +517,7 @@ When a coordinating session (the "main loop") hands test-backed work to agents, 
 4. **`UNVERIFIED` is not permission to restart.** Wait and rerun `test-focus`.
 5. **No dependency, path or alias change mid-batch.** Such a change correctly forces a COLD START. An agent that needs one stops and reports it; the coordinator makes the change before the next batch.
 6. **Never upgrade kaocha-sublime itself while agents are running.** The fingerprint covers the runner, so a runner change restarts every warm JVM on the machine that uses it on its next check, in every repo. Pull upgrades between batches, and tell other active seats on the same machine.
-7. **`startup exceeded 90 seconds` or any `unknown` status:** read `<root>/.dev-loop/boot.log`, report it, and stop testing.
+7. **`status: failed` at stage boot, `startup exceeded 90 seconds`, or any `unknown` status:** report the receipt's `error_detail` (or `<root>/.dev-loop/boot.log`), and stop testing.
 8. **Every agent reports each COLD START with its receipt `error` text** (`grep -h '"error"' <root>/.dev-loop/result-*.json | sort | uniq -c`). The agent's budget is zero; the coordinator's is one per root.
 9. **Per-var focus (`ns/var`) while iterating;** name the namespaces for the final check. The full-suite gate belongs to the coordinator (sequential, in the background) or CI, never to an agent.
 10. **The coordinator runs `sublime-loop down` at the end** and confirms the PID is gone.

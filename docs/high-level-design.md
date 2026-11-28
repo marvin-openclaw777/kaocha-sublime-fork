@@ -44,6 +44,7 @@ Ordered: when two conflict, the higher one wins.
 - **Never a false green.** When the loop cannot prove a verdict (stale code, failed reload, unresponsive JVM), it reports `fail` or `unverified` with its evidence, never `pass`, and never a guess.
 - **Warm is the inner loop, cold is the gate.** Prefer fast warm checks for iteration, and keep one cold run as the final word before a commit.
 - **Additive output.** Receipts and the JSON line are read by other programs and agents; new information goes into new fields, and existing fields keep their names and meanings.
+- **Kaocha's way first.** Solve our problems (several agents, one warm JVM per root) with Kaocha's own mechanisms (config, plugins, hooks, focus and skip) before anything of our own. Choose the behavior a Kaocha user would expect, and never manipulate JVM loading or the classpath to get a result. (Gene, 2026-11-28: "closest and most consistent to kaocha norms, best to solve our own unique problems, principle of least surprise, don't do crazy JVM classpath stuff".)
 
 ## System Design
 

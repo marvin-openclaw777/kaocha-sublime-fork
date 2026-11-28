@@ -32,7 +32,7 @@
 # A test that returns while background work it started is still running is reported in "leaks"
 # (and a LEAKS block on stderr); a failing test that started while it ran carries
 # "contaminated-by". --fail-on-leak makes each leak one failure of the leaking test.
-# Exit code is the check's: 0 pass, 1 fail/stale/tainted, 2 unknown.
+# Exit code is the check's: 0 pass, 1 fail/stale/tainted (or failed: the warm JVM did not start), 2 unknown.
 # Pass the same --root/--aliases you gave warm-jvm. Docs: docs/SETUP.md in this library.
 set -euo pipefail
 # INTENT: LOOP-USAGE-015
@@ -99,7 +99,20 @@ up() {
   r="$("$LOOP" ${flags[@]+"${flags[@]}"} up)" || rc=$?
   if [ "$rc" -eq 0 ]; then printf '%s\n' "$r" >&2; return 0; fi
   case "$r" in *'"status": "unverified"'*) unverified "$r" ;; esac
-  echo "test-focus: the warm JVM did not start; see the receipt" >&2
+  # INTENT: LOOP-BOOT-FAILED-019
+  # The cause on stderr, so the reader need not open boot.log. A receipt this cannot read
+  # still gets the plain line; the receipt and exit code below never depend on it.
+  printf '%s' "$r" | python3 -c '
+import json, sys
+try:
+    r = json.loads(sys.stdin.read().strip().splitlines()[-1])
+except (ValueError, IndexError):
+    r = None
+if isinstance(r, dict) and r.get("error_detail"):
+    print("test-focus: the warm JVM did not start (%s): %s" % (r.get("cause"), r["error_detail"]), file=sys.stderr)
+else:
+    print("test-focus: the warm JVM did not start; see the receipt", file=sys.stderr)
+' || echo "test-focus: the warm JVM did not start; see the receipt" >&2
   printf '%s\n' "$r"; exit "$rc"
 }
 down() { "$LOOP" ${flags[@]+"${flags[@]}"} down >&2 || true; }

@@ -474,6 +474,21 @@ def render_stale(receipt):
     return '\n'.join(out) + '\n' if out else ''
 
 
+# INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
+def render_outside_scope(receipt):
+    """One line per test namespace the probe skipped because it failed to load and was not
+    requested: the verdict is the requested tests' own; the cold suite will still fail."""
+    out = []
+    for e in receipt.get('outside-scope-load-errors') or []:
+        where = e.get('file') or '?'
+        if e.get('line'):
+            where += ':%s' % e['line']
+        out.append('test-focus: skipped %s (%s), not requested: it failed to load: %s; '
+                   'the cold suite will fail on it' % (e.get('namespace') or 'unreadable ns form', where,
+                                                       e.get('message')))
+    return '\n'.join(out) + '\n' if out else ''
+
+
 # INTENT: LOOP-LEAK-REPORT-009
 def render_leaks(receipt):
     """On any check (pass or fail) with leaks: each test that returned while its background
@@ -500,7 +515,7 @@ def render_check(receipt):
     """The whole stderr block of a check: load line, perf timings, repeat tally, stale image,
     leaks, failures."""
     return (render_load_line(receipt) + render_perf(receipt) + render_repeat(receipt) + render_stale(receipt)
-            + render_leaks(receipt) + render_failures(receipt))
+            + render_leaks(receipt) + render_outside_scope(receipt) + render_failures(receipt))
 
 
 # INTENT: LOOP-REPEAT-007
@@ -678,6 +693,22 @@ def runner_git_facts():
     return facts
 
 
+# INTENT: LOOP-DIRTY-CODE-020
+# What the runner executes. Read from the one porcelain listing (no second git call).
+RUNNER_CODE_PATHS = ('bin/', 'src/', 'deps.edn', 'tests.edn')
+
+
+def code_dirty(porcelain):
+    """True when a `git status --porcelain` line names a path the runner executes, either side
+    of a rename. Other changes (bd bookkeeping under .beads, docs, logs) set only dirty."""
+    for line in porcelain.splitlines():
+        for path in line[3:].split(' -> '):
+            path = path.strip().strip('"')
+            if any(path == c or (c.endswith('/') and path.startswith(c)) for c in RUNNER_CODE_PATHS):
+                return True
+    return False
+
+
 # INTENT: LOOP-RUNNER-VERSION-017
 def runner_version(jvm_commit=None):
     """The commit the bin scripts ran from, whether that checkout is dirty, and the commit
@@ -686,6 +717,7 @@ def runner_version(jvm_commit=None):
     facts = runner_git_facts()
     commit, status = facts['commit'], facts['status']
     return {'commit': commit, 'dirty': None if status is None else bool(status),
+            'dirty_code': None if status is None else code_dirty(status),
             'jvm_commit': jvm_commit,
             'drift': bool(commit and jvm_commit and commit != jvm_commit)}
 
@@ -728,6 +760,63 @@ class NoReceipt(RuntimeError):
     def __init__(self, message, response_path=None, request_id=None):
         super().__init__(message)
         self.response_path, self.request_id = response_path, request_id
+
+
+# INTENT: LOOP-BOOT-FAILED-019
+BOOT_LOG_LIMIT = 1 << 20            # read at most this much of boot.log
+BOOT_DETAIL_LIMIT = 500
+BOOT_WARNING = re.compile(r'(?i)^(warn(ing)?\b|reflection warning)')
+BOOT_ERROR_WORD = re.compile(r'(?i)\b(error|exception)\b')
+BOOT_ERROR_CLASS = re.compile(r'[a-z](Error|Exception)\b')   # java.lang.OutOfMemoryError
+BOOT_CLOJURE_HEADER = re.compile(r'^(Execution|Syntax) error\b')
+BOOT_NO_JVM = 'Error: Could not create the Java Virtual Machine'
+
+
+def boot_failure_facts(lines, exit_code):
+    """(detail, context, cause) from boot.log's nonblank lines. detail is the first line
+    that names an error (warnings never), joined with the line that carries the cause when
+    the match is a header: a Clojure 'Execution/Syntax error' header's next line, the JVM's
+    generic 'could not create' line's previous one. With no such line, the last line."""
+    def names_error(line):
+        return not BOOT_WARNING.match(line) and bool(BOOT_ERROR_WORD.search(line) or BOOT_ERROR_CLASS.search(line))
+    at = next((i for i, line in enumerate(lines) if names_error(line)), None)
+    if at is None:
+        detail = lines[-1] if lines else ''
+        context = lines[-5:]
+    else:
+        detail = lines[at]
+        if BOOT_CLOJURE_HEADER.match(detail) and at + 1 < len(lines):
+            detail += ' | ' + lines[at + 1]
+        elif detail.startswith(BOOT_NO_JVM) and at > 0:
+            detail = lines[at - 1] + ' | ' + detail
+        context = lines[max(0, at - 1):at + 3]
+    if exit_code is not None and exit_code < 0:
+        cause = 'killed'
+    elif any(line.lower().startswith('error building classpath') for line in lines):
+        cause = 'classpath'
+    else:
+        cause = 'exited'
+    def bound(line):
+        return line if len(line) <= BOOT_DETAIL_LIMIT else line[:BOOT_DETAIL_LIMIT - 3] + '...'
+    return bound(detail), [bound(line) for line in context[:5]], cause
+
+
+class BootFailed(RuntimeError):
+    """The launcher exited before the JVM recorded a session: a certain failure, with its
+    cause. cause is classpath (the CLI could not build it), killed (a signal), or exited."""
+
+    def __init__(self, log_path, exit_code):
+        try:
+            with open(log_path, 'r', errors='replace') as log:
+                text = log.read(BOOT_LOG_LIMIT)
+        except OSError:
+            text = ''
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        self.detail, self.context, self.cause = boot_failure_facts(lines, exit_code)
+        self.exit_code = exit_code
+        self.log_path = str(log_path)
+        super().__init__('startup failed (' + self.cause + '): ' + (self.detail or 'no output') +
+                         '; see ' + self.log_path)
 
 
 class Unverified(RuntimeError):
@@ -955,7 +1044,11 @@ class Loop:
                 self.attest(session, spawned=True)
                 return session, stale
             if process.poll() is not None:
-                raise RuntimeError('startup failed; see ' + str(self.run / 'boot.log'))
+                # The session can be published between the check above and this exit:
+                # look once more before calling the boot failed.
+                if self.session_path.exists():
+                    continue
+                raise BootFailed(self.run / 'boot.log', process.returncode)
             time.sleep(.1)
         # This process group was created and is owned by this exact invocation.
         os.killpg(process.pid, signal.SIGTERM)
@@ -1190,6 +1283,10 @@ def main(argv=None):
             receipt = {'status': 'unverified', 'error': str(exc), 'evidence': exc.evidence,
                        'pid': exc.evidence.get('pid'), 'port': exc.evidence.get('port'),
                        'generation': exc.evidence.get('generation')}
+        except BootFailed as exc:
+            receipt = {'status': 'failed', 'stage': 'boot', 'cause': exc.cause, 'error': str(exc),
+                       'error_detail': exc.detail, 'error_context': exc.context, 'boot_exit': exc.exit_code,
+                       'boot_log': exc.log_path}
         except Exception as exc:
             receipt = {'status': 'unknown', 'error': str(exc)}
             if isinstance(exc, NoReceipt) and getattr(exc, 'run_budget', None) is not None:

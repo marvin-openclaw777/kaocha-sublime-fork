@@ -2,6 +2,7 @@
   "Atomic per-run EDN receipts for Kaocha 1.91.1392."
   (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
+            [clojure.main :as main]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
             [kaocha.api :as api]
@@ -417,6 +418,96 @@
      :unexecuted-tests (- (count leaves) (count executed) (count pending)
                           (count declared-skips) (count focus-skips))}))
 
+;; INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
+;; Kaocha loads every discovered test namespace before focus applies, and one that
+;; fails to load fails the whole suite. Inside a probe, a namespace the caller did not
+;; request is outside the verdict: Kaocha's own skip is set on it before load, so it is
+;; never required; an unreadable ns form, which discovery already found, is named.
+;; Every field comes from structured data (the ns symbol, the test paths, ex-triage,
+;; Kaocha's ::load-error-file), never from parsing a message.
+(defn- ns-file
+  "The canonical source file of `ns-sym`: under one of the suites' test paths, else
+  the classpath resource, else nil."
+  [suites ns-sym]
+  (let [base (-> (name ns-sym) (str/replace "-" "_") (str/replace "." "/"))
+        rels (map #(str base %) [".clj" ".cljc"])]
+    (or (some (fn [path] (some #(let [f (io/file path %)] (when (.isFile f) (candidate/canonical f))) rels))
+              (mapcat :kaocha/test-paths suites))
+        (some #(when-let [url (io/resource %)]
+                 (when (= "file" (.getProtocol url)) (candidate/canonical (io/file (.toURI url)))))
+              rels))))
+
+(defn- load-error-entry [ns-sym file ^Throwable t]
+  ;; The line only from an exception's own data (a CompilerException's
+  ;; :clojure.error/line, a reader exception's :line): ex-triage falls back to the top
+  ;; stack frame, which is a line of the reader or compiler, not of the file.
+  (let [triage (try (main/ex-triage (Throwable->map t)) (catch Throwable _ {}))
+        line (some #(let [d (ex-data %)] (or (:clojure.error/line d) (:line d)))
+                   (take-while some? (iterate #(.getCause ^Throwable %) t)))]
+    (cond-> {:message (str (or (:clojure.error/cause triage) (.getMessage t) (.getName (class t))))}
+      ns-sym (assoc :namespace (str ns-sym))
+      file (assoc :file (str file))
+      (and (integer? line) (pos? line)) (assoc :line line))))
+
+(defn- outside-request? [config ns-sym]
+  (when-let [requested (::probe-namespaces config)]
+    (not (contains? (set requested) ns-sym))))
+
+(defn- unrequested-ns-testable
+  "The one choice for an unrequested test namespace inside a probe: Kaocha's own skip,
+  set before load, so the namespace is never required (HLD tenet \"Kaocha's way
+  first\"). It stays in the discovery tree, so closure keeps its basis; its vars are
+  never discovered, so they are not in skipped-by-focus, and not-loaded-namespaces
+  counts it instead. Never requiring it keeps another seat's half-edited file out of
+  this JVM."
+  [testable _config]
+  (assoc testable :kaocha.testable/skip true ::not-loaded true))
+
+(defn- tolerate-outside-scope
+  "pre-load-test: inside a probe, hand each unrequested test namespace to
+  `unrequested-ns-testable` (skip before load). A requested namespace loads exactly as
+  before."
+  [testable config]
+  (let [ns-sym (:kaocha.ns/name testable)]
+    (if (and (= :kaocha.type/ns (:kaocha.testable/type testable)) (symbol? ns-sym)
+             (not (:kaocha.testable/load-error testable))
+             (outside-request? config ns-sym))
+      (unrequested-ns-testable testable config)
+      testable)))
+
+(defn- skip-unreadable-outside-scope
+  "post-load: an ns form Kaocha could not read becomes a load-error testable before any
+  hook sees it. Inside a probe, one whose file is not a requested namespace's file is
+  skipped and recorded instead of failing the plan."
+  [plan]
+  (if-let [requested (::probe-namespaces plan)]
+    (let [suites (:kaocha.test-plan/tests plan)
+          requested-files (set (keep #(ns-file suites %) requested))
+          convert (fn [t]
+                    (let [file (:kaocha.testable/load-error-file t)
+                          file (when file (candidate/canonical file))]
+                      (if (and (= :kaocha.type/ns (:kaocha.testable/type t))
+                               (:kaocha.testable/load-error t) file
+                               (not (contains? requested-files file)))
+                        (-> t
+                            (dissoc :kaocha.testable/load-error :kaocha.testable/load-error-file
+                                    :kaocha.testable/load-error-line :kaocha.testable/load-error-message)
+                            (assoc :kaocha.testable/skip true
+                                   ::outside-scope-load-error
+                                   (load-error-entry nil file (:kaocha.testable/load-error t))))
+                        t)))]
+      (assoc plan :kaocha.test-plan/tests
+             (mapv #(cond-> % (contains? % :kaocha.test-plan/tests)
+                      (update :kaocha.test-plan/tests (partial mapv convert)))
+                   suites)))
+    plan))
+
+(defn- outside-scope-load-errors [r]
+  (vec (keep ::outside-scope-load-error (tree-seq #(seq (children %)) children r))))
+
+(defn- not-loaded-namespaces [r]
+  (count (filter ::not-loaded (tree-seq #(seq (children %)) children r))))
+
 ;; INTENT: AGENT-PARENT-OUTCOME-019
 (defn- parent-evidence [path]
   ;; Bind the identity, digest and verdict to one read of the committed parent.
@@ -465,6 +556,11 @@
                          (if auto-followup? (parent-evidence followup-of)
                              {:parent nil :parent-sha256 nil}))
                   git-sha (assoc :git-sha git-sha)
+                  ;; INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
+                  (seq (outside-scope-load-errors r))
+                  (assoc :outside-scope-load-errors (outside-scope-load-errors r))
+                  (pos? (not-loaded-namespaces r))
+                  (assoc :not-loaded-namespaces (not-loaded-namespaces r))
                   (and auto-followup? followup-of) (assoc :followup-of followup-of)
                   (:kaocha.plugin.affected/selection r)
                   (assoc :affected (:kaocha.plugin.affected/selection r))
@@ -552,6 +648,9 @@
                (when (and (not (:events state)) (= :summary (:type event)) @(:committed? state))
                  (println)
                  (println "RUN-RECEIPT" (str (:path state))) (flush))))))
+  ;; INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
+  (pre-load-test [testable config] (tolerate-outside-scope testable config))
+  (post-load [plan] (skip-unreadable-outside-scope plan))
   (pre-run [plan]
     (when-let [state (when (:events (::state plan)) (::state plan))]
       (candidate/atomic-edn! (:tmp state)

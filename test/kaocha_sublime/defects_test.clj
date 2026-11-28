@@ -287,13 +287,17 @@
 
 ;; INTENT-TEST: AGENT-REQUESTED-SCOPE-020
 ;; INTENT-TEST: AGENT-CLOSURE-BASIS-022
+;; INTENT-TEST: AGENT-OUTSIDE-SCOPE-LOAD-023
 (deftest probe-scope-separates-focus-from-declared-skips
   (let [dir (temp-dir) cfg (skip-fixture dir)
         root (str dir "/test")]
     (spit (str root "/other_scope_test.clj")
           "(ns other-scope-test (:require [clojure.test :refer [deftest is]]))\n(deftest outside (is true))\n")
-    (doseq [[targets tests focused] [['[declared-gate-test] 2 1]
-                                     ['[declared-gate-test/green] 1 2]]]
+    ;; AGENT-OUTSIDE-SCOPE-LOAD-023: other-scope-test is skipped before load, so its var is
+    ;; never discovered and is not counted in skipped-by-focus (was 1 and 2); the namespace
+    ;; stays in closure and is counted in not-loaded-namespaces.
+    (doseq [[targets tests focused] [['[declared-gate-test] 2 0]
+                                     ['[declared-gate-test/green] 1 1]]]
       (let [answer (probe-run targets cfg) r (candidate/read-edn (:path answer))
             done (second (last (records (:events answer))))]
         (is (= 0 (:exit answer)))
@@ -305,6 +309,7 @@
         (is (= focused (:skipped_by_focus done)))
         (is (= focused (get-in r [:totals :skipped-by-focus])))
         (is (= {:selected 1 :total 2} (:closure r)))
+        (is (= 1 (:not-loaded-namespaces r)))
         (is (= :discovered-namespaces-v1 (:closure-basis r)))
         (is (= "discovered-namespaces-v1" (:closure_basis done)))
         (is (= (if (= tests 1) ["declared-gate-test"] []) (:partial-namespaces r))
@@ -404,3 +409,79 @@
       (is (= 0 (get-in r [:totals :skipped])))
       (is (= 0 (get-in r [:totals :skipped-by-focus])))
       (is (= 1 (:unexecuted-tests r))))))
+
+(def ^:private wanted-source
+  "(ns wanted-test (:require [clojure.test :refer [deftest is]]))\n(deftest x (is true))\n")
+
+(defn- outside-scope-fixture
+  "skip-fixture plus a requested wanted_test.clj and an unrequested sibling `file`
+  holding `source`."
+  [dir file source]
+  (let [cfg (skip-fixture dir) root (str dir "/test")]
+    (spit (str root "/wanted_test.clj") wanted-source)
+    (spit (str root "/" file) source)
+    cfg))
+
+(defonce side-effects (atom 0))
+
+(defn- probe-receipt [targets cfg]
+  (let [answer (probe-run targets cfg)]
+    [answer (some-> (:path answer) candidate/read-edn)]))
+
+;; INTENT-TEST: AGENT-OUTSIDE-SCOPE-LOAD-023
+(deftest a-broken-test-namespace-outside-the-request-does-not-block-the-probe
+  (let [dir (temp-dir)
+        cfg (outside-scope-fixture dir "broken_test.clj" "(ns broken-test (:require [no.such.ns]))\n")]
+    (reset! side-effects 0)
+    (spit (str dir "/test/effect_test.clj")
+          "(ns effect-test)\n(swap! @(requiring-resolve 'kaocha-sublime.defects-test/side-effects) inc)\n")
+    (doseq [targets ['[wanted-test] '[wanted-test/x]]]
+      (let [[answer r] (probe-receipt targets cfg)
+            [entry] (:outside-scope-load-errors r)]
+        (is (= 0 (:exit answer)) (str targets))
+        (is (= :complete (:coverage r)))
+        (is (= 1 (get-in r [:totals :tests])))
+        (is (= 0 (get-in r [:totals :error])))
+        (is (= {:selected 1 :total 4} (:closure r)) "Unrequested namespaces stay in the discovery tree")
+        (is (nil? entry) "A sibling is never required, so its require failure is never seen")
+        (is (= 3 (:not-loaded-namespaces r)) "broken, effect and declared-gate were skipped before load")
+        (is (nil? (find-ns 'broken-test)))
+        (is (= 0 @side-effects) "No top-level form of an unrequested namespace ran")))
+    ;; Outside a probe (the cold suite) loading is unchanged: the broken file fails the run.
+    (let [r (candidate/read-edn (:kaocha.plugin.run-receipt/path (run! cfg)))]
+      (is (pos? (get-in r [:totals :error])))
+      (is (not (contains? r :outside-scope-load-errors))))
+    ;; check! carries the receipt's entries into the runner receipt, only when non-empty.
+    (let [project (requiring-resolve 'kaocha-sublime.runner/outside-scope-load-errors)]
+      (is (= [{:namespace "broken-test" :file "/x/broken_test.clj" :line 1 :message "m"}]
+             (project {:outside-scope-load-errors [{:namespace "broken-test" :file "/x/broken_test.clj"
+                                                    :line 1 :message "m"}]})))
+      (is (nil? (project {})))
+      (is (nil? (project {:outside-scope-load-errors []}))))))
+
+;; INTENT-TEST: AGENT-OUTSIDE-SCOPE-LOAD-023
+(deftest an-unreadable-namespace-outside-the-request-is-named-not-run
+  (let [dir (temp-dir)
+        cfg (outside-scope-fixture dir "eof_test.clj" "(ns eof-test\n")]
+    (doseq [targets ['[wanted-test] '[wanted-test/x]]]
+      (let [[answer r] (probe-receipt targets cfg)
+            [entry & more] (:outside-scope-load-errors r)]
+        (is (= 0 (:exit answer)) (str targets))
+        (is (= :complete (:coverage r)))
+        (is (= 1 (get-in r [:totals :tests])))
+        (is (= 0 (get-in r [:totals :error])))
+        (is (= {:selected 1 :total 3} (:closure r)))
+        (is (nil? more))
+        (is (= (candidate/canonical (str dir "/test/eof_test.clj")) (:file entry)))
+        (is (not (contains? entry :namespace)) "An unreadable ns form names no namespace")
+        (is (string? (:message entry)))))))
+
+;; INTENT-TEST: AGENT-OUTSIDE-SCOPE-LOAD-023
+(deftest a-requested-broken-namespace-still-fails
+  (let [dir (temp-dir)
+        cfg (outside-scope-fixture dir "broken_test.clj" "(ns broken-test (:require [no.such.ns]))\n")
+        answer (probe-run '[broken-test] cfg)
+        events (records (:events answer))]
+    (is (not= 0 (:exit answer)))
+    (is (some #(and (= "FAIL" (first %)) (= "load" (get-in % [1 :kind]))) events))
+    (is (not (.isLocked image/run-lock)))))

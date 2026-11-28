@@ -486,6 +486,151 @@ class UpAliasTest(Workspace):
         self.assertEqual('ready', receipt['status'])
 
 
+# ---------------------------------------------------------------- ks-buf: a failed boot is definite
+
+class BootFailedTest(Workspace):
+    """A JVM process that exits before it records a session is a failure with its cause."""
+
+    def boot_with(self, script):
+        fake = self.root / 'fake-clojure'
+        fake.write_text('#!/bin/sh\n' + script)
+        fake.chmod(0o755)
+        with mock.patch.object(cli, 'runner_command', lambda *a, **k: [str(fake)]), \
+                mock.patch.object(cli.shutil, 'which', lambda name: '/usr/bin/' + name):
+            return self.invoke('up')
+
+    # INTENT-TEST: LOOP-BOOT-FAILED-019
+    def test_a_classpath_failure_is_a_definite_failure_with_its_cause(self):
+        receipt, code = self.boot_with(
+            'echo "WARNING: abs already refers to: #\'clojure.core/abs"\n'
+            'echo "Error building classpath. Local lib genek/logging not found: /x/logging"\n'
+            'exit 1\n')
+        self.assertEqual('failed', receipt['status'])
+        self.assertEqual('boot', receipt['stage'])
+        self.assertEqual('classpath', receipt['cause'])
+        self.assertEqual('Error building classpath. Local lib genek/logging not found: /x/logging',
+                         receipt['error_detail'])
+        self.assertEqual(1, receipt['boot_exit'])
+        self.assertEqual(str(self.run_dir / 'boot.log'), receipt['boot_log'])
+        self.assertEqual(1, code)
+
+    # INTENT-TEST: LOOP-BOOT-FAILED-019
+    def test_a_launcher_that_exits_after_the_classpath_is_an_exited_failure(self):
+        receipt, code = self.boot_with('echo "Exception in thread main: ' + 'x' * 2000 + '"\nexit 3\n')
+        self.assertEqual('failed', receipt['status'])
+        self.assertEqual('exited', receipt['cause'])
+        self.assertEqual(3, receipt['boot_exit'])
+        self.assertTrue(receipt['error_detail'].startswith('Exception in thread main'))
+        self.assertLessEqual(len(receipt['error_detail']), 500)
+        self.assertEqual(1, code)
+        receipt, _ = self.boot_with('exit 1\n')
+        self.assertEqual('failed', receipt['status'])
+        self.assertEqual('', receipt['error_detail'])
+
+    # INTENT-TEST: LOOP-BOOT-FAILED-019
+    def test_a_failed_boot_names_the_actionable_line_and_its_context(self):
+        cases = [
+            # A WARNING line that mentions error never wins (case-insensitive).
+            ('echo "warning: an error-prone default"\necho "Error building classpath. Could not find artifact x:y:jar:1"\nexit 1\n',
+             'Error building classpath. Could not find artifact x:y:jar:1', 'classpath', 1),
+            # A Clojure header carries its cause on the next line.
+            ('echo "Execution error (FileNotFoundException) at user/eval1 (REPL:1)."\n'
+             'echo "Could not locate foo/bar__init.class, foo/bar.clj or foo/bar.cljc on classpath."\n'
+             'echo "Full report at:"\necho "/tmp/clojure-1.edn"\nexit 1\n',
+             'Execution error (FileNotFoundException) at user/eval1 (REPL:1). | Could not locate foo/bar__init.class, '
+             'foo/bar.clj or foo/bar.cljc on classpath.', 'exited', 1),
+            # The JVM's generic line carries its cause on the line before.
+            ('echo "Unrecognized VM option \'Xfoo\'"\necho "Error: Could not create the Java Virtual Machine."\nexit 1\n',
+             "Unrecognized VM option 'Xfoo' | Error: Could not create the Java Virtual Machine.", 'exited', 1),
+            # A Java class name is a match (camelCase, no word boundary).
+            ('echo "starting"\necho "java.lang.OutOfMemoryError: Java heap space"\necho "\tat foo.bar(baz.java:1)"\nexit 1\n',
+             'java.lang.OutOfMemoryError: Java heap space', 'exited', 1),
+            # No line names an error: the last nonblank line.
+            ('echo "first"\necho "the last words"\nexit 4\n', 'the last words', 'exited', 4),
+            # Killed by a signal.
+            ('kill -9 $$\n', '', 'killed', -9),
+        ]
+        for script, detail, cause, rc in cases:
+            receipt, code = self.boot_with(script)
+            self.assertEqual('failed', receipt['status'], script)
+            self.assertEqual(detail, receipt['error_detail'], script)
+            self.assertEqual(cause, receipt['cause'], script)
+            self.assertEqual(rc, receipt['boot_exit'], script)
+            self.assertEqual(1, code, 'a definite failure exits 1, never 2')
+            self.assertIsInstance(receipt['error_context'], list)
+            self.assertLessEqual(len(receipt['error_context']), 5)
+        receipt, _ = self.boot_with('echo "Execution error at x."\necho "cause line"\necho "after"\nexit 1\n')
+        self.assertEqual(['Execution error at x.', 'cause line', 'after'], receipt['error_context'])
+
+    # INTENT-TEST: LOOP-BOOT-FAILED-019
+    def test_a_session_published_as_the_process_exits_is_not_a_failed_boot(self):
+        loop = cli.Loop(self.root, ':test', {})
+        loop.load_session = lambda: (None, None)
+        process = mock.Mock()
+        def spawn(command, **kwargs):
+            gen = kwargs['env']['DEV_LOOP_GENERATION']
+            # The session appears only after the first exists() check, as the process exits.
+            def poll():
+                self.write_session(dict(record(self.root, 123, generation=gen)))
+                return 0
+            process.poll.side_effect = poll
+            return process
+        with mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
+                mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
+                mock.patch.object(loop, 'attest'):
+            session, _ = loop.boot()
+        self.assertEqual(123, session['pid'])
+
+
+class DirtyCodeTest(unittest.TestCase):
+    # INTENT-TEST: LOOP-DIRTY-CODE-020
+    def test_dirty_code_counts_only_what_the_runner_executes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp).resolve()
+            for rel in ('deps.edn', 'src/a.clj', 'bin/x', '.beads/interactions.jsonl', 'docs/d.md'):
+                (checkout / rel).parent.mkdir(parents=True, exist_ok=True)
+                (checkout / rel).write_text('0')
+            subprocess.run(['git', 'init', '-q', str(checkout)], check=True)
+            subprocess.run(['git', '-C', str(checkout), 'add', '.'], check=True)
+            subprocess.run(['git', '-C', str(checkout), '-c', 'user.name=Test', '-c',
+                            'user.email=test@example.com', 'commit', '-qm', 'fixture'], check=True)
+
+            def facts():
+                with mock.patch.object(cli, 'LIBRARY', checkout), mock.patch.object(cli, 'RUNNER_GIT_CACHE', {}):
+                    v = cli.runner_version()
+                return v['dirty'], v['dirty_code']
+
+            self.assertEqual((False, False), facts(), 'everything committed')
+            (checkout / '.beads/interactions.jsonl').write_text('1')
+            (checkout / 'docs/d.md').write_text('1')
+            self.assertEqual((True, False), facts(), 'only bookkeeping and docs changed')
+            (checkout / 'src/a.clj').write_text('1')
+            self.assertEqual((True, True), facts(), 'a tracked source file changed')
+            subprocess.run(['git', '-C', str(checkout), 'checkout', '-q', '--', 'src/a.clj'], check=True)
+            (checkout / 'bin/new-tool').write_text('1')
+            self.assertEqual((True, True), facts(), 'an untracked file under bin')
+        with mock.patch.object(cli, 'runner_git_facts', return_value={'commit': None, 'status': None}):
+            self.assertIsNone(cli.runner_version()['dirty_code'], 'not a git checkout')
+
+
+class OutsideScopeRenderTest(unittest.TestCase):
+    # INTENT-TEST: AGENT-OUTSIDE-SCOPE-LOAD-023
+    def test_outside_scope_load_errors_are_rendered(self):
+        receipt = {'status': 'pass', 'outside-scope-load-errors': [
+            {'namespace': 'openai.openai-talks-test', 'file': 'test/openai/openai_talks_test.clj', 'line': 1,
+             'message': "namespace 'openai.openai-talks' not found"}]}
+        text = cli.render_check(receipt)
+        self.assertIn('openai.openai-talks-test', text)
+        self.assertIn('test/openai/openai_talks_test.clj:1', text)
+        self.assertIn('not requested', text)
+        self.assertIn('cold suite will fail', text)
+        self.assertEqual('', cli.render_outside_scope({'status': 'pass'}))
+        unreadable = cli.render_outside_scope({'outside-scope-load-errors': [
+            {'file': 'test/eof_test.clj', 'message': 'EOF while reading'}]})
+        self.assertIn('unreadable ns form (test/eof_test.clj)', unreadable)
+        self.assertNotIn('None', unreadable)
+
+
 # ---------------------------------------------------------------- ks-1ag: probes under load
 
 from unittest import mock
@@ -635,7 +780,7 @@ class UnverifiedSessionTest(Workspace):
         self.assertEqual(('stopped', 0, [4242]), (receipt['status'], code, stopped))
 
 
-def fake_focus(tmp, status_json):
+def fake_focus(tmp, status_json, up_json='{"status": "ready"}', up_exit=0):
     """A copy of test-focus beside a fake sublime-loop that logs its commands."""
     bin_dir = Path(tmp) / 'bin'
     bin_dir.mkdir()
@@ -646,7 +791,7 @@ def fake_focus(tmp, status_json):
                     'echo "$*" >> ' + str(log) + '\n'
                     'case " $* " in\n'
                     "  *' status '*) echo '" + status_json + "' ;;\n"
-                    "  *' up '*) echo '{\"status\": \"ready\"}' ;;\n"
+                    "  *' up '*) echo '" + up_json + "'; exit " + str(up_exit) + " ;;\n"
                     "  *' check '*) echo '{\"status\": \"pass\"}' ;;\n"
                     'esac\n')
     for f in (fake, bin_dir / 'test-focus'):
@@ -660,6 +805,20 @@ class TestFocusStatusRoutingTest(unittest.TestCase):
             focus, log = fake_focus(tmp, status_json)
             done = subprocess.run([focus, '--root', '.', 'a.core-test'], capture_output=True, text=True, timeout=30)
             return done, log.read_text().split()
+
+    # INTENT-TEST: LOOP-BOOT-FAILED-019
+    def test_a_failed_boot_prints_its_cause_on_stderr(self):
+        up = ('{"status": "failed", "stage": "boot", "cause": "classpath", '
+              '"error_detail": "Error building classpath. Local lib genek/logging not found: /x"}')
+        with tempfile.TemporaryDirectory() as tmp:
+            focus, log = fake_focus(tmp, '{"status": "stopped"}', up_json=up, up_exit=1)
+            done = subprocess.run([focus, '--root', '.', 'a.core-test'], capture_output=True, text=True, timeout=30)
+            calls = log.read_text().split()
+        self.assertEqual(1, done.returncode)
+        self.assertEqual(up + '\n', done.stdout, 'the failed boot receipt is the one receipt')
+        self.assertIn('test-focus: the warm JVM did not start (classpath): '
+                      'Error building classpath. Local lib genek/logging not found: /x', done.stderr)
+        self.assertNotIn('check', calls)
 
     # INTENT-TEST: LOOP-PROBE-UNVERIFIED-003
     def test_unverified_is_reported_and_never_cold_started(self):
@@ -1145,7 +1304,11 @@ class TestFocusOptionsTest(unittest.TestCase):
         self.assertEqual(['--root . status', '--root . --perf check'], calls)
         first = done.stderr.splitlines()[0]
         self.assertRegex(first, r'^test-focus: --perf; load averages [0-9.]+[ ,]+[0-9.]+[ ,]+[0-9.]+ on \d+ cpus, before the run$')
-        refused = subprocess.run([str(SCRIPT.parent / 'test-focus')], capture_output=True, text=True, timeout=30)
+        # From an empty directory: run from a checkout with a recorded warm JVM (this repo's
+        # own, while it is being developed), a bare test-focus rightly uses it (LOOP-USAGE-015).
+        with tempfile.TemporaryDirectory() as empty:
+            refused = subprocess.run([str(SCRIPT.parent / 'test-focus')], cwd=empty,
+                                     capture_output=True, text=True, timeout=30)
         self.assertEqual(2, refused.returncode)
         self.assertIn('--root', refused.stderr)
 
