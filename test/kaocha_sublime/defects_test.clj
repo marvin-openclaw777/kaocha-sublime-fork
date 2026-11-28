@@ -476,6 +476,89 @@
         (is (not (contains? entry :namespace)) "An unreadable ns form names no namespace")
         (is (string? (:message entry)))))))
 
+;; INTENT-TEST: AGENT-REQUESTED-TWIN-024
+(deftest a-requested-namespaces-unreadable-twin-still-fails
+  (let [dir (temp-dir)
+        cfg (outside-scope-fixture dir "dup_test.cljc" "(ns dup-test\n")
+        twin (io/file dir "test/dup_test.cljc")]
+    (spit (io/file dir "test/dup_test.clj")
+          "(ns dup-test (:require [clojure.test :refer [deftest is]]))\n(deftest x (is true))\n")
+    (let [[answer r] (probe-receipt '[dup-test] cfg)]
+      (is (= 1 (:exit answer)))
+      (is (some (fn [[event failure]]
+                  (and (= "FAIL" event) (= "load" (:kind failure))
+                       (= (candidate/canonical twin) (:file failure))))
+                (records (:events answer))))
+      (is (empty? (:outside-scope-load-errors r))))))
+
+(deftest an-unreadable-copy-under-another-test-path-still-fails
+  (let [dir (temp-dir)
+        cfg (outside-scope-fixture dir "dup_path_test.clj"
+                                  "(ns dup-path-test (:require [clojure.test :refer [deftest is]]))\n(deftest x (is true))\n")
+        other (str dir "/other-test")
+        copy (io/file other "dup_path_test.clj")
+        cfg (update-in cfg [:kaocha/tests 0 :kaocha/test-paths] conj other)]
+    (io/make-parents copy)
+    (spit copy "(ns dup-path-test\n")
+    (let [[answer r] (probe-receipt '[dup-path-test] cfg)]
+      (is (= 1 (:exit answer)))
+      (is (some #(and (= :load (:kind %))
+                      (= (candidate/canonical copy) (:file %)))
+                (:failures r)))
+      (is (empty? (:outside-scope-load-errors r))))))
+
+(deftest outside-scope-file-requires-proof
+  (let [dir (temp-dir)
+        root (io/file dir "test")
+        nested (io/file root "nested")
+        path #(.toPath (io/file %))]
+    (doseq [[roots requested-bases file expected]
+          [[[root] #{"wanted_test"} (io/file root "sibling_test.clj") true]
+           [[root] #{"wanted_test"} (io/file root "wanted_test.cljc") false]
+           [[root] #{"wanted_test"} (io/file dir "test-other/wanted_test.clj") false]
+           [[root] #{"wanted_test"} nil false]
+           [[root nested] #{"wanted_test"} (io/file nested "wanted_test.clj") false]
+           [[nested root] #{"nested/wanted_test"} (io/file nested "wanted_test.clj") false]
+           [[root nested] #{"wanted_test"} (io/file nested "sibling_test.clj") true]
+           [[root] #{"wanted_test"} (io/file root "ambiguous") false]
+           [[root nil] #{"wanted_test"} (io/file root "sibling_test.clj") false]]]
+      (is (= expected (#'receipt/outside-scope-file? (map #(some-> % path) roots)
+                                                     requested-bases (some-> file path)))
+          (str roots " " requested-bases " " file)))))
+
+(deftest a-requested-unreadable-namespace-still-fails
+  (let [dir (temp-dir)
+        cfg (outside-scope-fixture dir "eof_test.clj" "(ns eof-test\n")
+        answer (probe-run '[eof-test] cfg)]
+    (is (= 2 (:exit answer)))
+    (is (some (fn [[event failure]]
+                (and (= "FAIL" event) (= "load" (:kind failure))
+                     (= (candidate/canonical (io/file dir "test/eof_test.clj")) (:file failure))))
+              (records (:events answer))))))
+
+(deftest a-requested-namespace-with-a-mismatched-file-has-partial-coverage
+  (let [dir (temp-dir)
+        cfg (outside-scope-fixture dir "foo_test.clj"
+                                  "(ns bar-test (:require [clojure.test :refer [deftest is]]))\n(deftest x (is true))\n")
+        targets '[wanted-test bar-test]
+        answer (probe-run targets cfg)]
+    (is (= 2 (:exit answer)))
+    (is (some (fn [[event status]]
+                (and (= "STATUS" event) (= "load-error" (:reason status))))
+              (records (:events answer))))
+    ;; Let reload resolve bar-test from a source path. The unreadable test-path
+    ;; file still cannot provide coverage for bar-test under Kaocha discovery.
+    (let [src (io/file dir "src")
+          bar-file (io/file src "bar_test.clj")
+          cfg (assoc-in cfg [:kaocha/tests 0 :kaocha/source-paths] [(str src)])]
+      (io/make-parents bar-file)
+      (spit bar-file "(ns bar-test)\n")
+      (spit (io/file dir "test/foo_test.clj") "(ns bar-test\n")
+      (let [[answer r] (probe-receipt targets cfg)]
+        (is (= 2 (:exit answer)))
+        (is (= :partial (:coverage r)))
+        (is (= 1 (get-in r [:totals :pass])))))))
+
 ;; INTENT-TEST: AGENT-OUTSIDE-SCOPE-LOAD-023
 (deftest a-requested-broken-namespace-still-fails
   (let [dir (temp-dir)

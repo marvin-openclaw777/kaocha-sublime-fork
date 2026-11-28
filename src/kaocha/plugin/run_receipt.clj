@@ -22,7 +22,8 @@
             [kaocha-sublime.status :as status]
             [slingshot.slingshot :refer [throw+]])
   (:import (java.lang ProcessHandle)
-           (java.nio.file Files StandardCopyOption OpenOption StandardOpenOption)
+           (java.io IOException)
+           (java.nio.file Files InvalidPathException OpenOption Path StandardCopyOption StandardOpenOption)
            (java.nio.channels FileChannel)
            (java.security MessageDigest)
            (java.time Instant)
@@ -425,17 +426,28 @@
 ;; never required; an unreadable ns form, which discovery already found, is named.
 ;; Every field comes from structured data (the ns symbol, the test paths, ex-triage,
 ;; Kaocha's ::load-error-file), never from parsing a message.
-(defn- ns-file
-  "The canonical source file of `ns-sym`: under one of the suites' test paths, else
-  the classpath resource, else nil."
-  [suites ns-sym]
-  (let [base (-> (name ns-sym) (str/replace "-" "_") (str/replace "." "/"))
-        rels (map #(str base %) [".clj" ".cljc"])]
-    (or (some (fn [path] (some #(let [f (io/file path %)] (when (.isFile f) (candidate/canonical f))) rels))
-              (mapcat :kaocha/test-paths suites))
-        (some #(when-let [url (io/resource %)]
-                 (when (= "file" (.getProtocol url)) (candidate/canonical (io/file (.toURI url)))))
-              rels))))
+(defn- canonical-path [file]
+  (when file
+    (try
+      (.toPath (io/file (candidate/canonical file)))
+      (catch IOException _ nil)
+      (catch InvalidPathException _ nil)
+      (catch SecurityException _ nil))))
+
+;; INTENT: AGENT-REQUESTED-TWIN-024
+(defn- outside-scope-file?
+  "True when the canonical file is inside the suite's canonical test paths and
+  none of their relative source bases matches a requested namespace."
+  [test-paths requested-bases ^Path file]
+  (if (and file (every? some? test-paths))
+    (let [containing (filter #(.startsWith file ^Path %) test-paths)]
+      (and (boolean (seq containing))
+           (every? (fn [^Path root]
+                     (let [relative (str/join "/" (.relativize root file))
+                           [_ base] (re-matches #"(?s)(.+)\.cljc?" relative)]
+                       (and base (not (contains? requested-bases base)))))
+                   containing)))
+    false))
 
 (defn- load-error-entry [ns-sym file ^Throwable t]
   ;; The line only from an exception's own data (a CompilerException's
@@ -475,31 +487,34 @@
       (unrequested-ns-testable testable config)
       testable)))
 
+(defn- skip-outside-scope-load-error [test-paths requested-bases t]
+  (if (and (= :kaocha.type/ns (:kaocha.testable/type t))
+           (:kaocha.testable/load-error t))
+    (let [file (canonical-path (:kaocha.testable/load-error-file t))]
+      (if (outside-scope-file? test-paths requested-bases file)
+        (-> t
+            (dissoc :kaocha.testable/load-error :kaocha.testable/load-error-file
+                    :kaocha.testable/load-error-line :kaocha.testable/load-error-message)
+            (assoc :kaocha.testable/skip true
+                   ::outside-scope-load-error
+                   (load-error-entry nil file (:kaocha.testable/load-error t))))
+        t))
+    t))
+
 (defn- skip-unreadable-outside-scope
-  "post-load: an ns form Kaocha could not read becomes a load-error testable before any
-  hook sees it. Inside a probe, one whose file is not a requested namespace's file is
-  skipped and recorded instead of failing the plan."
+  "In a probe, skip and record an unreadable ns form only when its file is
+  provably outside the requested namespaces."
   [plan]
   (if-let [requested (::probe-namespaces plan)]
-    (let [suites (:kaocha.test-plan/tests plan)
-          requested-files (set (keep #(ns-file suites %) requested))
-          convert (fn [t]
-                    (let [file (:kaocha.testable/load-error-file t)
-                          file (when file (candidate/canonical file))]
-                      (if (and (= :kaocha.type/ns (:kaocha.testable/type t))
-                               (:kaocha.testable/load-error t) file
-                               (not (contains? requested-files file)))
-                        (-> t
-                            (dissoc :kaocha.testable/load-error :kaocha.testable/load-error-file
-                                    :kaocha.testable/load-error-line :kaocha.testable/load-error-message)
-                            (assoc :kaocha.testable/skip true
-                                   ::outside-scope-load-error
-                                   (load-error-entry nil file (:kaocha.testable/load-error t))))
-                        t)))]
-      (assoc plan :kaocha.test-plan/tests
-             (mapv #(cond-> % (contains? % :kaocha.test-plan/tests)
-                      (update :kaocha.test-plan/tests (partial mapv convert)))
-                   suites)))
+    (let [requested-bases (into #{} (map #(-> (name %) (str/replace "-" "_")
+                                             (str/replace "." "/"))) requested)
+          update-suite (fn [suite]
+                         (let [paths (map canonical-path (:kaocha/test-paths suite))]
+                           (cond-> suite
+                             (contains? suite :kaocha.test-plan/tests)
+                             (update :kaocha.test-plan/tests
+                                     #(mapv (partial skip-outside-scope-load-error paths requested-bases) %)))))]
+      (update plan :kaocha.test-plan/tests (partial mapv update-suite)))
     plan))
 
 (defn- outside-scope-load-errors [r]
