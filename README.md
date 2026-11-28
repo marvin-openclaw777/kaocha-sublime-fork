@@ -246,7 +246,7 @@ its own `-Sdeps` alias `:kaocha-sublime/library` (this checkout by absolute path
 nrepl, tools.namespace, `-m kaocha-sublime.runner`), so no repo alias names the library; `--env KEY=VALUE` adds runner environment, where
 `{state_dir}` expands to `<root>/.dev-loop`. Every command prints one
 `dev-loop.v1` JSON receipt and writes it to `result-<uuid>.json` and
-`last-result.json`. Exit 0 = ready/stopped/pass, 1 = fail/stale/tainted, 2 = unknown.
+`last-result.json`. Exit 0 = ready/stopped/pass, 1 = fail/stale/tainted/failed (failed: the warm JVM did not start; `error_detail` says why), 2 = unknown.
 A failed `check` receipt carries `failures` (each failing assertion: test var, `file:line`,
 message, `testing` context, expression, bounded `expected`/`actual`, and the test's captured
 stdout/stderr tail) and `failures-omitted`, and prints a readable block of the same on

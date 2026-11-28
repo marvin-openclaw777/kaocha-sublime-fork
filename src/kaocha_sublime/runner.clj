@@ -539,6 +539,20 @@
                      :when (some #(re-find % (str ns)) patterns)]
                  ns)))))
 
+;; INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
+(defn- outside-scope-load-errors
+  "The probe receipt's unrequested test namespaces that failed to load (skipped, not
+  run), as runner receipt data; nil when there are none."
+  [receipt]
+  (when-let [entries (seq (:outside-scope-load-errors receipt))]
+    (let [root (.toPath (.getCanonicalFile (io/file ".")))]
+      (mapv (fn [e]
+              (cond-> (select-keys e [:namespace :file :line :message])
+                (string? (:file e))
+                (update :file #(let [p (.toPath (io/file %))]
+                                 (if (.startsWith p root) (str (.relativize root p)) %)))))
+            entries))))
+
 (defn check!
   "Reload the declared dependency closure of the requested namespaces, then run
   exactly those targets through the Sublime probe. A target is a namespace
@@ -685,6 +699,11 @@
                                   :reload-targets (mapv str targets)
                                   :slowest (slowest (or timed []) slowest-n)
                                   :error (some-> ^Throwable (:error result) .getMessage))
+                     ;; INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
+                     (outside-scope-load-errors receipt)
+                     (assoc :outside-scope-load-errors (outside-scope-load-errors receipt))
+                     (:not-loaded-namespaces receipt)
+                     (assoc :not-loaded-namespaces (:not-loaded-namespaces receipt))
                      timings (assoc :test-timings (or timed []))
                      perf (assoc :perf-selected (mapv str selected) :perf-tests (or timed [])))))))))))))
 
