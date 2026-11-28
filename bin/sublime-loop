@@ -12,6 +12,7 @@ appended last), so a repo alias never names this library's path and worktrees wo
 Uses the installed clj-nrepl-eval client, not a bencode copy.
 """
 import argparse
+from contextlib import suppress
 import datetime
 import fcntl
 import hashlib
@@ -661,6 +662,18 @@ def run_budget(per_core, timeout=None):
             'per_core_start': per_core}
 
 
+# INTENT: LOOP-BOOT-BUDGET-021
+BOOT_BASE_S = 90
+BOOT_MAX_S = 450
+BOOT_LOAD_INTERVAL_S = 5
+LOCK_WAIT_S = BOOT_MAX_S + 30
+
+
+def boot_budget(per_core):
+    busy = 1.0 if per_core is None else max(0.0, per_core)
+    return min(BOOT_MAX_S, BOOT_BASE_S * (1 + busy))
+
+
 def positive_timeout(value):
     try:
         seconds = float(value)
@@ -819,6 +832,31 @@ class BootFailed(RuntimeError):
                          '; see ' + self.log_path)
 
 
+class BootTimeout(RuntimeError):
+    """The launcher ran past its startup budget without publishing a session."""
+
+    def __init__(self, log_path, seconds, start_load, end_load, group_may_be_running):
+        start, end = start_load['per_core'], end_load['per_core']
+        self.budget = {'seconds': seconds, 'per_core_start': start, 'per_core_end': end,
+                       'load_1m_end': end_load['load_1m']}
+        self.log_path = str(log_path)
+        self.group_may_be_running = group_may_be_running
+        self.log_bytes, self.log_last_line = None, ''
+        with suppress(OSError):
+            with log_path.open('rb') as log:
+                self.log_bytes = log.seek(0, os.SEEK_END)
+                log.seek(max(0, self.log_bytes - BOOT_LOG_LIMIT))
+                tail = log.read(BOOT_LOG_LIMIT).decode('utf-8', errors='replace')
+                lines = tail.rstrip().splitlines()
+                if lines:
+                    self.log_last_line = lines[-1].strip()[:BOOT_DETAIL_LIMIT]
+        start_text = 'unknown' if start is None else format(start, 'g')
+        end_text = 'unknown' if end is None else format(end, 'g')
+        cleanup = ' (owned process group may still be running)' if group_may_be_running else ''
+        super().__init__(f'startup exceeded {seconds:g} seconds (per-core load {start_text} '
+                         f'at start, {end_text} at end); see boot.log{cleanup}')
+
+
 class Unverified(RuntimeError):
     """A recorded runner whose process and port are proven ours did not answer nREPL.
     Neither live nor dead: never replaced by a second JVM, never reported as ready."""
@@ -862,6 +900,7 @@ def read_transport(path, request_id):
 class Loop:
     def __init__(self, root, aliases, env, explicit_aliases=False):
         self.load = load_per_core
+        self.clock = time.monotonic
         self.sleep = time.sleep
         self.root = root
         self.aliases = aliases
@@ -1022,11 +1061,22 @@ class Loop:
         env.update(self.env)
         jvm_commit = runner_version()['commit']
         command = runner_command(self.root, self.aliases, generation)
-        with (self.run / 'boot.log').open('w') as log:
+        log_path = self.run / 'boot.log'
+        with log_path.open('w') as log:
+            start_load = end_load = self.load()
             process = subprocess.Popen(command, cwd=self.root, env=env, stdout=log,
                                        stderr=subprocess.STDOUT, start_new_session=True)
-        deadline = time.monotonic() + 90
-        while time.monotonic() < deadline:
+        started = self.clock()
+        seconds = boot_budget(start_load['per_core'])
+        next_sample = started + BOOT_LOAD_INTERVAL_S
+        while True:
+            now = self.clock()
+            if now >= next_sample or now >= started + seconds:
+                end_load = self.load()
+                seconds = max(seconds, boot_budget(end_load['per_core']))
+                next_sample = now + BOOT_LOAD_INTERVAL_S
+            remaining = started + seconds - now
+            # Check the session after the deadline sample, including at expiry.
             if self.session_path.exists():
                 session = json.loads(self.session_path.read_text())
                 if session['generation'] != generation:
@@ -1043,17 +1093,30 @@ class Loop:
                 self.taint.unlink(missing_ok=True)
                 self.attest(session, spawned=True)
                 return session, stale
-            if process.poll() is not None:
-                # The session can be published between the check above and this exit:
-                # look once more before calling the boot failed.
+            exit_code = process.poll()
+            if exit_code is not None or remaining <= 0:
+                # A session may have appeared during the process check. Look once more
+                # before reporting a failure or stopping the group.
                 if self.session_path.exists():
                     continue
-                raise BootFailed(self.run / 'boot.log', process.returncode)
-            time.sleep(.1)
+                if exit_code is not None:
+                    raise BootFailed(log_path, exit_code)
+                break
+            self.sleep(min(.1, remaining))
         # This process group was created and is owned by this exact invocation.
-        os.killpg(process.pid, signal.SIGTERM)
-        process.wait(timeout=10)
-        raise RuntimeError('startup exceeded 90 seconds; owned process stopped; see boot.log')
+        group_may_be_running = False
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                group_may_be_running = True
+        raise BootTimeout(log_path, seconds, start_load, end_load, group_may_be_running)
 
     def command(self, command, names, options=None):
         if command == 'up':
@@ -1269,8 +1332,8 @@ def main(argv=None):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() - start > 120:
-                    raise RuntimeError('runner busy for 120 seconds; existing owner retains the lock')
+                if time.monotonic() - start > LOCK_WAIT_S:
+                    raise RuntimeError(f'runner busy for {LOCK_WAIT_S} seconds; existing owner retains the lock')
                 time.sleep(.05)
         queue_s = time.monotonic() - start
         names = [n for arg in args.names for n in arg.split(',') if n]
@@ -1287,6 +1350,12 @@ def main(argv=None):
             receipt = {'status': 'failed', 'stage': 'boot', 'cause': exc.cause, 'error': str(exc),
                        'error_detail': exc.detail, 'error_context': exc.context, 'boot_exit': exc.exit_code,
                        'boot_log': exc.log_path}
+        except BootTimeout as exc:
+            receipt = {'status': 'unknown', 'stage': 'boot', 'cause': 'timeout', 'error': str(exc),
+                       'boot_budget': exc.budget, 'boot_log': exc.log_path, 'boot_log_bytes': exc.log_bytes,
+                       'boot_log_last_line': exc.log_last_line}
+            if exc.group_may_be_running:
+                receipt['boot_group_may_be_running'] = True
         except Exception as exc:
             receipt = {'status': 'unknown', 'error': str(exc)}
             if isinstance(exc, NoReceipt) and getattr(exc, 'run_budget', None) is not None:

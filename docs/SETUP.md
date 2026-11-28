@@ -407,7 +407,7 @@ Every command prints one `dev-loop.v1` JSON receipt and also writes it to
 | `stopped` | `down` worked, or a stale session record was archived. | — |
 | `unverified` | The JVM process is alive and owns its port, but no nREPL answer arrived in time (machine under load). Not ready, not gone. | Retry later. `evidence` has the pid, port, attempts and load. To replace it: `down`, then `up`. |
 | `failed` | `stage: boot`: the launcher exited before the JVM started (`cause`: `classpath`, `killed` or `exited`). Certain, not a guess. | Read `error_detail` (also on stderr) and `error_context`; the whole log is `boot_log`. Fix the cause; do not retry blindly. |
-| `unknown` | The loop itself failed and could not tell why (lock timeout, startup past 90 seconds, an unexpected error). | Read `error`. |
+| `unknown` | Lock timeout, an unexpected loop error, or a boot that exceeded its load-scaled allowance (`stage: boot`, `cause: timeout`). | Read `error`. For a boot timeout, the receipt includes the allowance and load in `boot_budget`, plus `boot_log`, `boot_log_bytes` and `boot_log_last_line`. |
 
 Useful fields in a check receipt: `counts` (tests, assertions, pass, fail, error,
 skipped-by-focus), `failures` and `failures-omitted` (see section 7), `wall_s` (time for
@@ -461,8 +461,10 @@ most 3 attempts.
 
 ## 10. Troubleshooting
 
-- **`runner busy for 120 seconds`** — another command holds `.dev-loop/lock` for this
-  root. Wait for it to finish. Do not delete the lock while a check runs.
+- **`runner busy for 480 seconds`** — another command holds `.dev-loop/lock` for this
+  root. A queued command can wait up to eight minutes for the lock, including the
+  longest startup allowance plus 30 seconds. Wait for the owner to finish and leave
+  the lock in place.
 - **`test process tainted`** — `sublime-loop --root R down`, then start again.
   `test-focus` does this automatically.
 - **`runner or dependencies changed`** — what `deps.edn`/`tests.edn` say about the runner,
@@ -476,11 +478,18 @@ most 3 attempts.
   `session.json` to `session.stale-<pid>-<UTC>.json` and reports `stale_record`.
   `up` then starts fresh. A process that is not proven to be this loop's JVM is never
   signalled.
-- **`status: failed` (stage boot) / `startup exceeded 90 seconds`** — the receipt's
+- **`status: failed` (stage boot)** — the receipt's
   `error_detail` names the line that matters; the whole log is `<root>/.dev-loop/boot.log`.
   Common causes: an alias that does not exist, a dep that does not resolve (check with
   `clojure -Spath -M<aliases>` in the root), a `:local/root` that does not exist in this
   checkout, or a slow first deps download (run `clojure -P -M<aliases>` once, then retry).
+- **`startup exceeded`** — startup gets 90 seconds times one plus the highest sampled
+  1-minute load per CPU core, up to 450 seconds. The runner samples at spawn and about
+  every five seconds during boot. An unavailable sample counts as one per core.
+  Read `boot_budget` for the seconds allowed and the load at the start and end.
+  Use the byte count and last line to see how far startup got in `boot_log`.
+  If `boot_group_may_be_running` is true, the launcher did not exit during cleanup.
+  `check --timeout` controls the check's wait for a run receipt.
 - **`install clj-nrepl-eval`** — see Prerequisites.
 - **A test passes in the full suite but fails in a focused check** (or the reverse) —
   the test probably depends on another namespace's side effects or on JVM flags. Check
@@ -517,7 +526,7 @@ When a coordinating session (the "main loop") hands test-backed work to agents, 
 4. **`UNVERIFIED` is not permission to restart.** Wait and rerun `test-focus`.
 5. **No dependency, path or alias change mid-batch.** Such a change correctly forces a COLD START. An agent that needs one stops and reports it; the coordinator makes the change before the next batch.
 6. **Never upgrade kaocha-sublime itself while agents are running.** The fingerprint covers the runner, so a runner change restarts every warm JVM on the machine that uses it on its next check, in every repo. Pull upgrades between batches, and tell other active seats on the same machine.
-7. **`status: failed` at stage boot, `startup exceeded 90 seconds`, or any `unknown` status:** report the receipt's `error_detail` (or `<root>/.dev-loop/boot.log`), and stop testing.
+7. **Stop testing on `status: failed` at stage boot or any `unknown` status.** Report `error_detail` for a failed boot, the load-scaled allowance and boot log fields for `startup exceeded`, or `error` for other unknowns. The full boot log is `<root>/.dev-loop/boot.log`.
 8. **Every agent reports each COLD START with its receipt `error` text** (`grep -h '"error"' <root>/.dev-loop/result-*.json | sort | uniq -c`). The agent's budget is zero; the coordinator's is one per root.
 9. **Per-var focus (`ns/var`) while iterating;** name the namespaces for the final check. The full-suite gate belongs to the coordinator (sequential, in the background) or CI, never to an agent.
 10. **The coordinator runs `sublime-loop down` at the end** and confirms the PID is gone.
