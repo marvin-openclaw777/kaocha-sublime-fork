@@ -90,13 +90,95 @@
       (and (pos? ttl-ms) (>= (- now last-activity) ttl-ms)) :idle-ttl)))
 
 (defn- monotonic-ms [] (.toMillis TimeUnit/NANOSECONDS (System/nanoTime)))
+
+(def ^:private json-string-token #"\"(?:[^\"\\\x00-\x1f]|\\(?:[\"\\/bfnrt]|u[0-9a-fA-F]{4}))*+\"")
+(def ^:private json-number-token #"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+(def ^:private session-token
+  (re-pattern (str json-string-token "|" json-number-token "|true|false|null|[^ \t\r\n]")))
+
+(defn- decode-json-string [token]
+  ;; EDN can decode a validated JSON string once JSON's optional slash escape is removed.
+  (edn/read-string (str/replace token #"\\[\\/]" {"\\/" "/" "\\\\" "\\\\"})))
+
+(defn- json-scalar-token? [token]
+  (and token (or (#{"true" "false" "null"} token)
+                 (re-matches json-string-token token)
+                 (re-matches json-number-token token))))
+
+(defn- session-fields [body]
+  (let [tokens (volatile! (re-seq session-token body))]
+    (letfn [(pop-token! []
+              (let [token (first @tokens)]
+                (vswap! tokens next)
+                token))
+            (invalid! [] (throw (ex-info "Invalid session JSON" {})))
+            (expect! [token]
+              (when-not (= token (pop-token!)) (invalid!)))
+            (read-items! [end read-item!]
+              (if (= end (first @tokens))
+                (pop-token!)
+                (loop []
+                  (read-item!)
+                  (let [delimiter (pop-token!)]
+                    (cond
+                      (= "," delimiter) (recur)
+                      (not= end delimiter) (invalid!))))))
+            (read-key! []
+              (let [key-token (pop-token!)]
+                (when-not (and key-token (re-matches json-string-token key-token))
+                  (invalid!))
+                (expect! ":")
+                key-token))
+            (read-value! []
+              ;; Keep pending syntax on an explicit stack while skipping composite values.
+              (loop [pending '(:value)]
+                (when-let [expected (first pending)]
+                  (let [pending (rest pending)]
+                    (case expected
+                      :value (let [token (pop-token!)]
+                               (case token
+                                 "{" (recur (conj pending :object-start))
+                                 "[" (recur (conj pending :array-start))
+                                 (if (json-scalar-token? token)
+                                   (if (empty? pending) token (recur pending))
+                                   (invalid!))))
+                      :object-start (if (= "}" (first @tokens))
+                                      (do (pop-token!) (recur pending))
+                                      (recur (conj pending :object-key)))
+                      :object-key (do (read-key!)
+                                      (recur (conj pending :object-tail :value)))
+                      :object-tail (case (pop-token!)
+                                     "}" (recur pending)
+                                     "," (recur (conj pending :object-key))
+                                     (invalid!))
+                      :array-start (if (= "]" (first @tokens))
+                                     (do (pop-token!) (recur pending))
+                                     (recur (conj pending :array-tail :value)))
+                      :array-tail (case (pop-token!)
+                                    "]" (recur pending)
+                                    "," (recur (conj pending :array-tail :value))
+                                    (invalid!)))))))]
+      (try
+        (expect! "{")
+        (let [fields (volatile! {})]
+          (read-items! "}" (fn []
+                            (let [field (decode-json-string (read-key!))
+                                  value (read-value!)]
+                              (when (#{"root" "pid" "generation"} field)
+                                (when (contains? @fields field) (invalid!))
+                                (vswap! fields assoc field value)))))
+          (when-not (seq @tokens) @fields))
+        (catch clojure.lang.ExceptionInfo _ nil)))))
+
+;; INTENT: LOOP-SESSION-OWNERSHIP-025
 (defn- own-session? [session generation]
-  ;; Both session writers emit the root, PID and generation first, in that order.
   (and generation
        (.isFile ^java.io.File session)
-       (= (write-json generation)
-          (second (re-find #"^\{\s*\"root\"\s*:\s*\"(?:[^\"\\]|\\.)*\"\s*,\s*\"pid\"\s*:\s*\d+\s*,\s*\"generation\"\s*:\s*(\"(?:[^\"\\]|\\.)*\")\s*[,}]"
-                           (slurp session))))))
+       (let [{root "root" pid "pid" recorded "generation"} (session-fields (slurp session))]
+         (and root (re-matches json-string-token root)
+              pid (re-matches #"[0-9]+" pid)
+              recorded (re-matches json-string-token recorded)
+              (= generation (decode-json-string recorded))))))
 
 (defn- touch-activity! []
   (when-let [session (:session @lifetime)]
@@ -145,6 +227,8 @@
             (move-state! session (io/file dir "session.exited.json"))))
         (finally (shutdown!))))))
 
+(defn- wait-for-watchdog-sample! [] (Thread/sleep 30000))
+
 (defn- start-watchdog! [server]
   (let [dir (io/file (:root identity-data) ".dev-loop")
         ttl-ms (.toMillis TimeUnit/MINUTES (Long/parseLong (System/getProperty "dev.loop.idle-minutes" "60")))
@@ -153,7 +237,7 @@
     (doto (Thread.
            (fn []
              (while true
-               (Thread/sleep 30000)
+               (wait-for-watchdog-sample!)
                (try
                  (watchdog-step! dir (:generation identity-data) lifetime monotonic-ms
                                  #(.isDirectory (.getParentFile dir)) ttl-ms channel

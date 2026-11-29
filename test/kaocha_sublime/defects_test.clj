@@ -235,6 +235,25 @@
       (is (not (contains? (candidate/read-edn (:path next-run)) :nested-probe-refusals))))))
 
 ;; INTENT-TEST: LOOP-NESTED-PROBE-022
+(deftest a-raw-thread-probe-is-refused-without-attribution
+  (let [outer (outer-fixture)
+        inner (assoc (inner-fixture) ::receipt/dir (::receipt/dir outer))
+        response (promise)
+        thread (doto (Thread. #(deliver response (probe/run '[inner-probe-test] inner)))
+                 (.setDaemon true))
+        result (binding [*outer-fixture-body*
+                         #(do (.start thread)
+                              (some? (deref response 5000 nil)))]
+                 (probe-run '[outer-probe-test] outer))
+        refusal (deref response 0 nil)]
+    (.join thread 1000)
+    (is (= :nested-probe (:reason refusal)))
+    (is (= :nested-probe (:reason (ex-data (:error refusal)))))
+    (is (= 2 (:exit refusal)))
+    (is (= 0 (:exit result)))
+    (is (not (contains? (candidate/read-edn (:path result)) :nested-probe-refusals)))))
+
+;; INTENT-TEST: LOOP-NESTED-PROBE-022
 (deftest warm-check-projects-nested-probe-refusals
   (let [outer (outer-fixture) inner (inner-fixture)
         run probe/run

@@ -343,13 +343,15 @@
            :test_nested_probe_guidance_is_printed_once_and_the_jvm_stays_usable
            :test_nested_probe_stops_repeat_with_unknown_even_after_an_assertion_failure
            :test_nested_probe_in_the_final_repeat_iteration_exits_unknown
-           :emergency-cleanup-releases-only-the-matching-lease :nested-refusal-during-finalization-is-counted]
+           :emergency-cleanup-releases-only-the-matching-lease :nested-refusal-during-finalization-is-counted
+           :a-raw-thread-probe-is-refused-without-attribution]
    :rationale "ks-56q: a nested admission refusal has no events file. It needs a typed reason and a warm check verdict that directs callers to the cold gate."}
   {:id :LOOP-RUNNER-LIFETIME-023 :status :active
    :ears "When a warm runner is between checks and its root is gone or its configured idle timeout has elapsed, it shall log the exit, publish its generation-bound exit record when the state directory still exists, retire only its own session, and exit successfully. Root loss wins over idle expiry. Check entry and exit renew activity. Two consecutive watchdog samples must see a missing root. Up and status shall expose the previous exit only while it matches the retired session and no newer session exists. Up shall record the launcher's owner as evidence."
    :misreadings ["A busy check can be interrupted by the watchdog." "Zero disables the root check." "The recorded owner authorizes signalling."]
-   :boundaries ["Root gone while busy" "Read-only status just before expiry" "Custom timeout and zero" "Previously exited runner" "Superseded session"]
-   :tests [:lifetime-verdict-table :watchdog-waits-for-the-check :watchdog-publishes-with-the-cli-lock :watchdog-requires-consecutive-missing-root-samples :test_runner_exits_between_status_and_check :test_idle_minutes_reaches_the_runner :test_previous_exit_appears_in_status]
+   :boundaries ["Root gone while busy" "Read-only status just before expiry" "Custom timeout and zero" "Previously exited runner" "Superseded session" "If idle expiry coincides with the first missing-root sample, the verdict is idle-ttl. Root absence takes precedence starting with the second consecutive missing-root sample."]
+   :tests [:lifetime-verdict-table :watchdog-waits-for-the-check :watchdog-publishes-with-the-cli-lock :watchdog-requires-consecutive-missing-root-samples :test_runner_exits_between_status_and_check :test_idle_minutes_reaches_the_runner :test_previous_exit_appears_in_status
+           :check-activity-logs-a-failed-touch :watchdog-keeps-sampling-after-a-lock-error]
    :rationale "ks-bf8, Gene's 2026-11-28 decision 6a after seven orphaned runners retained about 3.3 GB."}
   {:id :LOOP-LIST-REAP-024 :status :active
    :ears "When listing warm JVMs, identify them from their launcher markers and show the generation, root, age, RSS, idle evidence, recorded owner and disposition without changing their state. When explicitly confirmed, reap only JVMs proven orphaned or idle past the configured timeout and revalidate the PID start and markers immediately before each signal. Dry runs shall send no signals."
@@ -375,12 +377,12 @@
            :test_old_runner_without_session_is_reapable_when_lock_is_free
            :test_old_runner_without_session_is_booting_while_cli_lock_is_held]
    :rationale "ks-bf8, Gene's 2026-11-28 decision 6a. The recorded owner is display evidence only."}
-  {:id :LOOP-BOOT-RECHECK-025 :status :active
-   :ears "When a session appears during the final boot check after launcher exit or deadline expiry, the CLI shall pause before rereading it. A session still unreadable at the deadline shall take the bounded timeout or launcher-exit path. When boot times out, stderr shall name the full boot log path and report any final session decode error."
-   :misreadings ["The existence of session.json proves it is ready."]
-   :boundaries ["Session published during process poll" "Incomplete session at an expired deadline" "Valid session published at the deadline" "Owned process group cleanup"]
-   :tests [:test_a_session_published_as_the_process_exits_is_not_a_failed_boot :test_a_partial_session_at_the_deadline_gets_a_backoff :test_a_session_still_partial_after_the_deadline_times_out :test_a_boot_timeout_reports_its_budget_and_load]
-   :rationale "ks-iyw, reviewer follow-ups to keep startup polling bounded and surface the diagnostic path."}
+  {:id :LOOP-SESSION-OWNERSHIP-025 :status :active
+   :ears "When the runner reads session.json to renew activity or retire the session, it shall recognize an object with a string root, an integer PID and a matching generation regardless of member order, JSON whitespace or additional fields. A malformed record shall give no ownership evidence."
+   :misreadings ["The JVM and CLI must serialize session members in the same order." "A generation in a nested value establishes ownership."]
+   :boundaries ["All orders of the three fields" "Additional fields before, between and after ownership fields" "A superseded generation" "Missing fields or malformed JSON" "Duplicate top-level ownership fields give no ownership evidence"]
+   :tests [:session-ownership-reads-top-level-fields-in-any-order]
+   :rationale "ks-iyw: the runner and its launcher both write session.json. Reading it independently of member order preserves lifetime bookkeeping without adding a runner dependency."}
   {:id :LOOP-CLI-DIAGNOSTICS-026 :status :active
    :ears "When a focused check receipt counts namespaces outside the request, stderr shall show one line with the positive count. An outside-scope load error without a message shall render load error. When test-focus prints a boot error detail with no cause, it shall render unknown. Nested-probe guidance shall start with test-focus:."
    :misreadings ["A count of zero needs a notice." "The namespace count changes the verdict."]
@@ -410,4 +412,10 @@
    :misreadings ["A runner namespace substring identifies a runner." "A changed argument position proves a process is unowned."]
    :boundaries ["Trailing arguments" "Changed clojure.main position" "Namespace substring" "Unverifiable markers"]
    :tests [:test_runner_namespace_can_appear_away_from_the_tail :test_non_java_and_ambiguous_markers_are_unverifiable]
-   :rationale "ks-iyw, reviewer follow-up so changes to the launch argument layout do not hide marked runners."}]}
+   :rationale "ks-iyw, reviewer follow-up so changes to the launch argument layout do not hide marked runners."}
+  {:id :LOOP-BOOT-RECHECK-031 :status :active
+   :ears "When a session appears during the final boot check after launcher exit or deadline expiry, the CLI shall pause before rereading it. A session still unreadable at the deadline shall take the bounded timeout or launcher-exit path. When boot times out, stderr shall name the full boot log path and report any final session decode error."
+   :misreadings ["The existence of session.json proves it is ready."]
+   :boundaries ["Session published during process poll" "Incomplete session at an expired deadline" "Valid session published at the deadline" "Owned process group cleanup"]
+   :tests [:test_a_session_published_as_the_process_exits_is_not_a_failed_boot :test_a_partial_session_at_the_deadline_gets_a_backoff :test_a_session_still_partial_after_the_deadline_times_out :test_a_boot_timeout_reports_its_budget_and_load]
+   :rationale "ks-iyw, reviewer follow-ups to keep startup polling bounded and surface the diagnostic path."}]}

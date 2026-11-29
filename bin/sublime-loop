@@ -1288,7 +1288,7 @@ class Loop:
                 return session, stale
             exit_code = process.poll()
             if exit_code is not None or remaining <= 0:
-                # INTENT: LOOP-BOOT-RECHECK-025
+                # INTENT: LOOP-BOOT-RECHECK-031
                 # A session may have appeared during poll or still be mid-write.
                 if not final_recheck and self.session_path.exists():
                     final_recheck = True

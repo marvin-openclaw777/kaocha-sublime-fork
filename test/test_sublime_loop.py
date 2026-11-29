@@ -687,7 +687,7 @@ class BootFailedTest(Workspace):
         self.assertEqual(['Execution error at x.', 'cause line', 'after'], receipt['error_context'])
 
     # INTENT-TEST: LOOP-BOOT-FAILED-019
-    # INTENT-TEST: LOOP-BOOT-RECHECK-025
+    # INTENT-TEST: LOOP-BOOT-RECHECK-031
     def test_a_session_published_as_the_process_exits_is_not_a_failed_boot(self):
         loop = cli.Loop(self.root, ':test', {})
         loop.load_session = lambda: (None, None)
@@ -785,7 +785,7 @@ class BootBudgetTest(Workspace):
         killpg.assert_not_called()
 
     # INTENT-TEST: LOOP-BOOT-BUDGET-021
-    # INTENT-TEST: LOOP-BOOT-RECHECK-025
+    # INTENT-TEST: LOOP-BOOT-RECHECK-031
     def test_a_boot_timeout_reports_its_budget_and_load(self):
         log = 'starting\n' * (1 << 17) + 'waiting for JVM\n\n'
         receipt, code, now, killpg = self.boot_with_load(3.0, log_text=log)
@@ -803,14 +803,14 @@ class BootBudgetTest(Workspace):
                          receipt['error'])
         self.assertEqual(receipt, json.loads((self.run_dir / 'last-result.json').read_text()))
 
-    # INTENT-TEST: LOOP-BOOT-RECHECK-025
+    # INTENT-TEST: LOOP-BOOT-RECHECK-031
     def test_a_partial_session_at_the_deadline_gets_a_backoff(self):
         receipt, code, now, killpg = self.boot_with_load(0, partial_at=90)
         self.assertEqual(('ready', 0), (receipt['status'], code))
         self.assertGreater(now, 90)
         killpg.assert_not_called()
 
-    # INTENT-TEST: LOOP-BOOT-RECHECK-025
+    # INTENT-TEST: LOOP-BOOT-RECHECK-031
     def test_a_session_still_partial_after_the_deadline_times_out(self):
         receipt, code, now, killpg = self.boot_with_load(0, partial_at=90, finish_partial=False)
         self.assertEqual(('unknown', 'boot', 'timeout', 2),
