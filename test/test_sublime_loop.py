@@ -7,14 +7,17 @@ import importlib.util
 import io
 import json
 import os
+import select
 from pathlib import Path
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 
 SCRIPT = Path(__file__).resolve().parent.parent / 'bin' / 'sublime-loop'
 
@@ -2247,14 +2250,30 @@ class RunnerReapTest(Workspace):
     def setUp(self):
         super().setUp()
         (self.run_dir / 'lock').touch()
+        self.argv_by_pid = {}
 
-    def ps_line(self, command, pid=4242, started='Sun Nov 29 06:01:02 2026', age='02:30:50'):
-        return f'{pid} {started} {age} {self.owned_rss} Sl {command}\n'
+    def ps_line(self, argv, pid=4242, started='Sun Nov 29 06:01:02 2026', age='02:30:50'):
+        self.argv_by_pid[pid] = argv
+        return f"{pid} {started} {age} {self.owned_rss} Sl {' '.join(argv)}\n"
 
-    def inventory(self, text):
-        return [cli.runner_disposition(row, self.now) for row in cli.runner_rows(text)]
+    def java(self, root, *, idle=None):
+        markers = [cli.GENERATION_PROP + GEN, cli.ROOT_PROP + str(root)]
+        if idle is not None:
+            markers.append(cli.IDLE_PROP + str(idle))
+        return ['/usr/bin/java', '-Xmx512m', *markers, '-classpath', 'x',
+                'clojure.main', '-m', cli.RUNNER_NS]
 
-    def reap(self, runner, ps, *, yes=True, vanishes=True, exits_on_escalation=False):
+    def read_argv(self, pid):
+        return self.argv_by_pid[pid], []
+
+    def start_ticks(self, pid):
+        return 100
+
+    def inventory(self, text, read=None):
+        return [cli.runner_disposition(row, self.now) for row in
+                cli.runner_rows(text, read or self.read_argv, self.start_ticks)]
+
+    def reap(self, runner, ps, *, yes=True, vanishes=True, exits_on_escalation=False, read=None, start=None):
         signals = []
         elapsed = 0
 
@@ -2272,12 +2291,16 @@ class RunnerReapTest(Workspace):
                 return ''
             return ps(pid)
 
-        action = cli.reap_runner(runner, yes, current, kill, lambda: elapsed, sleep, lambda: self.now)
+        def target(pid):
+            return nullcontext(lambda sig: kill(pid, sig))
+
+        action = cli.reap_runner(runner, yes, current, target, lambda: elapsed, sleep, lambda: self.now,
+                                 read=read or self.read_argv, start=start or self.start_ticks)
         return action, signals
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_reaps_a_runner_whose_root_is_gone(self):
-        text = self.ps_line(marker_command(self.root / 'gone root'))
+        text = self.ps_line(self.java(self.root / 'gone root'))
         runner, = self.inventory(text)
         self.assertEqual(('orphan-root-gone', '02:30:50', self.owned_rss, str(self.root / 'gone root')),
                          (runner['disposition'], runner['age'], runner['rss_kib'], runner['root']))
@@ -2292,7 +2315,7 @@ class RunnerReapTest(Workspace):
         owner = {'pid': 4360}
         retired = dict(record(self.root, 4242), owner=owner)
         (self.run_dir / 'session.exited.json').write_text(json.dumps(retired))
-        text = self.ps_line(marker_command(self.root))
+        text = self.ps_line(self.java(self.root))
         runner, = self.inventory(text)
         self.assertEqual(('orphan-superseded', 600, owner),
                          (runner['disposition'], runner['idle_s'], runner['owner']))
@@ -2306,8 +2329,8 @@ class RunnerReapTest(Workspace):
         session = self.run_dir / 'session.json'
         self.write_session(dict(record(self.root, 4242), owner=owner))
         os.utime(session, (self.now - 5, self.now - 5))
-        marked = marker_command(self.root).replace(' -classpath', ' -Ddev.loop.idle-minutes=60 -classpath')
-        legacy = '/usr/bin/java -Xmx512m -classpath x clojure.main -m kaocha-sublime.runner'
+        marked = self.java(self.root, idle=60)
+        legacy = ['/usr/bin/java', '-Xmx512m', '-classpath', 'x', 'clojure.main', '-m', cli.RUNNER_NS]
         text = self.ps_line(marked) + self.ps_line(legacy, pid=5050)
         live, unverifiable = self.inventory(text)
         self.assertEqual(('live', 5, owner), (live['disposition'], live['idle_s'], live['owner']))
@@ -2319,7 +2342,7 @@ class RunnerReapTest(Workspace):
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_reused_pid_is_never_signalled(self):
-        command = marker_command(self.root / 'missing')
+        command = self.java(self.root / 'missing')
         runner, = self.inventory(self.ps_line(command))
         replacement = self.ps_line(command, started='Sun Nov 29 09:01:02 2026')
         action, signals = self.reap(runner, lambda pid: replacement)
@@ -2328,7 +2351,7 @@ class RunnerReapTest(Workspace):
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_dry_run_sends_no_signals(self):
-        text = self.ps_line(marker_command(self.root / 'missing'))
+        text = self.ps_line(self.java(self.root / 'missing'))
         runner, = self.inventory(text)
         action, signals = self.reap(runner, lambda pid: text, yes=False)
         self.assertEqual([], signals)
@@ -2336,7 +2359,7 @@ class RunnerReapTest(Workspace):
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_term_escalates_only_after_ten_seconds(self):
-        text = self.ps_line(marker_command(self.root / 'missing'))
+        text = self.ps_line(self.java(self.root / 'missing'))
         runner, = self.inventory(text)
         action, signals = self.reap(runner, lambda pid: text, vanishes=False)
         self.assertEqual([(4242, cli.signal.SIGTERM, 0), (4242, cli.signal.SIGKILL, 10)], signals)
@@ -2344,7 +2367,7 @@ class RunnerReapTest(Workspace):
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_a_runner_exiting_during_escalation_is_counted_after_confirmation(self):
-        text = self.ps_line(marker_command(self.root / 'missing'))
+        text = self.ps_line(self.java(self.root / 'missing'))
         runner, = self.inventory(text)
         action, signals = self.reap(runner, lambda pid: text, vanishes=False, exits_on_escalation=True)
         self.assertEqual([(4242, cli.signal.SIGTERM, 0), (4242, cli.signal.SIGKILL, 10)], signals)
@@ -2355,53 +2378,105 @@ class RunnerReapTest(Workspace):
         session = self.run_dir / 'session.json'
         self.write_session(record(self.root, 4242))
         os.utime(session, (0, 0))
-        command = marker_command(self.root)
         for minutes, want in [(None, 'live'), (0, 'live'), (60, 'idle-past-ttl')]:
-            marker = f' -Ddev.loop.idle-minutes={minutes}' if minutes is not None else ''
-            text = self.ps_line(command.replace(' -classpath', marker + ' -classpath'))
+            text = self.ps_line(self.java(self.root, idle=minutes))
             runner, = self.inventory(text)
             self.assertEqual(want, runner['disposition'])
         (self.run_dir / 'tainted').touch()
         runner, = self.inventory(text)
         self.assertEqual('live', runner['disposition'])
 
-    # INTENT-TEST: LOOP-LIST-REAP-024
-    def test_global_list_and_reap_routes_need_no_root(self):
-        text = self.ps_line(marker_command(self.root / 'missing'))
-        for flag in ('--list', '--reap'):
-            with tempfile.TemporaryDirectory() as tmp:
-                ps = Path(tmp) / 'ps'
-                ps.write_text('#!/bin/sh\ncat <<\'EOF_PS\'\n' + text + 'EOF_PS\n')
-                ps.chmod(0o755)
-                result = subprocess.run([SCRIPT.with_name('warm-jvm'), flag], cwd=tmp,
-                                        env=dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH']),
-                                        capture_output=True, text=True, timeout=15)
-                self.assertEqual(0, result.returncode, result.stderr + result.stdout)
-                receipt = json.loads(result.stdout)
-                self.assertEqual('orphan-root-gone', receipt['runners'][0]['disposition'])
-                if flag == '--reap':
-                    self.assertIn('would-reap', result.stderr)
-                self.assertFalse((Path(tmp) / '.dev-loop').exists())
+    @contextmanager
+    def native_java(self, *app_args):
+        java, javac = shutil.which('java'), shutil.which('javac')
+        if not (java and javac) or sys.platform not in ('linux', 'darwin'):
+            self.skipTest('requires a JDK and Linux or macOS')
+        if sys.platform == 'darwin' and (java == '/usr/bin/java' or javac == '/usr/bin/javac'):
+            home = subprocess.run(['/usr/libexec/java_home'], capture_output=True, text=True, timeout=10)
+            if home.returncode:
+                self.skipTest('requires an installed macOS JDK')
+            java, javac = (str(Path(home.stdout.strip()) / 'bin' / tool) for tool in ('java', 'javac'))
+            if not (os.access(java, os.X_OK) and os.access(javac, os.X_OK)):
+                self.skipTest('requires an installed macOS JDK')
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'main.java'
+            source.write_text('package clojure; public class main {'
+                              'public static void main(String[] args) throws Exception {'
+                              'System.out.println("ready"); System.in.read(); }}')
+            subprocess.run([javac, '-d', tmp, str(source)], check=True, timeout=30)
+            argv = self.java(Path(tmp) / 'missing')
+            argv[0] = java
+            argv[argv.index('-classpath') + 1] = tmp
+            argv.extend(app_args)
+            env = dict(os.environ, SUBLIME_ARGV_TEST='a b')
+            env.pop('JDK_JAVA_OPTIONS', None)
+            env.pop('_JAVA_OPTIONS', None)
+            with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as child:
+                try:
+                    self.assertTrue(select.select([child.stdout], [], [], 15)[0], 'Java child did not start')
+                    self.assertEqual(b'ready\n', child.stdout.readline())
+                    yield child.pid, argv, tmp
+                finally:
+                    child.stdin.close()
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
 
     # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_global_list_and_reap_routes_need_no_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            argv = self.java(folder / 'missing root -Dx')
+            matching = self.ps_line(argv)
+            mismatched = self.ps_line([*argv, 'ps-only argument'], pid=5050)
+            warm = shutil.copy2(SCRIPT.with_name('warm-jvm'), folder)
+            loop = folder / SCRIPT.name
+            loop.write_text(
+                '#!/usr/bin/env python3\n'
+                'from functools import partial\n'
+                'import sys\n'
+                f'sys.path.insert(0, {str(Path(__file__).parent)!r})\n'
+                'from test_sublime_loop import cli\n'
+                f'cli.read_runner_ps = lambda pid=None: {matching + mismatched!r}\n'
+                f'cli.runner_rows = partial(cli.runner_rows, read=lambda pid: ({argv!r}, []), start=lambda pid: 100)\n'
+                'sys.exit(cli.main())\n'
+            )
+            loop.chmod(0o755)
+            for flag in ('--list', '--reap'):
+                result = subprocess.run([warm, flag], cwd=tmp, capture_output=True, text=True, timeout=15)
+                self.assertEqual(0, result.returncode, result.stderr + result.stdout)
+                receipt = json.loads(result.stdout)
+                rows = receipt['runners']
+                self.assertEqual('orphan-root-gone', rows[0]['disposition'])
+                self.assertEqual(str(folder / 'missing root -Dx'), rows[0]['root'])
+                self.assertNotIn('_identity', rows[0])
+                if flag == '--reap':
+                    self.assertEqual(1, len(rows))
+                    self.assertEqual('would-reap', rows[0]['action'])
+                else:
+                    self.assertEqual(2, len(rows))
+                    self.assertEqual('unverifiable', rows[1]['disposition'])
+                self.assertFalse((folder / '.dev-loop').exists())
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
     def test_non_java_and_ambiguous_markers_are_unverifiable(self):
-        command = marker_command(self.root / 'missing')
-        mutated = [
-            command.replace('/usr/bin/java', '/usr/bin/fake'),
-            command.replace(' -classpath', ' -Dclojure.basis=a -Dclojure.basis=b -classpath'),
-            command.replace(' -classpath', ' -classpath duplicate -classpath'),
-        ]
-        for rendered in mutated:
-            with self.subTest(rendered=rendered):
-                text = self.ps_line(rendered)
-                runner, = self.inventory(text)
-                self.assertEqual('unverifiable', runner['disposition'])
-                _, signals = self.reap(runner, lambda pid: text)
-                self.assertEqual([], signals)
+        java = self.java(self.root / 'missing')
+        self.assertEqual([], self.inventory(self.ps_line(['/usr/bin/fake', *java[1:]])))
+        repeated_basis = [*java[:4], '-Dclojure.basis=a', '-Dclojure.basis=b', *java[4:]]
+        runner, = self.inventory(self.ps_line(repeated_basis))
+        self.assertEqual('orphan-root-gone', runner['disposition'])
+        ambiguous = [*java[:4], '-classpath', 'duplicate', *java[4:]]
+        text = self.ps_line(ambiguous)
+        runner, = self.inventory(text)
+        self.assertEqual('unverifiable', runner['disposition'])
+        _, signals = self.reap(runner, lambda pid: text)
+        self.assertEqual([], signals)
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_matching_session_that_appears_after_listing_is_protected(self):
-        text = self.ps_line(marker_command(self.root))
+        text = self.ps_line(self.java(self.root))
         runner, = self.inventory(text)
         self.assertEqual('orphan-superseded', runner['disposition'])
         self.write_session(record(self.root, 4242))
@@ -2411,7 +2486,7 @@ class RunnerReapTest(Workspace):
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_busy_cli_lock_prevents_reaping(self):
-        text = self.ps_line(marker_command(self.root))
+        text = self.ps_line(self.java(self.root))
         runner, = self.inventory(text)
         with (self.run_dir / 'lock').open('w') as lock:
             cli.fcntl.flock(lock, cli.fcntl.LOCK_EX)
@@ -2419,6 +2494,7 @@ class RunnerReapTest(Workspace):
         self.assertEqual(('skipped', []), (action['action'], signals))
 
     # INTENT-TEST: LOOP-LIST-REAP-024
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
     def test_native_ps_columns_match_runner_parser(self):
         pid = os.getpid()
         metadata = cli.read_runner_ps(pid).strip().split(None, 9)
@@ -2431,14 +2507,15 @@ class RunnerReapTest(Workspace):
         options = [argument[2:] for argument in launch if argument.startswith('-J')]
         java = ['/usr/bin/java', *options, '-Dclojure.basis=/tmp/deps.basis', '-classpath', 'dependencies',
                 'clojure.main', '-m', cli.RUNNER_NS]
-        runner, = self.inventory(' '.join([*metadata[:9], *java]))
+        self.argv_by_pid[pid] = java
+        runner, = self.inventory(' '.join(metadata[:9]) + ' ' + ' '.join(java))
         self.assertEqual((pid, ' '.join(metadata[1:6]), metadata[6], int(metadata[7])),
                          (runner['pid'], runner['start'], runner['age'], runner['rss_kib']))
         self.assertEqual((str(root), GEN, 5), (runner['root'], runner['generation'], runner['idle_minutes']))
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_separate_process_record_lock_prevents_reaping(self):
-        text = self.ps_line(marker_command(self.root))
+        text = self.ps_line(self.java(self.root))
         runner, = self.inventory(text)
         locker = ('import fcntl, sys\n'
                   'with open(sys.argv[1], "a") as lock:\n'
@@ -2463,7 +2540,7 @@ class RunnerReapTest(Workspace):
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_existing_root_without_session_and_lock_cannot_prove_an_orphan(self):
-        text = self.ps_line(marker_command(self.root))
+        text = self.ps_line(self.java(self.root))
         proposal, = self.inventory(text)
         self.assertEqual('orphan-superseded', proposal['disposition'])
         (self.run_dir / 'lock').unlink()
@@ -2497,7 +2574,7 @@ class RunnerReapTest(Workspace):
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_young_runner_without_session_is_booting(self):
         for age in ('00:35', '08:29', '00:08:29'):
-            text = self.ps_line(marker_command(self.root), age=age)
+            text = self.ps_line(self.java(self.root), age=age)
             runner, = self.inventory(text)
             self.assertEqual('booting', runner['disposition'])
             _, signals = self.reap(runner, lambda pid: text)
@@ -2506,7 +2583,7 @@ class RunnerReapTest(Workspace):
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_old_runner_without_session_is_reapable_when_lock_is_free(self):
         for age in ('08:30', '02:30:50', '1-00:00:00'):
-            text = self.ps_line(marker_command(self.root), age=age)
+            text = self.ps_line(self.java(self.root), age=age)
             runner, = self.inventory(text)
             self.assertEqual('orphan-superseded', runner['disposition'])
             _, signals = self.reap(runner, lambda pid: text)
@@ -2514,10 +2591,220 @@ class RunnerReapTest(Workspace):
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_old_runner_without_session_is_booting_while_cli_lock_is_held(self):
-        text = self.ps_line(marker_command(self.root))
+        text = self.ps_line(self.java(self.root))
         with (self.run_dir / 'lock').open('w') as lock:
             cli.fcntl.flock(lock, cli.fcntl.LOCK_EX)
             runner, = self.inventory(text)
             self.assertEqual('booting', runner['disposition'])
             _, signals = self.reap(runner, lambda pid: text)
         self.assertEqual([], signals)
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_verified_java_launch_shapes(self):
+        root = self.root / 'missing space -Dx'
+        java = self.java(root, idle=5)
+        _, heap, generation, root_option, idle, cp, cp_value, *main = java
+        golden = [java[0], '-XX:-OmitStackTraceInFastThrow', '-Dfrom.java.opts=a b',
+                  '-Dfrom.alias.jvm.opts=yes', heap, generation, root_option, idle,
+                  '-Dclojure.basis=/tmp/deps.basis', cp, cp_value, *main]
+        cases = [
+            golden,
+            [*golden, 'with spaces', '', '-Ddev.loop.root=/ignored'],
+            [java[0], root_option, '-XX:+UseSerialGC', generation, '-Dclojure.basis=x',
+             idle, cp, cp_value, *main],
+            [*java[:5], '--add-opens', 'java.base/java.lang=ALL-UNNAMED',
+             '--sun-misc-unsafe-memory-access=allow', *java[5:]],
+            [*java[:5], '--class-path=x', 'clojure.main', '--main', cli.RUNNER_NS],
+            [*java[:6], 'prefix clojure.main -m kaocha-sublime.runner', *main],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                runner, = self.inventory(self.ps_line(argv))
+                self.assertEqual(('orphan-root-gone', GEN, str(root), 5),
+                                 (runner['disposition'], runner['generation'],
+                                  runner['root'], runner['idle_minutes']))
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_unverifiable_java_launch_shapes(self):
+        java = self.java(self.root / 'missing', idle=5)
+        refused = [
+            ['--module=another.application/main'], ['-m', 'mod/main'], ['--module', 'x'],
+            ['-jar', 'app.jar'], ['--source', '21'], ['@args'], ['-cp', '@f'],
+            ['--source=21'], ['-d'], ['--describe-module', 'x'],
+            ['--add-opens', '--module=other/main'], ['--unknown-option', 'value'],
+            ['-cp', 'duplicate'],
+        ]
+        cases = [([java[0], *options, *java[1:]], []) for options in refused]
+        cases.extend([
+            (java, ['JDK_JAVA_OPTIONS=--add-opens']),
+            (java, ['_JAVA_OPTIONS=-Ddev.loop.root=/actual']),
+        ])
+        cases.append(([java[0], cli.ROOT_PROP[:-1], *java[1:]], []))
+        for marker_index, invalid in [(2, cli.GENERATION_PROP + '-' * 36),
+                                      (3, cli.ROOT_PROP + 'relative'),
+                                      (4, cli.IDLE_PROP + '1234567')]:
+            cases.extend([([java[0], java[marker_index], *java[1:]], []),
+                          ([(invalid if i == marker_index else arg) for i, arg in enumerate(java)], [])])
+        cases.append(([java[0], *java[5:], *java[2:5]], []))
+        cases.append(([java[0], *java[1:3], '--add-opens', java[3], *java[4:]], []))
+        cases.append(([java[0], *java[1:3], '-cp', java[3], *java[-3:]], []))
+        for argv, env in cases:
+            with self.subTest(argv=argv, env=env):
+                read = lambda pid: (argv, env)
+                text = self.ps_line(argv)
+                runner, = self.inventory(text, read)
+                self.assertEqual('unverifiable', runner['disposition'])
+                _, signals = self.reap(runner, lambda pid: text, read=read)
+                self.assertEqual([], signals)
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_unreadable_or_unbound_argv_is_never_signalled(self):
+        java = self.java(self.root / 'missing')
+        text = self.ps_line(java)
+
+        def unreadable(error):
+            def read(pid):
+                raise error
+            return read
+
+        for read in (unreadable(PermissionError('argv')), unreadable(OSError('environment')),
+                     lambda pid: ([*java, 'different'], [])):
+            with self.subTest(read=read):
+                runner, = self.inventory(text, read)
+                self.assertEqual('unverifiable', runner['disposition'])
+                _, signals = self.reap(runner, lambda pid: text, read=read)
+                self.assertEqual([], signals)
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_java_decoys_are_not_listed(self):
+        java = self.java(self.root)
+        decoys = [
+            [*java[:-1], 'another.app', cli.RUNNER_NS],
+            [*java[:-1], cli.RUNNER_NS + '2'],
+            ['/bin/bash', '/bin/clojure', '-m', cli.RUNNER_NS],
+            [*java[:6], 'clojure.tools.deps.script.make-classpath2', *java[-3:]],
+            ['/bin/other', *java[1:]],
+            ['', *java[1:]],
+            [],
+        ]
+        text = self.ps_line(java)
+        for argv in decoys:
+            with self.subTest(argv=argv):
+                self.assertEqual([], self.inventory(text, lambda pid: (argv, [])))
+
+        data = struct.pack('=i', len(java)) + b'/bin/bash\0\0' + os.fsencode('\0'.join([*java, '']))
+        self.assertEqual([], self.inventory(text, lambda pid: cli.parse_procargs(data)))
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_incomplete_classpath_option_is_unknown(self):
+        self.assertIsNone(cli.launch_shape(['/usr/bin/java', '-cp'], []))
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_reap_skips_same_pid_after_exec(self):
+        java = self.java(self.root / 'missing')
+        text = self.ps_line(java)
+        runner, = self.inventory(text)
+        replacement = self.ps_line([*java, 'different app argument'])
+        action, signals = self.reap(runner, lambda pid: replacement)
+        self.assertEqual(('skipped', []), (action['action'], signals))
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux uses exact process start ticks')
+    def test_reap_skips_reused_pid_within_the_same_second(self):
+        text = self.ps_line(self.java(self.root / 'missing'))
+        runner, = self.inventory(text)
+        action, signals = self.reap(runner, lambda pid: text, start=lambda pid: 101)
+        self.assertEqual(('skipped', []), (action['action'], signals))
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_native_argv_preserves_argument_boundaries(self):
+        with self.native_java('a b', '', '-Dx= y') as (pid, argv, _):
+            actual, env = cli.read_argv(pid)
+            self.assertEqual(argv, actual)
+            self.assertIn('SUBLIME_ARGV_TEST=a b', env)
+            with cli.reap_target(pid) as send:
+                send(0)
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_native_reap_confirms_exit_before_parent_collects_child(self):
+        @contextmanager
+        def target(pid):
+            with cli.reap_target(pid) as send:
+                def signal_and_wait_for_zombie(sig):
+                    send(sig)
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if cli.read_runner_ps(pid).split(None, 9)[8].startswith('Z'):
+                            return
+                        time.sleep(.01)
+                    self.fail('the child did not exit after the signal')
+                yield signal_and_wait_for_zombie
+
+        with self.native_java() as (pid, _, _):
+            row, = cli.runner_rows(cli.read_runner_ps(pid))
+            runner = cli.runner_disposition(row, time.time())
+            result = cli.reap_runner(runner, True, cli.read_runner_ps, target, time.monotonic, time.sleep, time.time)
+            self.assertEqual(('reaped', runner['rss_kib']), (result['action'], result['rss_freed_kib']))
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_macos_procargs_buffer(self):
+        data = (struct.pack('=i', 4) + b'/usr/bin/java\0\0\0/usr/bin/java\0a b\0\0-Dx= y\0'
+                b'EMPTY=\0OTHER=a=b\0')
+        self.assertEqual((['/usr/bin/java', 'a b', '', '-Dx= y'], ['EMPTY=', 'OTHER=a=b']),
+                         cli.parse_procargs(data))
+        for incomplete in (data[:-2], data.split(b'EMPTY=', 1)[0]):
+            with self.subTest(incomplete=incomplete), self.assertRaises(OSError):
+                cli.parse_procargs(incomplete)
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_macos_empty_argv0_cannot_bind(self):
+        argv = self.java(self.root / 'missing')
+        raw = os.fsencode('\0'.join(['', *argv, 'VAR=value', '']))
+        data = struct.pack('=i', len(argv) + 1) + b'/usr/bin/java\0\0' + raw
+        text = self.ps_line(['', *argv])
+        runner, = self.inventory(text, lambda pid: cli.parse_procargs(data))
+        self.assertEqual('unverifiable', runner['disposition'])
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_macos_truncated_procargs_buffer(self):
+        for raw in (b'', b'/usr/bin/java', b'/usr/bin/java\0\0java\0unfinished',
+                    b'/usr/bin/java\0\0java\0'):
+            with self.subTest(raw=raw), self.assertRaises(OSError):
+                cli.parse_procargs(struct.pack('=i', 2) + raw)
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_reap_read_error_does_not_confirm_exit(self):
+        text = self.ps_line(self.java(self.root / 'missing'))
+        runner, = self.inventory(text)
+
+        def read(pid):
+            if signalled and source == 'argv':
+                raise error
+            return self.read_argv(pid)
+
+        def ps(pid):
+            if signalled and source == 'ps':
+                raise error
+            return text
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def target(pid):
+            return nullcontext(signalled.append)
+
+        cases = [
+            ('argv', PermissionError('cannot read argv'), ('unconfirmed', 0)),
+            ('argv', FileNotFoundError('cannot read proc entry'), ('unconfirmed', 0)),
+            ('ps', subprocess.CalledProcessError(3, 'ps'), ('unconfirmed', 0)),
+            ('argv', ProcessLookupError(), ('reaped', self.owned_rss)),
+        ]
+        for source, error, expected in cases:
+            with self.subTest(source=source, error=error):
+                signalled = []
+                elapsed = 0
+                action = cli.reap_runner(runner, True, ps, target, lambda: elapsed, sleep,
+                                         lambda: self.now, read=read, start=self.start_ticks)
+                self.assertEqual([cli.signal.SIGTERM], signalled)
+                self.assertEqual(expected, (action['action'], action['rss_freed_kib']))

@@ -12,7 +12,8 @@ appended last), so a repo alias never names this library's path and worktrees wo
 Uses the installed clj-nrepl-eval client, not a bencode copy.
 """
 import argparse
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
+import ctypes
 import datetime
 import fcntl
 import hashlib
@@ -605,9 +606,79 @@ def session_owner():
 
 # INTENT: LOOP-LIST-REAP-024
 REAPABLE = frozenset(('orphan-root-gone', 'orphan-superseded', 'idle-past-ttl'))
-REAP_OPTIONS = re.compile(
-    r' ' + re.escape(GENERATION_PROP) + r'([0-9a-f-]{36}) ' + re.escape(ROOT_PROP) + r'(/.*?)'
-    r'(?: ' + re.escape(IDLE_PROP) + r'([0-9]+))?(?: -Dclojure\.basis=.+)?$')
+# INTENT: LOOP-REAP-LAUNCH-SHAPE-032
+CLASSPATH_OPTIONS = ('-cp', '-classpath', '--class-path')
+JAVA_VALUE_OPTIONS = (*CLASSPATH_OPTIONS, '-p', '--module-path', '--upgrade-module-path',
+                      '--add-modules', '--add-opens', '--add-exports', '--add-reads',
+                      '--patch-module', '--limit-modules', '--enable-native-access')
+REFUSED_JAVA_OPTION = re.compile(r'@|--(?:module|source|describe-module)(?:=|\Z)|-(?:jar|m|d)\Z')
+
+def launch_shape(argv, env):
+    """Return launcher options for a runner, False for a different launch, or None if unknown."""
+    if not argv or os.path.basename(argv[0]) != 'java':
+        return False
+    if any(re.match(r'(?:JDK_JAVA_OPTIONS|_JAVA_OPTIONS)=.', entry, re.DOTALL) for entry in env):
+        return None
+    options = []
+    args = iter(argv[1:])
+    for arg in args:
+        if REFUSED_JAVA_OPTION.match(arg):
+            return None
+        if not arg.startswith('-'):
+            if arg == 'clojure.main' and next(args, None) in ('-m', '--main') and next(args, None) == RUNNER_NS:
+                classpaths = sum(opt in CLASSPATH_OPTIONS or opt.startswith('--class-path=') for opt in options)
+                return options if classpaths == 1 else None
+            return False
+        if arg in JAVA_VALUE_OPTIONS:
+            value = next(args, None)
+            if value is None or REFUSED_JAVA_OPTION.match(value):
+                return None
+        elif not (arg.startswith(('-D', '-X', '-javaagent:', '-agentlib:', '-agentpath:'))
+                  or re.fullmatch(r'-(?:ea|da|esa|dsa|verbose)(?::.*)?', arg)
+                  or arg in ('-server', '--enable-preview') or re.match(r'--[\w-]+=', arg)):
+            return None
+        options.append(arg)
+
+def parse_procargs(data):
+    argc = int.from_bytes(data[:4], sys.byteorder, signed=True)
+    exe, sep, tail = data[4:].partition(b'\0')
+    if not sep or not exe or argc < 1:
+        raise OSError('invalid KERN_PROCARGS2 executable or argument count')
+    if os.path.basename(exe) != b'java':
+        return [], []  # The kernel identified a different executable.
+    # Padding and an empty argv[0] look alike here. The ps binding is required.
+    parts = tail.lstrip(b'\0').split(b'\0', argc)
+    if len(parts) <= argc or not parts[-1].strip(b'\0') or not parts[-1].endswith(b'\0'):
+        raise OSError('KERN_PROCARGS2 arguments or environment incomplete')
+    return list(map(os.fsdecode, parts[:-1])), os.fsdecode(parts[-1]).split('\0')[:-1]
+
+def read_argv(pid):
+    if sys.platform == 'linux':
+        proc = Path('/proc') / str(pid)
+        argv, env = ((proc / name).read_bytes().split(b'\0') for name in ('cmdline', 'environ'))
+        if argv[-1] or env[-1]:
+            raise OSError('unterminated /proc argument or environment')
+        return list(map(os.fsdecode, argv[:-1])), list(map(os.fsdecode, env[:-1]))
+    if sys.platform == 'darwin':
+        libc = ctypes.CDLL(None, use_errno=True)
+        argmax, size = ctypes.c_int(), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+        if libc.sysctlbyname(b'kern.argmax', ctypes.byref(argmax), ctypes.byref(size), None, ctypes.c_size_t(0)):
+            raise OSError(ctypes.get_errno(), 'sysctl kern.argmax')
+        data = ctypes.create_string_buffer(argmax.value)
+        size.value = len(data)
+        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, pid
+        error = libc.sysctl(mib, 3, data, ctypes.byref(size), None, ctypes.c_size_t(0))
+        if error or size.value >= len(data):
+            raise OSError(ctypes.get_errno() if error else 0, 'incomplete sysctl KERN_PROCARGS2')
+        return parse_procargs(data.raw[:size.value])
+    raise OSError('kernel argument vectors are unsupported on this platform')
+
+def runner_start(pid):
+    if sys.platform == 'linux':
+        # The comm field may contain spaces and parentheses. Field 22 follows it.
+        fields = (Path('/proc') / str(pid) / 'stat').read_bytes().rsplit(b')', 1)[-1].split()
+        return int(fields[19])
+
 
 def read_runner_ps(pid=None):
     select = ['-p', str(pid)] if pid is not None else ['-ax']
@@ -618,21 +689,33 @@ def read_runner_ps(pid=None):
     return result.stdout
 
 
-def runner_rows(output):
+def runner_rows(output, read=read_argv, start=runner_start):
     for line in output.splitlines():
-        fields = line.rstrip().split(None, 9)
-        if (len(fields) != 10 or fields[8].startswith('Z') or not fields[9].endswith(' clojure.main -m ' + RUNNER_NS)
+        fields = line.split(None, 9)
+        if (len(fields) != 10 or fields[8].startswith('Z') or RUNNER_NS not in fields[9]
                 or not fields[0].isdecimal() or int(fields[0]) < 2 or not fields[7].isdecimal()):
             continue
         pid, age, rss, command = fields[0], fields[6], fields[7], fields[9]
-        prefix, separator, _ = command.partition(' -classpath ')
-        match = REAP_OPTIONS.search(prefix) if separator and Path(command.split(None, 1)[0]).name == 'java' else None
-        if match and (re.search(r'[?\\\x00-\x1f]| -\S', match[2]) or command.count(separator) != 1 or any(
-                prefix.count(' ' + prop) > 1 for prop in (GENERATION_PROP, ROOT_PROP, IDLE_PROP, '-Dclojure.basis='))):
-            match = None  # ps flattens argv. Ambiguous paths cannot prove a deletion.
-        generation, root, ttl = match.groups() if match else (None, None, None)
+        process_id = int(pid)
+        generation = root = ttl = identity = None
+        with suppress(OSError, IndexError, ValueError):  # Keep candidates with unavailable kernel evidence.
+            ticks = start(process_id)
+            argv, env = read(process_id)
+            options = launch_shape(argv, env)
+            if options is False or (options is None and not any(
+                    a == 'clojure.main' and b in ('-m', '--main') and c == RUNNER_NS
+                    for a, b, c in zip(argv, argv[1:], argv[2:]))):
+                continue
+            if options is not None and ' '.join(argv) == command and start(process_id) == ticks:
+                gens, roots, idles = ([arg[len(prop):] for arg in options if arg.startswith(prop) or arg == prop[:-1]]
+                                     for prop in (GENERATION_PROP, ROOT_PROP, IDLE_PROP))
+                if (len(gens) == len(roots) == 1 and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', gens[0])
+                        and os.path.isabs(roots[0]) and (not idles or len(idles) == 1 and re.fullmatch(r'[0-9]{1,6}', idles[0]))):
+                    generation, root, ttl = gens[0], roots[0], idles[0] if idles else None
+                    identity = (ticks, tuple(argv))
         yield {'pid': int(pid), 'start': ' '.join(fields[1:6]), 'age': age, 'rss_kib': int(rss),
-               'generation': generation, 'root': root, 'idle_minutes': int(ttl) if ttl is not None else None}
+               'generation': generation, 'root': root, 'idle_minutes': int(ttl) if ttl is not None else None,
+               '_identity': identity}
 
 def runner_disposition(row, now, *, locked=False):
     row = dict(row, idle_s=None, owner=None, disposition='unverifiable')
@@ -682,26 +765,43 @@ def runner_disposition(row, now, *, locked=False):
                 disposition='idle-past-ttl' if expired else 'live')
 
 
-def reap_runner(row, yes, ps, kill, clock, sleep, now):
+@contextmanager
+def reap_target(pid):
+    if sys.platform == 'linux':
+        with os.fdopen(os.pidfd_open(pid), 'rb', buffering=0) as handle:
+            yield lambda sig: signal.pidfd_send_signal(handle.fileno(), sig)
+    else:  # macOS has a PID reuse window between revalidation and kill.
+        yield lambda sig: os.kill(pid, sig)
+
+def reap_runner(row, yes, ps, target, clock, sleep, now, *, read=read_argv, start=runner_start):
     def report(action, freed=0):
         return dict(row, action=action, rss_freed_kib=freed)
 
     def still_same():
-        keys = ('pid', 'start', 'generation', 'root', 'idle_minutes')
-        return any(all(current[key] == row[key] for key in keys) for current in runner_rows(ps(row['pid'])))
+        keys = ('pid', 'start', 'generation', 'root', 'idle_minutes', '_identity')
+        return any(all(current.get(key) == row[key] for key in keys)
+                   for current in runner_rows(ps(row['pid']), read, start))
 
     def wait_for_exit(seconds):
         deadline = clock() + seconds
-        while (remaining := deadline - clock()) > 0 and still_same():
-            sleep(min(.2, remaining))
-        return not still_same()
+        try:
+            while (fields := ps(row['pid']).split(None, 9)) and not fields[8].startswith('Z'):
+                read(row['pid'])
+                if (remaining := deadline - clock()) <= 0:
+                    return False
+                sleep(min(.2, remaining))
+        except ProcessLookupError:
+            pass
+        except (FileNotFoundError, BlockingIOError, IndexError) as exc:
+            raise OSError(str(exc)) from exc
+        return True
 
     disposition = row['disposition']
     if disposition not in REAPABLE or not yes:
         return report('would-reap' if disposition in REAPABLE else 'skipped')
     lock_path = Path(row['root']) / '.dev-loop' / 'lock'
     try:
-        with (nullcontext() if disposition == 'orphan-root-gone' else lock_path.open('r+')) as lock:
+        with (nullcontext() if disposition == 'orphan-root-gone' else lock_path.open('r+')) as lock, target(row['pid']) as send:
             if lock is not None:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -709,13 +809,13 @@ def reap_runner(row, yes, ps, kill, clock, sleep, now):
                 if runner_disposition(row, now(), locked=lock is not None)['disposition'] != disposition or not still_same():
                     return report('skipped')
                 try:
-                    kill(row['pid'], sig)
+                    send(sig)
                 except ProcessLookupError:
                     return report('skipped') if sig == signal.SIGTERM else report('reaped', row['rss_kib'])
                 if wait_for_exit(timeout):
                     return report('reaped', row['rss_kib'])
             return report('unconfirmed')
-    except (FileNotFoundError, BlockingIOError):
+    except (FileNotFoundError, BlockingIOError, ProcessLookupError):
         return report('skipped')
     except (OSError, subprocess.CalledProcessError) as exc:
         return dict(report('unconfirmed'), error=str(exc))
@@ -726,12 +826,14 @@ def inventory_command(args, argv):
         raise ValueError('list takes no project options and reap takes only --yes')
     rows = [runner_disposition(row, time.time()) for row in runner_rows(read_runner_ps())]
     if args.command == 'reap':
-        rows = [reap_runner(row, args.yes, read_runner_ps, os.kill, time.monotonic, time.sleep, time.time)
+        rows = [reap_runner(row, args.yes, read_runner_ps, reap_target, time.monotonic, time.sleep, time.time)
                 for row in rows if row['disposition'] in REAPABLE]
         for row in rows:
             print(f"{row['action']} pid={row['pid']} {row['disposition']} "
                   f"rss_kib={row['rss_kib']} rss_freed_kib={row['rss_freed_kib']}", file=sys.stderr)
     status = 'unknown' if any(row.get('action') == 'unconfirmed' for row in rows) else 'ready'
+    for row in rows:
+        row.pop('_identity', None)
     print(json.dumps({'schema': 'dev-loop.v1', 'status': status, 'runners': rows}))
     return 0 if status == 'ready' else 2
 
