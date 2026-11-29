@@ -2066,8 +2066,8 @@ class RunnerReapTest(Workspace):
         super().setUp()
         (self.run_dir / 'lock').touch()
 
-    def ps_line(self, command, pid=4242, started='Sun Nov 29 06:01:02 2026'):
-        return f'{pid} {started} 02:30:50 {self.owned_rss} Sl {command}\n'
+    def ps_line(self, command, pid=4242, started='Sun Nov 29 06:01:02 2026', age='02:30:50'):
+        return f'{pid} {started} {age} {self.owned_rss} Sl {command}\n'
 
     def inventory(self, text):
         return [cli.runner_disposition(row, self.now) for row in cli.runner_rows(text)]
@@ -2267,6 +2267,8 @@ class RunnerReapTest(Workspace):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
             try:
                 self.assertEqual('locked\n', child.stdout.readline())
+                listing, = self.inventory(text)
+                self.assertEqual('booting', listing['disposition'])
                 action, signals = self.reap(runner, lambda pid: text)
                 self.assertEqual(('skipped', []), (action['action'], signals))
             finally:
@@ -2309,3 +2311,31 @@ class RunnerReapTest(Workspace):
                 self.assertEqual(('dev-loop.v1', 'unknown'), (receipt['schema'], receipt['status']))
                 self.assertIn(error, receipt['error'])
                 self.assertNotIn('Traceback', result.stderr)
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_young_runner_without_session_is_booting(self):
+        for age in ('00:35', '08:29', '00:08:29'):
+            text = self.ps_line(marker_command(self.root), age=age)
+            runner, = self.inventory(text)
+            self.assertEqual('booting', runner['disposition'])
+            _, signals = self.reap(runner, lambda pid: text)
+            self.assertEqual([], signals)
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_old_runner_without_session_is_reapable_when_lock_is_free(self):
+        for age in ('08:30', '02:30:50', '1-00:00:00'):
+            text = self.ps_line(marker_command(self.root), age=age)
+            runner, = self.inventory(text)
+            self.assertEqual('orphan-superseded', runner['disposition'])
+            _, signals = self.reap(runner, lambda pid: text)
+            self.assertEqual([(4242, cli.signal.SIGTERM, 0)], signals)
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_old_runner_without_session_is_booting_while_cli_lock_is_held(self):
+        text = self.ps_line(marker_command(self.root))
+        with (self.run_dir / 'lock').open('w') as lock:
+            cli.fcntl.flock(lock, cli.fcntl.LOCK_EX)
+            runner, = self.inventory(text)
+            self.assertEqual('booting', runner['disposition'])
+            _, signals = self.reap(runner, lambda pid: text)
+        self.assertEqual([], signals)

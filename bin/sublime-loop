@@ -12,7 +12,7 @@ appended last), so a repo alias never names this library's path and worktrees wo
 Uses the installed clj-nrepl-eval client, not a bencode copy.
 """
 import argparse
-from contextlib import ExitStack, suppress
+from contextlib import nullcontext, suppress
 import datetime
 import fcntl
 import hashlib
@@ -604,7 +604,6 @@ REAP_OPTIONS = re.compile(
     r' ' + re.escape(GENERATION_PROP) + r'([0-9a-f-]{36}) ' + re.escape(ROOT_PROP) + r'(/.*?)'
     r'(?: ' + re.escape(IDLE_PROP) + r'([0-9]+))?(?: -Dclojure\.basis=.+)?$')
 
-
 def read_runner_ps(pid=None):
     select = ['-p', str(pid)] if pid is not None else ['-ax']
     result = subprocess.run(['ps', '-ww', *select, '-o', 'pid=,lstart=,etime=,rss=,stat=,command='],
@@ -617,11 +616,10 @@ def read_runner_ps(pid=None):
 def runner_rows(output):
     for line in output.splitlines():
         fields = line.rstrip().split(None, 9)
-        if len(fields) != 10 or fields[8].startswith('Z') or not fields[9].endswith(' clojure.main -m ' + RUNNER_NS):
+        if (len(fields) != 10 or fields[8].startswith('Z') or not fields[9].endswith(' clojure.main -m ' + RUNNER_NS)
+                or not fields[0].isdecimal() or int(fields[0]) < 2 or not fields[7].isdecimal()):
             continue
         pid, age, rss, command = fields[0], fields[6], fields[7], fields[9]
-        if not pid.isdecimal() or int(pid) < 2 or not rss.isdecimal():
-            continue
         prefix, separator, _ = command.partition(' -classpath ')
         match = REAP_OPTIONS.search(prefix) if separator and Path(command.split(None, 1)[0]).name == 'java' else None
         if match and (re.search(r'[?\\\x00-\x1f]| -\S', match[2]) or command.count(separator) != 1 or any(
@@ -631,8 +629,7 @@ def runner_rows(output):
         yield {'pid': int(pid), 'start': ' '.join(fields[1:6]), 'age': age, 'rss_kib': int(rss),
                'generation': generation, 'root': root, 'idle_minutes': int(ttl) if ttl is not None else None}
 
-
-def runner_disposition(row, now):
+def runner_disposition(row, now, *, locked=False):
     row = dict(row, idle_s=None, owner=None, disposition='unverifiable')
     if not row['generation']:
         return row
@@ -647,6 +644,19 @@ def runner_disposition(row, now):
     except FileNotFoundError as exc:
         if exc.filename == str(root):
             return dict(row, disposition='orphan-root-gone')
+        try:
+            days, _, elapsed = row['age'].rpartition('-')
+            seconds = sum(int(part) * 60**i for i, part in enumerate(reversed(elapsed.split(':'))))
+            if seconds + int(days or 0) * 86400 < BOOT_MAX_S + 60:
+                return dict(row, disposition='booting')
+            if not locked:
+                with (state / 'lock').open() as lock:
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    fcntl.lockf(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            return dict(row, disposition='booting')
+        except (OSError, ValueError):
+            return row
         session = {}
     except (OSError, ValueError):
         return row
@@ -677,39 +687,30 @@ def reap_runner(row, yes, ps, kill, clock, sleep, now):
 
     def wait_for_exit(seconds):
         deadline = clock() + seconds
-        while still_same():
-            remaining = deadline - clock()
-            if remaining <= 0:
-                return False
+        while (remaining := deadline - clock()) > 0 and still_same():
             sleep(min(.2, remaining))
-        return True
+        return not still_same()
 
     disposition = row['disposition']
-    if disposition not in REAPABLE:
-        return report('skipped')
-    if not yes:
-        return report('would-reap')
+    if disposition not in REAPABLE or not yes:
+        return report('would-reap' if disposition in REAPABLE else 'skipped')
+    lock_path = Path(row['root']) / '.dev-loop' / 'lock'
     try:
-        with ExitStack() as resources:
-            if disposition != 'orphan-root-gone':
+        with (nullcontext() if disposition == 'orphan-root-gone' else lock_path.open('r+')) as lock:
+            if lock is not None:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for sig, timeout in ((signal.SIGTERM, 10), (signal.SIGKILL, 1)):
+                if runner_disposition(row, now(), locked=lock is not None)['disposition'] != disposition or not still_same():
+                    return report('skipped')
                 try:
-                    lock = resources.enter_context((Path(row['root']) / '.dev-loop' / 'lock').open('r+'))
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except (FileNotFoundError, BlockingIOError, PermissionError):
-                    return report('skipped')
-            if runner_disposition(row, now())['disposition'] != disposition or not still_same():
-                return report('skipped')
-            kill(row['pid'], signal.SIGTERM)
-            if not wait_for_exit(10):
-                if runner_disposition(row, now())['disposition'] != disposition or not still_same():
-                    return report('skipped')
-                with suppress(ProcessLookupError):
-                    kill(row['pid'], signal.SIGKILL)
-                if not wait_for_exit(1):
-                    return report('unconfirmed')
-            return report('reaped', row['rss_kib'])
-    except ProcessLookupError:
+                    kill(row['pid'], sig)
+                except ProcessLookupError:
+                    return report('skipped') if sig == signal.SIGTERM else report('reaped', row['rss_kib'])
+                if wait_for_exit(timeout):
+                    return report('reaped', row['rss_kib'])
+            return report('unconfirmed')
+    except (FileNotFoundError, BlockingIOError):
         return report('skipped')
     except (OSError, subprocess.CalledProcessError) as exc:
         return dict(report('unconfirmed'), error=str(exc))

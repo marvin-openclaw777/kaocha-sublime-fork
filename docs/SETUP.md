@@ -483,12 +483,15 @@ most 3 attempts.
   signalled.
 - **JVMs remain after their worktree is removed** — run `warm-jvm --list` from
   any directory. The receipt shows each runner's PID, root, generation, age, RSS
-  in KiB, idle evidence, owner information recorded for that generation, and
-  disposition. `warm-jvm --reap` previews the cleanup. Add `--yes` to send SIGTERM and, after 10 seconds, SIGKILL to eligible
+  in KiB, idle evidence, and disposition. Owner information appears when recorded
+  for that generation. Orphans without a matching record show no owner.
+  `warm-jvm --reap` previews the cleanup. Add `--yes` to send SIGTERM and, after 10 seconds, SIGKILL to eligible
   JVMs that still match the process identity. Each action reports estimated RSS freed.
   Eligible dispositions are `orphan-root-gone`, `orphan-superseded`, and
   `idle-past-ttl`. An existing root needs its state lock before cleanup can
-  proceed. Busy locks are skipped. Reap returns exit 2 when a signal or exit
+  proceed. A runner without a session is shown as `booting` during the startup
+  allowance plus 60 seconds or while the root lock is held. Reap skips it.
+  Busy locks are skipped. Reap returns exit 2 when a signal or exit
   cannot be confirmed. The owner is for display. Runners from before the
   idle-timeout marker can qualify through a missing root or superseded session.
 - **The runner retired between checks** — a new JVM defaults to 60 idle minutes.
