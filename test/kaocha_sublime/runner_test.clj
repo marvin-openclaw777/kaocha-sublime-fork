@@ -660,7 +660,109 @@
                                [{:root-exists? false :busy? true} nil]
                                [{:ttl-ms 0} nil]
                                [{:ttl-ms 0 :root-exists? false} :root-gone]]]
-      (is (= verdict (runner/lifetime-verdict (merge state changes))) (pr-str changes)))))
+      (is (= verdict (runner/lifetime-verdict (merge state changes))) (pr-str changes)))
+    (doseq [[previous-missing? verdict] [[false :idle-ttl] [true :root-gone]]]
+      (let [activity (atom {:last-activity (:last-activity state)
+                            :root-missing? previous-missing?})]
+        (is (= verdict (runner/watchdog-tick! activity (constantly (:now state))
+                                              (constantly false) (:ttl-ms state) :reason))
+            (if previous-missing? "second missing sample" "first missing sample"))))))
+
+;; INTENT-TEST: LOOP-SESSION-OWNERSHIP-025
+(deftest session-ownership-reads-top-level-fields-in-any-order
+  (let [session (java.io.File/createTempFile "runner-session" ".json")
+        fields {:root "\"root\": \"/project/\\\"quoted\\\"\""
+                :pid "\"pid\": 123"
+                :generation "\"generation\": \"ours\""}]
+    (try
+      (doseq [order [[:root :pid :generation] [:root :generation :pid]
+                     [:pid :root :generation] [:pid :generation :root]
+                     [:generation :root :pid] [:generation :pid :root]]]
+        (let [[a b c] (map fields order)]
+          (spit session (str " \n{\t\"port\": 5555,\n" a ",\n"
+                             "\"owner\": {\"generation\": \"theirs\", \"labels\": [true, null]},\n"
+                             b ",\n" c ",\n\"role\": \"test-only\"}\r\n"))
+          (is (#'runner/own-session? session "ours") (pr-str order))
+          (is (not (#'runner/own-session? session "theirs")) (pr-str order))))
+      (spit session "{\"r\\u006fot\":\"/project\",\"pid\":123,\"\\u0067eneration\":\"ours\\\\\\/\\u263a\"}")
+      (is (#'runner/own-session? session "ours\\/☺") "JSON escapes in keys and generation")
+      (let [prefix "{\"root\":\"/project\",\"pid\":123,\"generation\":\"ours\",\"extra\":"
+            open (apply str (repeat 12000 "["))
+            close (apply str (repeat 12000 "]"))]
+        (spit session (str prefix open "null" close "}"))
+        (is (#'runner/own-session? session "ours") "deep additional value")
+        (spit session (str prefix open "null" close ",}"))
+        (is (not (#'runner/own-session? session "ours")) "deep malformed object"))
+      (doseq [invalid ["{\"root\":\"/project\",\"pid\":123,\"generation\":\"ours\","
+                       "{\"root\":\"/project\",\"pid\":123,\"generation\":\"ours\"} junk"
+                       "{\"root\":\"/project\",\"pid\":123,\"generation\":\"ours\",\"owner\":[1,]}"
+                       "{\"root\":\"/project\",\"pid\":123,\"generation\":\"ours\",\"generation\":\"theirs\"}"
+                       "{\"root\":null,\"pid\":123,\"generation\":\"ours\"}"
+                       "{\"root\":\"/project\",\"pid\":123,\"generation\":7}"
+                       "{\"root\":\"/project\",\"pid\":\"123\",\"generation\":\"ours\"}"
+                       "{\"root\":\"/project\",\"pid\":123,\"owner\":{\"generation\":\"ours\"}}"]]
+        (spit session invalid)
+        (is (not (#'runner/own-session? session "ours")) invalid))
+      (finally (.delete session)))))
+
+;; INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+(deftest check-activity-logs-a-failed-touch
+  (let [activity (atom {:session (io/file "session.json") :last-activity -1})
+        original System/err
+        captured (java.io.ByteArrayOutputStream.)]
+    (with-open [errors (java.io.PrintStream. captured)]
+      (try
+        (System/setErr errors)
+        (with-redefs-fn {#'runner/lifetime activity
+                         #'runner/monotonic-ms (constantly 1000)
+                         #'runner/own-session? (fn [& _] (throw (java.io.IOException. "touch failed")))}
+          #(is (= :checked (#'runner/with-check-activity (constantly :checked)))))
+        (is (= 1000 (:last-activity @activity)))
+        (is (= (repeat 2 "DEV_LOOP_ACTIVITY could not update state: touch failed")
+               (filter #(str/starts-with? % "DEV_LOOP_ACTIVITY ")
+                       (str/split-lines (str captured)))))
+        (finally (System/setErr original))))))
+
+;; INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+(deftest watchdog-keeps-sampling-after-a-lock-error
+  (let [root (.toFile (java.nio.file.Files/createTempDirectory
+                       "runner-watchdog" (make-array java.nio.file.attribute.FileAttribute 0)))
+        dir (io/file root ".dev-loop")
+        step! @#'runner/watchdog-step!
+        samples (java.util.concurrent.Semaphore. 2)
+        first-sample? (atom true)
+        recovered (promise)]
+    (.mkdir dir)
+    (try
+      (with-open [replacement (java.io.RandomAccessFile. (io/file dir "lock") "rw")]
+        (with-redefs-fn
+          {#'runner/identity-data {:root (str root) :generation "ours"}
+           #'runner/lifetime (atom nil)
+           #'runner/wait-for-watchdog-sample! #(.acquire samples)
+           #'runner/watchdog-step!
+           (fn [dir generation activity _ root-exists? _ channel _]
+             (let [;; A closed FileChannel throws from the real tryLock call.
+                   channel (if (compare-and-set! first-sample? true false)
+                             (doto ^java.nio.channels.FileChannel channel .close)
+                             (.getChannel replacement))]
+               (reset! activity {:last-activity 0})
+               (step! dir generation activity (constantly 1000)
+                      root-exists? 1000 channel #(deliver recovered true))))}
+          (fn []
+            (let [watchdog (#'runner/start-watchdog! nil)]
+              (try
+                (is (= true (deref recovered 5000 :timeout)))
+                (finally
+                  (.setUncaughtExceptionHandler watchdog
+                                               (reify Thread$UncaughtExceptionHandler
+                                                 (uncaughtException [_ _ e]
+                                                   (when-not (instance? InterruptedException e)
+                                                     (.printStackTrace e)))))
+                  (.interrupt watchdog)
+                  (.join watchdog 1000)))))))
+      (finally
+        (doseq [file (reverse (file-seq root))]
+          (.delete file))))))
 
 ;; INTENT-TEST: LOOP-RUNNER-LIFETIME-023
 (deftest watchdog-waits-for-the-check
