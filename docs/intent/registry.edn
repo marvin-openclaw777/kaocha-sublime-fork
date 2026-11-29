@@ -344,4 +344,10 @@
            :test_nested_probe_stops_repeat_with_unknown_even_after_an_assertion_failure
            :test_nested_probe_in_the_final_repeat_iteration_exits_unknown
            :emergency-cleanup-releases-only-the-matching-lease :nested-refusal-during-finalization-is-counted]
-   :rationale "ks-56q: a nested admission refusal has no events file. It needs a typed reason and a warm check verdict that directs callers to the cold gate."}]}
+   :rationale "ks-56q: a nested admission refusal has no events file. It needs a typed reason and a warm check verdict that directs callers to the cold gate."}
+  {:id :LOOP-RUNNER-LIFETIME-023 :status :active
+   :ears "When a warm runner is between checks and its root is gone or its configured idle timeout has elapsed, it shall log the exit, publish its generation-bound exit record when the state directory still exists, retire only its own session, and exit successfully. Root loss wins over idle expiry. Attestation and check entry and exit renew activity. Up and status shall expose the last exit, and up shall record the launcher's owner as evidence."
+   :misreadings ["A busy check can be interrupted by the watchdog." "Zero disables the root check." "The recorded owner authorizes signalling."]
+   :boundaries ["Root gone while busy" "Attest just before expiry" "Custom timeout and zero" "Previously exited runner" "Superseded session"]
+   :tests [:lifetime-verdict-table :watchdog-waits-for-the-check :test_idle_minutes_reaches_the_runner :test_previous_exit_appears_in_status]
+   :rationale "ks-bf8, Gene's 2026-11-28 decision 6a after seven orphaned runners retained about 3.3 GB."}]}

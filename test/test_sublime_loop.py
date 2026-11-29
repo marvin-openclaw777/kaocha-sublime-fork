@@ -209,6 +209,40 @@ class StaleRecoveryTest(Workspace):
         self.assertEqual('unknown', receipt['status'])
 
 
+class RunnerLifetimeTest(Workspace):
+    # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+    def test_idle_minutes_reaches_the_runner(self):
+        def spawn(command, **kwargs):
+            self.assertIn('-J-Ddev.loop.idle-minutes=0', command)
+            self.write_session(record(self.root, 123, generation=kwargs['env']['DEV_LOOP_GENERATION']))
+            return mock.Mock()
+
+        owner = {'pid': 42, 'start': 'start', 'zmx_session': 'zmx', 'tty': 'tty'}
+        with mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
+                mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
+                mock.patch.object(cli.Loop, 'attest'), \
+                mock.patch.object(cli, 'session_owner', return_value=owner):
+            receipt, code = self.invoke('up', '--idle-minutes', '0')
+        self.assertEqual(('ready', 0, owner), (receipt['status'], code, receipt['owner']))
+        session = json.loads((self.run_dir / 'session.json').read_text())
+        self.assertEqual(owner, session['owner'])
+        self.assertEqual(60, cli.parse(['up']).idle_minutes)
+
+    # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+    def test_previous_exit_appears_in_status(self):
+        previous = {'reason': 'idle-ttl', 'generation': GEN, 'idle_s': 3600, 'at': '2026-11-29T06:00:00Z'}
+        (self.run_dir / 'exit.json').write_text(json.dumps(previous))
+        receipt, code = self.invoke('status')
+        self.assertEqual(('stopped', 0, previous),
+                         (receipt['status'], code, receipt.get('previous_exit')))
+        owner = {'pid': 42}
+        session = dict(record(self.root, 123, generation='new-generation'), owner=owner)
+        with mock.patch.object(cli.Loop, 'load_session', return_value=(session, None)):
+            receipt, code = self.invoke('status')
+        self.assertEqual(('ready', 0, previous, owner),
+                         (receipt['status'], code, receipt.get('previous_exit'), receipt.get('owner')))
+
+
 class FingerprintTest(Workspace):
     def test_environment_includes_library_sources_from_script_location(self):
         library = cli.LIBRARY
@@ -575,7 +609,8 @@ class BootFailedTest(Workspace):
                 return 0
             process.poll.side_effect = poll
             return process
-        with mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
+        with mock.patch.object(cli, 'session_owner', return_value={}), \
+                mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
                 mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
                 mock.patch.object(loop, 'attest'):
             session, _ = loop.boot()
@@ -622,6 +657,7 @@ class BootBudgetTest(Workspace):
                 mock.patch.object(cli, 'Loop', return_value=loop), \
                 mock.patch.object(cli, 'runner_command'), \
                 mock.patch.object(cli, 'runner_version', return_value={'commit': 'fake'}), \
+                mock.patch.object(cli, 'session_owner', return_value={}), \
                 mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
                 mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
                 mock.patch.object(loop, 'attest'), \
@@ -1683,7 +1719,8 @@ class ApprovedLoopContractsTest(Workspace):
         def spawn(command, **kwargs):
             self.write_session(dict(record(self.root, 123, generation=kwargs['env']['DEV_LOOP_GENERATION'])))
             return mock.Mock()
-        with mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
+        with mock.patch.object(cli, 'session_owner', return_value={}), \
+                mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
                 mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
                 mock.patch.object(cli, 'runner_version', return_value={'commit': 'boot-commit'}), \
                 mock.patch.object(loop, 'attest'):

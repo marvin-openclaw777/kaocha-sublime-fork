@@ -33,10 +33,13 @@ LIBRARY = Path(__file__).resolve().parent.parent
 RUNNER_NS = 'kaocha-sublime.runner'
 GENERATION_PROP = '-Ddev.loop.generation='
 ROOT_PROP = '-Ddev.loop.root='
+IDLE_PROP = '-Ddev.loop.idle-minutes='
+DEFAULT_IDLE_MINUTES = 60
 LIBRARY_ALIAS = ':kaocha-sublime/library'
 # What kaocha-sublime.runner needs beyond the library's own deps.edn (Clojure, Kaocha).
 # Pinned here, in a fingerprinted file, so a version change forces a JVM restart.
-RUNNER_DEPS = (('nrepl/nrepl', '1.3.1'), ('org.clojure/tools.namespace', '1.5.0'))
+RUNNER_DEPS = (('nrepl/nrepl', '1.3.1'), ('org.clojure/tools.namespace', '1.5.0'),
+               ('org.clojure/data.json', '2.5.1'))
 
 
 # ---------------------------------------------------------------- launch command
@@ -51,10 +54,10 @@ def library_sdeps(library=LIBRARY):
             json.dumps(str(library)) + '} ' + deps + '} :main-opts ["-m" "' + RUNNER_NS + '"]}}}')
 
 
-def runner_command(root, aliases, generation, library=LIBRARY):
+def runner_command(root, aliases, generation, library=LIBRARY, *, idle_minutes=DEFAULT_IDLE_MINUTES):
     return ['clojure', '-Sdeps', library_sdeps(library), '-J-Xms64m', '-J-Xmx512m',
             '-J' + GENERATION_PROP + generation, '-J' + ROOT_PROP + str(root),
-            '-M' + aliases + LIBRARY_ALIAS]
+            '-J' + IDLE_PROP + str(idle_minutes), '-M' + aliases + LIBRARY_ALIAS]
 
 
 def default_aliases(root):
@@ -583,6 +586,18 @@ def probe_process(pid):
     return {'exists': True, 'zombie': state.startswith('Z'), 'command': command}
 
 
+def session_owner():
+    pid = os.getppid()
+    owner = {'pid': pid, 'start': None, 'zmx_session': os.environ.get('ZMX_SESSION'), 'tty': None}
+    with suppress(OSError):
+        result = subprocess.run(['ps', '-p', str(pid), '-o', 'lstart=,tty='],
+                                capture_output=True, text=True, env=dict(os.environ, LC_ALL='C'))
+        if result.returncode == 0 and result.stdout.strip():
+            owner['start'], tty = result.stdout.strip().rsplit(None, 1)
+            owner['tty'] = tty if tty not in ('?', '??') else None
+    return owner
+
+
 def port_listeners(port):
     """PIDs LISTENing on TCP port. Raises when lsof itself is unavailable or errs."""
     if not shutil.which('lsof'):
@@ -914,6 +929,7 @@ class Loop:
         self.taint = self.run / 'tainted'
         self.run_budget = None
         self.jvm_commit = None
+        self.previous_exit = None
 
     # INTENT: LOOP-RUN-BUDGET-016
     def evaluate(self, session, expression, timeout=None, margin=3, budget=None):
@@ -969,7 +985,8 @@ class Loop:
                 break
             t0 = time.monotonic()
             try:
-                actual = self.evaluate(session, RUNNER_NS + '/identity-data',
+                actual = self.evaluate(session, f"(if-let [attest (resolve '{RUNNER_NS}/attest!)] "
+                                       f"(attest) {RUNNER_NS}/identity-data)",
                                        timeout=budget['timeout_s'], margin=budget['client_margin_s'])
                 break
             except NoReceipt as exc:
@@ -1050,7 +1067,7 @@ class Loop:
                                str(session.get('aliases')) + ' -> ' + self.aliases +
                                '); run sublime-loop down then up')
 
-    def boot(self):
+    def boot(self, idle_minutes=DEFAULT_IDLE_MINUTES):
         session, stale = self.load_session()
         if session is not None:
             if self.taint.exists():
@@ -1063,7 +1080,8 @@ class Loop:
         env = dict(os.environ, DEV_LOOP_GENERATION=generation)
         env.update(self.env)
         jvm_commit = runner_version()['commit']
-        command = runner_command(self.root, self.aliases, generation)
+        command = runner_command(self.root, self.aliases, generation, idle_minutes=idle_minutes)
+        owner = session_owner()
         log_path = self.run / 'boot.log'
         with log_path.open('w') as log:
             start_load = end_load = self.load()
@@ -1089,6 +1107,7 @@ class Loop:
                 session['environment'] = environment_fingerprint(self.root, self.aliases)
                 session['aliases'] = self.aliases
                 session['jvm_commit'] = jvm_commit
+                session['owner'] = owner
                 self.jvm_commit = jvm_commit
                 tmp = self.run / 'session.json.tmp'
                 tmp.write_text(json.dumps(session))
@@ -1123,7 +1142,7 @@ class Loop:
 
     def command(self, command, names, options=None):
         if command == 'up':
-            session, stale = self.boot()
+            session, stale = self.boot(idle_minutes=(options or {}).get('idle_minutes', DEFAULT_IDLE_MINUTES))
             self.jvm_commit = session.get('jvm_commit')
             receipt = dict(session, status='ready')
             if stale:
@@ -1135,6 +1154,8 @@ class Loop:
             if stale and command in ('status', 'down'):
                 return {'status': 'stopped', 'stale_record': stale['path'],
                         'stale_reason': stale['reason']}
+            if command == 'status' and self.previous_exit is not None:
+                return {'status': 'stopped'}
             suffix = ' (stale record archived to ' + stale['path'] + ')' if stale else ''
             raise RuntimeError('no owned test process; run sublime-loop up' + suffix)
         if command == 'down':
@@ -1283,6 +1304,8 @@ def parse(argv):
                              'when deps.edn defines it); the library alias is always appended')
     parser.add_argument('--env', action='append', default=[], metavar='KEY=VALUE',
                         help='extra runner env; {state_dir} expands to <root>/.dev-loop')
+    parser.add_argument('--idle-minutes', type=int, default=DEFAULT_IDLE_MINUTES, metavar='N',
+                        help='up: idle timeout for a new JVM (default 60, 0 disables)')
     parser.add_argument('--timeout', type=positive_timeout, default=None, metavar='SECONDS',
                         help='check: explicit run receipt wait budget')
     parser.add_argument('--repeat', default='1', metavar='N',
@@ -1304,7 +1327,10 @@ def parse(argv):
     if any(arg in ('--help', '-h') for arg in argv):
         parser.print_help()
         parser.exit(0)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not 0 <= args.idle_minutes < 2**63:
+        parser.error("--idle-minutes must be a nonnegative whole number within the JVM long range")
+    return args
 
 
 def check_options(args):
@@ -1344,8 +1370,9 @@ def main(argv=None):
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except BlockingIOError:
+            except (BlockingIOError, PermissionError):
                 if time.monotonic() - start > LOCK_WAIT_S:
                     raise RuntimeError(f'runner busy for {LOCK_WAIT_S} seconds; existing owner retains the lock')
                 time.sleep(.05)
@@ -1355,7 +1382,14 @@ def main(argv=None):
         if load is not None:
             loop.run_budget = run_budget(load['per_core'], args.timeout)
         try:
-            receipt = loop.command(args.command, names, check_options(args))
+            if args.command in ('up', 'status'):
+                with suppress(OSError, ValueError):
+                    previous = json.loads((loop.run / 'exit.json').read_text())
+                    loop.previous_exit = previous if isinstance(previous, dict) else None
+            options = check_options(args)
+            if args.command == 'up':
+                options['idle_minutes'] = args.idle_minutes
+            receipt = loop.command(args.command, names, options)
         except Unverified as exc:
             receipt = {'status': 'unverified', 'error': str(exc), 'evidence': exc.evidence,
                        'pid': exc.evidence.get('pid'), 'port': exc.evidence.get('port'),
@@ -1374,6 +1408,8 @@ def main(argv=None):
             receipt = {'status': 'unknown', 'error': str(exc)}
             if isinstance(exc, NoReceipt) and getattr(exc, 'run_budget', None) is not None:
                 receipt['run_budget'] = dict(exc.run_budget)
+        if loop.previous_exit is not None:
+            receipt['previous_exit'] = loop.previous_exit
         if load is not None:
             # INTENT: LOOP-RECEIPT-LOAD-SLOWEST-006
             end_load = loop.load()

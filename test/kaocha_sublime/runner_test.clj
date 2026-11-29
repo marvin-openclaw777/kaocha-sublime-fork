@@ -647,3 +647,40 @@
       (finally
         (.delete f)
         (remove-ns ns-sym)))))
+
+
+;; INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+(deftest lifetime-verdict-table
+  (let [state {:now 2000 :last-activity 1000 :busy? false :root-exists? true :ttl-ms 1000}]
+    (doseq [[changes verdict] [[{:now 1999} nil]
+                               [{} :idle-ttl]
+                               [{:now 2001} :idle-ttl]
+                               [{:busy? true} nil]
+                               [{:root-exists? false} :root-gone]
+                               [{:root-exists? false :busy? true} nil]
+                               [{:ttl-ms 0} nil]
+                               [{:ttl-ms 0 :root-exists? false} :root-gone]]]
+      (is (= verdict (runner/lifetime-verdict (merge state changes))) (pr-str changes)))))
+
+;; INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+(deftest watchdog-waits-for-the-check
+  (let [clock (atom 1000)
+        activity (atom {:last-activity 0})
+        entered (promise)
+        exits (atom [])
+        tick (fn []
+               (deliver entered true)
+               (runner/watchdog-tick! activity #(deref clock) (constantly true) 1000
+                                      #(swap! exits conj %)))]
+    (let [watchdog (locking runner/runner-lock
+                     (let [task (future (tick))]
+                       (is (= true (deref entered 1000 false)))
+                       (is (= ::blocked (deref task 50 ::blocked)))
+                       (is (empty? @exits))
+                       (swap! activity assoc :last-activity @clock)
+                       task))]
+      (is (nil? (deref watchdog 1000 ::blocked)))
+      (is (empty? @exits)))
+    (reset! clock 2000)
+    (tick)
+    (is (= [{:reason :idle-ttl :idle_s 1.0}] @exits))))

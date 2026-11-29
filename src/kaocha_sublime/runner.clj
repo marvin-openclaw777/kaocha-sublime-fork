@@ -15,6 +15,7 @@
   - `(write-json value)` -> JSON string (the CLI's transport receipt encoder)
   - `-main` writes `.dev-loop/session.json` atomically once nREPL listens."
   (:require
+   [clojure.data.json :as json]
    [clojure.edn :as edn]
    [clojure.java.io :as io]
    [clojure.main :as main]
@@ -30,7 +31,12 @@
    [kaocha-sublime.probe :as probe]
    [kaocha-sublime.reload :as reload]
    [kaocha-sublime.stale :as stale]
-   [nrepl.server :as nrepl]))
+   [nrepl.server :as nrepl])
+  (:import [java.io RandomAccessFile]
+           [java.nio.file CopyOption Files StandardCopyOption]
+           [java.nio.file.attribute FileTime]
+           [java.time Instant]
+           [java.util.concurrent TimeUnit]))
 
 (defonce identity-data
   {:root (.getCanonicalPath (io/file "."))
@@ -39,6 +45,7 @@
    :role "test-only"})
 
 (defonce runner-lock (Object.))
+(defonce ^:private lifetime (atom nil))
 
 ;; The vendored copies required clojure.data.json, which neither this library nor
 ;; Kaocha provides; a minimal encoder keeps the repo alias to nrepl + tools.namespace.
@@ -75,6 +82,84 @@
                                          v)) "}")
     (or (sequential? v) (set? v)) (str "[" (str/join "," (map write-json v)) "]")
     :else (json-string (str v))))
+
+;; INTENT: LOOP-RUNNER-LIFETIME-023
+(defn lifetime-verdict [{:keys [now last-activity busy? root-exists? ttl-ms]}]
+  (when-not busy?
+    (cond
+      (not root-exists?) :root-gone
+      (and (pos? ttl-ms) (>= (- now last-activity) ttl-ms)) :idle-ttl)))
+
+(defn- monotonic-ms [] (.toMillis TimeUnit/NANOSECONDS (System/nanoTime)))
+(defn- own-session? [session]
+  (and (:generation identity-data)
+       (.isFile ^java.io.File session)
+       (= (:generation identity-data) (:generation (json/read-str (slurp session) :key-fn keyword)))))
+
+(defn- touch-activity! []
+  (when-let [session (:session @lifetime)]
+    (swap! lifetime assoc :last-activity (monotonic-ms))
+    (try
+      (when (own-session? session)
+        (Files/setLastModifiedTime (.toPath ^java.io.File session) (FileTime/from (Instant/now))))
+      (catch Exception _))))
+
+(defn attest! []
+  (locking runner-lock
+    (when-not (:exiting? @lifetime)
+      (touch-activity!))
+    identity-data))
+
+(defn- with-check-activity [run]
+  (locking runner-lock
+    (if (:exiting? @lifetime)
+      {:status "unknown" :stage "lifetime" :exit 2 :error "warm runner is exiting"}
+      (try (touch-activity!) (run)
+           (finally (touch-activity!))))))
+
+(defn watchdog-tick! [activity clock root-exists? ttl-ms exit-fn]
+  (locking runner-lock
+    (let [now (clock)
+          last-activity (:last-activity @activity)
+          reason (lifetime-verdict {:now now :last-activity last-activity :busy? false
+                                    :root-exists? (root-exists?) :ttl-ms ttl-ms})]
+      (when reason
+        (exit-fn {:reason reason :idle_s (/ (- now last-activity) 1000.0)})))))
+
+(defn- start-watchdog! [server]
+  (let [dir (io/file (:root identity-data) ".dev-loop")
+        ttl-ms (.toMillis TimeUnit/MINUTES (Long/parseLong (System/getProperty "dev.loop.idle-minutes" "60")))
+        session (io/file dir "session.json")
+        channel (.getChannel (RandomAccessFile. (io/file dir "lock") "rw"))]
+    (reset! lifetime {:session session :last-activity (monotonic-ms)})
+    (doto (Thread.
+           (fn []
+             (loop []
+               (Thread/sleep 30000)
+               (if-let [[lock exit]
+                        (watchdog-tick!
+                         lifetime monotonic-ms #(.isDirectory (.getParentFile dir)) ttl-ms
+                         (fn [exit]
+                           (when-let [lock (.tryLock channel)]
+                             (swap! lifetime assoc :exiting? true)
+                             [lock exit])))]
+                 (with-open [_ lock]
+                   (println "DEV_LOOP_EXIT" (write-json exit))
+                   (try
+                     (when (.isDirectory ^java.io.File dir)
+                       (let [temp (io/file dir (str "exit-" (:generation identity-data) ".tmp"))]
+                         (spit temp (write-json (assoc exit :at (str (Instant/now)) :generation (:generation identity-data))))
+                         (Files/move (.toPath temp) (.toPath (io/file dir "exit.json"))
+                                     (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING])))
+                       (when (own-session? session)
+                         (Files/deleteIfExists (.toPath session))))
+                     (catch Exception e
+                       (println "DEV_LOOP_EXIT could not update state:" (.getMessage e))))
+                   (try (nrepl/stop-server server) (finally (System/exit 0))))
+                 (recur))))
+           "kaocha-sublime-watchdog")
+      (.setDaemon true)
+      (.start))))
 
 (defn- local-roots
   "Canonical dirs of the :local/root deps declared in `dir`'s deps.edn."
@@ -571,7 +656,7 @@
   :kaocha.plugin.leak-detection/fail-on-leak, else warn)."
   ([namespaces] (check! namespaces {}))
   ([namespaces {:keys [reload perf timings] :or {reload true} :as opts}]
-   (locking runner-lock
+   (with-check-activity (fn []
      (let [requested (mapv symbol namespaces)
            slowest-n (if (integer? (:slowest opts)) (:slowest opts) slowest-default)
            base {:image-identity "unknown" :mode "development-probe"}
@@ -714,7 +799,7 @@
                      (:not-loaded-namespaces receipt)
                      (assoc :not-loaded-namespaces (:not-loaded-namespaces receipt))
                      timings (assoc :test-timings (or timed []))
-                     perf (assoc :perf-selected (mapv str selected) :perf-tests (or timed [])))))))))))))
+                     perf (assoc :perf-selected (mapv str selected) :perf-tests (or timed []))))))))))))))
 
 (defn -main [& _]
   (let [server (nrepl/start-server :bind "127.0.0.1" :port 0)
@@ -722,6 +807,7 @@
         dir (doto (io/file ".dev-loop") .mkdirs)
         target (io/file dir "session.json")
         temp (io/file dir "session.tmp")]
+    (start-watchdog! server)
     (spit temp (write-json receipt))
     (java.nio.file.Files/move (.toPath temp) (.toPath target)
                               (into-array java.nio.file.CopyOption
