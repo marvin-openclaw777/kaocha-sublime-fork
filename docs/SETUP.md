@@ -483,8 +483,8 @@ most 3 attempts.
   signalled.
 - **JVMs remain after their worktree is removed** — run `warm-jvm --list` from
   any directory. The receipt shows each runner's PID, root, generation, age, RSS
-  in KiB, idle evidence, recorded owner and disposition. `warm-jvm --reap` previews
-  the cleanup. Add `--yes` to send SIGTERM and, after 10 seconds, SIGKILL to eligible
+  in KiB, idle evidence, owner information recorded for that generation, and
+  disposition. `warm-jvm --reap` previews the cleanup. Add `--yes` to send SIGTERM and, after 10 seconds, SIGKILL to eligible
   JVMs that still match the process identity. Each action reports estimated RSS freed.
   Eligible dispositions are `orphan-root-gone`, `orphan-superseded`, and
   `idle-past-ttl`. An existing root needs its state lock before cleanup can

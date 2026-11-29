@@ -355,6 +355,20 @@
    :ears "When listing warm JVMs, identify them from their launcher markers and show the generation, root, age, RSS, idle evidence, recorded owner and disposition without changing their state. When explicitly confirmed, reap only JVMs proven orphaned or idle past the configured timeout and revalidate the PID start and markers immediately before each signal. Dry runs shall send no signals."
    :misreadings ["An owner PID authorizes signalling." "An old record proves a current process is idle." "A PID alone identifies a JVM."]
    :boundaries ["Root removed" "Superseded or absent session" "Current session" "Legacy process without markers" "Reused PID" "Busy or missing root lock" "Native ps output" "Dry run"]
-   :tests [:test_reaps_a_runner_whose_root_is_gone :test_reaps_a_superseded_generation :test_recent_runner_and_unmarked_java_never_receive_signals
-           :test_reused_pid_is_never_signalled :test_dry_run_sends_no_signals :test_term_escalates_only_after_ten_seconds]
+   :tests [:test_reaps_a_runner_whose_root_is_gone
+           :test_reaps_a_superseded_generation
+           :test_recent_runner_and_unmarked_java_never_receive_signals
+           :test_reused_pid_is_never_signalled
+           :test_dry_run_sends_no_signals
+           :test_term_escalates_only_after_ten_seconds
+           :test_a_runner_exiting_during_escalation_is_counted_after_confirmation
+           :test_idle_timeout_only_applies_with_the_marker_and_without_an_in_flight_check
+           :test_global_list_and_reap_routes_need_no_root
+           :test_non_java_and_ambiguous_markers_are_unverifiable
+           :test_matching_session_that_appears_after_listing_is_protected
+           :test_busy_cli_lock_prevents_reaping
+           :test_native_ps_columns_match_runner_parser
+           :test_separate_process_record_lock_prevents_reaping
+           :test_existing_root_without_session_and_lock_cannot_prove_an_orphan
+           :test_global_errors_are_reported_as_receipts]
    :rationale "ks-bf8, Gene's 2026-11-28 decision 6a. The recorded owner is display evidence only."}]}

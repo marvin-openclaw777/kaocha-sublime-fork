@@ -2072,12 +2072,14 @@ class RunnerReapTest(Workspace):
     def inventory(self, text):
         return [cli.runner_disposition(row, self.now) for row in cli.runner_rows(text)]
 
-    def reap(self, runner, ps, *, yes=True, vanishes=True):
+    def reap(self, runner, ps, *, yes=True, vanishes=True, exits_on_escalation=False):
         signals = []
         elapsed = 0
 
         def kill(pid, sig):
             signals.append((pid, sig, elapsed))
+            if exits_on_escalation and sig == cli.signal.SIGKILL:
+                raise ProcessLookupError()
 
         def sleep(seconds):
             nonlocal elapsed
@@ -2105,9 +2107,13 @@ class RunnerReapTest(Workspace):
     def test_reaps_a_superseded_generation(self):
         self.write_session(record(self.root, 9090, generation='current'))
         (self.run_dir / 'exit.json').write_text(json.dumps({'generation': GEN, 'idle_s': 600}))
+        owner = {'pid': 4360}
+        retired = dict(record(self.root, 4242), owner=owner)
+        (self.run_dir / 'session.exited.json').write_text(json.dumps(retired))
         text = self.ps_line(marker_command(self.root))
         runner, = self.inventory(text)
-        self.assertEqual(('orphan-superseded', 600), (runner['disposition'], runner['idle_s']))
+        self.assertEqual(('orphan-superseded', 600, owner),
+                         (runner['disposition'], runner['idle_s'], runner['owner']))
         action, signals = self.reap(runner, lambda pid: text)
         self.assertEqual('reaped', action['action'])
         self.assertEqual([(4242, cli.signal.SIGTERM, 0)], signals)
@@ -2153,6 +2159,14 @@ class RunnerReapTest(Workspace):
         action, signals = self.reap(runner, lambda pid: text, vanishes=False)
         self.assertEqual([(4242, cli.signal.SIGTERM, 0), (4242, cli.signal.SIGKILL, 10)], signals)
         self.assertEqual('reaped', action['action'])
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_a_runner_exiting_during_escalation_is_counted_after_confirmation(self):
+        text = self.ps_line(marker_command(self.root / 'missing'))
+        runner, = self.inventory(text)
+        action, signals = self.reap(runner, lambda pid: text, vanishes=False, exits_on_escalation=True)
+        self.assertEqual([(4242, cli.signal.SIGTERM, 0), (4242, cli.signal.SIGKILL, 10)], signals)
+        self.assertEqual(('reaped', self.owned_rss), (action['action'], action['rss_freed_kib']))
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_idle_timeout_only_applies_with_the_marker_and_without_an_in_flight_check(self):
@@ -2280,11 +2294,18 @@ class RunnerReapTest(Workspace):
             ps = Path(tmp) / 'ps'
             ps.write_text('#!/bin/sh\nexit 3\n')
             ps.chmod(0o755)
-            for args in (('list',), ('reap', '--aliases', ':test', '--yes')):
+            bad_options = 'list takes no project options and reap takes only --yes'
+            cases = [(('list',), 'returned non-zero exit status 3'),
+                     (('reap', '--aliases', ':test', '--yes'), bad_options),
+                     (('reap', '--idle-minutes', '0', '--yes'), bad_options),
+                     (('list', '--idle-minutes=60'), bad_options),
+                     (('up', '--yes'), bad_options)]
+            for args, error in cases:
                 result = subprocess.run([SCRIPT, *args], cwd=tmp,
                                         env=dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH']),
                                         capture_output=True, text=True, timeout=15)
                 self.assertEqual(2, result.returncode)
                 receipt = json.loads(result.stdout)
                 self.assertEqual(('dev-loop.v1', 'unknown'), (receipt['schema'], receipt['status']))
+                self.assertIn(error, receipt['error'])
                 self.assertNotIn('Traceback', result.stderr)
