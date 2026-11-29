@@ -412,4 +412,15 @@
    :misreadings ["The existence of session.json proves it is ready."]
    :boundaries ["Session published during process poll" "Incomplete session at an expired deadline" "Valid session published at the deadline" "Owned process group cleanup"]
    :tests [:test_a_session_published_as_the_process_exits_is_not_a_failed_boot :test_a_partial_session_at_the_deadline_gets_a_backoff :test_a_session_still_partial_after_the_deadline_times_out :test_a_boot_timeout_reports_its_budget_and_load]
-   :rationale "ks-iyw, reviewer follow-ups to keep startup polling bounded and surface the diagnostic path."}]}
+   :rationale "ks-iyw, reviewer follow-ups to keep startup polling bounded and surface the diagnostic path."}
+  {:id :LOOP-REAP-LAUNCH-SHAPE-032 :status :active
+   :ears "When identifying warm runners for listing or reaping, the loop shall read each candidate's exact argument vector from the kernel and accept it only when the java launcher would run `clojure.main -m kaocha-sublime.runner` with each marker given once as a launcher option; it shall never infer argument boundaries from flattened process text, and an argument vector that cannot be read or proven shall leave the process listed as unverifiable and never signalled."
+   :misreadings ["The runner namespace anywhere in argv identifies a runner." "Trailing args make a runner unverifiable." "Flattened ps text can prove an argument boundary."]
+   :boundaries ["Launcher options with values" "Alternate Java launch modes" "Environment options" "Argument and marker boundaries" "Process identity revalidation" "Unreadable kernel evidence"]
+   :tests [:test_verified_java_launch_shapes :test_unverifiable_java_launch_shapes :test_unreadable_or_unbound_argv_is_never_signalled
+           :test_non_java_and_ambiguous_markers_are_unverifiable :test_native_ps_columns_match_runner_parser
+           :test_java_decoys_are_not_listed :test_incomplete_classpath_option_is_unknown :test_reap_skips_same_pid_after_exec
+           :test_reap_skips_reused_pid_within_the_same_second
+           :test_native_argv_preserves_argument_boundaries
+           :test_macos_procargs_buffer :test_macos_empty_argv0_cannot_bind :test_macos_truncated_procargs_buffer]
+   :rationale "ks-5ip: prove launcher argument boundaries using the kernel argument vector before trusting process markers."}]}
