@@ -487,8 +487,10 @@ most 3 attempts.
   the cleanup. Add `--yes` to send SIGTERM and, after 10 seconds, SIGKILL to eligible
   JVMs that still match the process identity. Each action reports estimated RSS freed.
   Eligible dispositions are `orphan-root-gone`, `orphan-superseded`, and
-  `idle-past-ttl`. The owner is for display. Runners from before the idle-timeout
-  marker can still qualify through a missing root or superseded session.
+  `idle-past-ttl`. An existing root needs its state lock before cleanup can
+  proceed. Busy locks are skipped. Reap returns exit 2 when a signal or exit
+  cannot be confirmed. The owner is for display. Runners from before the
+  idle-timeout marker can qualify through a missing root or superseded session.
 - **The runner retired between checks** — a new JVM defaults to 60 idle minutes.
   Set `--idle-minutes N` on `warm-jvm --root R` or `sublime-loop --root R up` at
   startup. Zero disables idle expiry. A watchdog exit shows in `status` as

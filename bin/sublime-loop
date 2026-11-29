@@ -622,9 +622,9 @@ def runner_rows(output):
         pid, age, rss, command = fields[0], fields[6], fields[7], fields[9]
         if not pid.isdecimal() or int(pid) < 2 or not rss.isdecimal():
             continue
-        prefix, classpath, _ = command.partition(' -classpath ')
-        match = REAP_OPTIONS.search(prefix) if classpath and Path(command.split(None, 1)[0]).name == 'java' else None
-        if match and (re.search(r'[?\\\x00-\x1f]| -\S', match[2]) or command.count(classpath) != 1 or any(
+        prefix, separator, _ = command.partition(' -classpath ')
+        match = REAP_OPTIONS.search(prefix) if separator and Path(command.split(None, 1)[0]).name == 'java' else None
+        if match and (re.search(r'[?\\\x00-\x1f]| -\S', match[2]) or command.count(separator) != 1 or any(
                 prefix.count(' ' + prop) > 1 for prop in (GENERATION_PROP, ROOT_PROP, IDLE_PROP, '-Dclojure.basis='))):
             match = None  # ps flattens argv. Ambiguous paths cannot prove a deletion.
         generation, root, ttl = match.groups() if match else (None, None, None)
@@ -650,12 +650,12 @@ def runner_disposition(row, now):
         session = {}
     except (OSError, ValueError):
         return row
-    if not isinstance(session, dict):
+    if not isinstance(session, dict) or not (state / 'lock').is_file():
         return row
     if session.get('generation') != row['generation']:
-        with suppress(OSError, ValueError, AttributeError):
+        with suppress(OSError, ValueError):
             previous = json.loads((state / 'exit.json').read_text())
-            if previous.get('generation') == row['generation']:
+            if isinstance(previous, dict) and previous.get('generation') == row['generation']:
                 row['idle_s'] = previous.get('idle_s')
         return dict(row, disposition='orphan-superseded')
     if session.get('pid') != row['pid']:
@@ -664,10 +664,6 @@ def runner_disposition(row, now):
     expired = ttl and idle >= 60 * ttl and not (state / 'tainted').exists()
     return dict(row, owner=session.get('owner'), idle_s=round(idle, 1),
                 disposition='idle-past-ttl' if expired else 'live')
-
-
-def runner_inventory(ps, now):
-    return [runner_disposition(row, now()) for row in runner_rows(ps())]
 
 
 def reap_runner(row, yes, ps, kill, clock, sleep, now):
@@ -687,21 +683,25 @@ def reap_runner(row, yes, ps, kill, clock, sleep, now):
             sleep(min(.2, remaining))
         return True
 
-    if row['disposition'] not in REAPABLE:
+    disposition = row['disposition']
+    if disposition not in REAPABLE:
         return report('skipped')
     if not yes:
         return report('would-reap')
     try:
         with ExitStack() as resources:
-            with suppress(FileNotFoundError):
-                lock = resources.enter_context((Path(row['root']) / '.dev-loop' / 'lock').open('r+'))
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if runner_disposition(row, now())['disposition'] not in REAPABLE or not still_same():
+            if disposition != 'orphan-root-gone':
+                try:
+                    lock = resources.enter_context((Path(row['root']) / '.dev-loop' / 'lock').open('r+'))
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except (FileNotFoundError, BlockingIOError, PermissionError):
+                    return report('skipped')
+            if runner_disposition(row, now())['disposition'] != disposition or not still_same():
                 return report('skipped')
             kill(row['pid'], signal.SIGTERM)
             if not wait_for_exit(10):
-                if runner_disposition(row, now())['disposition'] not in REAPABLE or not still_same():
+                if runner_disposition(row, now())['disposition'] != disposition or not still_same():
                     return report('skipped')
                 kill(row['pid'], signal.SIGKILL)
                 if not wait_for_exit(1):
@@ -714,9 +714,9 @@ def reap_runner(row, yes, ps, kill, clock, sleep, now):
 
 
 def inventory_command(args):
-    if args.root is not None or args.names or (args.yes and args.command != 'reap'):
-        raise ValueError('list and reap are global commands, and --yes applies only to reap')
-    rows = runner_inventory(read_runner_ps, time.time)
+    if args.root is not None or args.aliases or args.env or args.names or (args.yes and args.command != 'reap'):
+        raise ValueError('list takes no project options and reap takes only --yes')
+    rows = [runner_disposition(row, time.time()) for row in runner_rows(read_runner_ps())]
     if args.command == 'reap':
         rows = [reap_runner(row, args.yes, read_runner_ps, os.kill, time.monotonic, time.sleep, time.time)
                 for row in rows if row['disposition'] in REAPABLE]
@@ -1438,6 +1438,7 @@ class Loop:
 
 def parse(argv):
     parser = argparse.ArgumentParser(prog='sublime-loop')
+    parser.description = 'Commands include up, status, check, down, list and reap.'
     parser.add_argument('--root', help='Clojure project root (has deps.edn, defaults to cwd)')
     parser.add_argument('--yes', action='store_true', help='reap: send signals to eligible JVMs')
     parser.add_argument('--aliases', default=None,

@@ -2062,11 +2062,15 @@ class RunnerReapTest(Workspace):
     now = 10000
     owned_rss = 24680
 
+    def setUp(self):
+        super().setUp()
+        (self.run_dir / 'lock').touch()
+
     def ps_line(self, command, pid=4242, started='Sun Nov 29 06:01:02 2026'):
         return f'{pid} {started} 02:30:50 {self.owned_rss} Sl {command}\n'
 
     def inventory(self, text):
-        return cli.runner_inventory(lambda: text, lambda: self.now)
+        return [cli.runner_disposition(row, self.now) for row in cli.runner_rows(text)]
 
     def reap(self, runner, ps, *, yes=True, vanishes=True):
         signals = []
@@ -2215,5 +2219,72 @@ class RunnerReapTest(Workspace):
         runner, = self.inventory(text)
         with (self.run_dir / 'lock').open('w') as lock:
             cli.fcntl.flock(lock, cli.fcntl.LOCK_EX)
-            _, signals = self.reap(runner, lambda pid: text)
-        self.assertEqual([], signals)
+            action, signals = self.reap(runner, lambda pid: text)
+        self.assertEqual(('skipped', []), (action['action'], signals))
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_native_ps_columns_match_runner_parser(self):
+        pid = os.getpid()
+        metadata = cli.read_runner_ps(pid).strip().split(None, 9)
+        self.assertEqual(str(pid), metadata[0])
+        # Keep the host's PID, start, age, RSS and state. Substitute only the
+        # command so this exercises native ps on Linux and macOS without a JVM.
+        root = self.root / 'with spaces'
+        launch = cli.runner_command(root, ':test', GEN, idle_minutes=5)
+        self.assertIn('["-m" "kaocha-sublime.runner"]', launch[2])
+        options = [argument[2:] for argument in launch if argument.startswith('-J')]
+        java = ['/usr/bin/java', *options, '-Dclojure.basis=/tmp/deps.basis', '-classpath', 'dependencies',
+                'clojure.main', '-m', cli.RUNNER_NS]
+        runner, = self.inventory(' '.join([*metadata[:9], *java]))
+        self.assertEqual((pid, ' '.join(metadata[1:6]), metadata[6], int(metadata[7])),
+                         (runner['pid'], runner['start'], runner['age'], runner['rss_kib']))
+        self.assertEqual((str(root), GEN, 5), (runner['root'], runner['generation'], runner['idle_minutes']))
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_separate_process_record_lock_prevents_reaping(self):
+        text = self.ps_line(marker_command(self.root))
+        runner, = self.inventory(text)
+        locker = ('import fcntl, sys\n'
+                  'with open(sys.argv[1], "a") as lock:\n'
+                  '    fcntl.lockf(lock, fcntl.LOCK_EX)\n'
+                  '    print("locked", flush=True)\n'
+                  '    sys.stdin.read()\n')
+        with subprocess.Popen(['python3', '-c', locker, str(self.run_dir / 'lock')],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+            try:
+                self.assertEqual('locked\n', child.stdout.readline())
+                action, signals = self.reap(runner, lambda pid: text)
+                self.assertEqual(('skipped', []), (action['action'], signals))
+            finally:
+                child.stdin.close()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+        self.assertEqual(0, child.returncode)
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_existing_root_without_session_and_lock_cannot_prove_an_orphan(self):
+        text = self.ps_line(marker_command(self.root))
+        proposal, = self.inventory(text)
+        self.assertEqual('orphan-superseded', proposal['disposition'])
+        (self.run_dir / 'lock').unlink()
+        runner, = self.inventory(text)
+        self.assertEqual('unverifiable', runner['disposition'])
+        action, signals = self.reap(proposal, lambda pid: text)
+        self.assertEqual(('skipped', []), (action['action'], signals))
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_global_errors_are_reported_as_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ps = Path(tmp) / 'ps'
+            ps.write_text('#!/bin/sh\nexit 3\n')
+            ps.chmod(0o755)
+            for args in (('list',), ('reap', '--aliases', ':test', '--yes')):
+                result = subprocess.run([SCRIPT, *args], cwd=tmp,
+                                        env=dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH']),
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(2, result.returncode)
+                receipt = json.loads(result.stdout)
+                self.assertEqual(('dev-loop.v1', 'unknown'), (receipt['schema'], receipt['status']))
+                self.assertNotIn('Traceback', result.stderr)

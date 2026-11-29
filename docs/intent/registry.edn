@@ -354,7 +354,7 @@
   {:id :LOOP-LIST-REAP-024 :status :active
    :ears "When listing warm JVMs, identify them from their launcher markers and show the generation, root, age, RSS, idle evidence, recorded owner and disposition without changing their state. When explicitly confirmed, reap only JVMs proven orphaned or idle past the configured timeout and revalidate the PID start and markers immediately before each signal. Dry runs shall send no signals."
    :misreadings ["An owner PID authorizes signalling." "An old record proves a current process is idle." "A PID alone identifies a JVM."]
-   :boundaries ["Root removed" "Superseded or absent session" "Current session" "Legacy process without markers" "Reused PID" "Busy root lock" "Dry run"]
+   :boundaries ["Root removed" "Superseded or absent session" "Current session" "Legacy process without markers" "Reused PID" "Busy or missing root lock" "Native ps output" "Dry run"]
    :tests [:test_reaps_a_runner_whose_root_is_gone :test_reaps_a_superseded_generation :test_recent_runner_and_unmarked_java_never_receive_signals
            :test_reused_pid_is_never_signalled :test_dry_run_sends_no_signals :test_term_escalates_only_after_ten_seconds]
    :rationale "ks-bf8, Gene's 2026-11-28 decision 6a. The recorded owner is display evidence only."}]}
