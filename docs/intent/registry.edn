@@ -376,7 +376,7 @@
            :test_old_runner_without_session_is_booting_while_cli_lock_is_held]
    :rationale "ks-bf8, Gene's 2026-11-28 decision 6a. The recorded owner is display evidence only."}
   {:id :LOOP-BOOT-RECHECK-025 :status :active
-   :ears "When a session appears during the final boot check after launcher exit or deadline expiry, the CLI shall pause before rereading it. A session still unreadable at the deadline shall take the bounded timeout or launcher-exit path. When boot times out, stderr shall name the full boot log path."
+   :ears "When a session appears during the final boot check after launcher exit or deadline expiry, the CLI shall pause before rereading it. A session still unreadable at the deadline shall take the bounded timeout or launcher-exit path. When boot times out, stderr shall name the full boot log path and report any final session decode error."
    :misreadings ["The existence of session.json proves it is ready."]
    :boundaries ["Session published during process poll" "Incomplete session at an expired deadline" "Valid session published at the deadline" "Owned process group cleanup"]
    :tests [:test_a_session_published_as_the_process_exits_is_not_a_failed_boot :test_a_partial_session_at_the_deadline_gets_a_backoff :test_a_session_still_partial_after_the_deadline_times_out :test_a_boot_timeout_reports_its_budget_and_load]
@@ -388,10 +388,10 @@
    :tests [:test_outside_scope_load_errors_are_rendered :test_outside_scope_load_errors_without_a_message_use_a_fallback :test_the_not_loaded_count_is_rendered_once :test_a_failed_boot_without_a_cause_prints_unknown :test_nested_probe_guidance_is_printed_once_and_the_jvm_stays_usable]
    :rationale "ks-iyw, reviewer follow-ups for consistent and actionable stderr."}
   {:id :LOOP-DIRTY-PATHS-027 :status :active
-   :ears "When reporting dirty_code, the CLI shall read NUL-delimited Git porcelain v1 status, preserving path bytes and checking both paths of renames and copies."
+   :ears "When reporting dirty_code, the CLI shall read NUL-delimited Git porcelain v1 status, preserving path bytes and checking both paths of renames and copies. A malformed record before any proven code change shall leave dirty_code unknown."
    :misreadings ["A literal arrow or newline in a path is a separator." "Only a rename's destination matters."]
    :boundaries ["Docs-only rename" "Code moved into docs" "Git-quoted filenames" "Literal arrow in a filename" "Copy source"]
-   :tests [:test_dirty_code_handles_git_rename_paths :test_dirty_code_preserves_literal_git_paths :test_dirty_code_checks_copies_without_losing_status_bytes]
+   :tests [:test_dirty_code_handles_git_rename_paths :test_dirty_code_preserves_literal_git_paths :test_dirty_code_preserves_undecodable_git_bytes :test_dirty_code_checks_copies_without_losing_status_bytes :test_truncated_git_status_cannot_prove_clean_code]
    :rationale "ks-iyw, reviewer follow-up to distinguish bookkeeping from executable changes using Git's structured status format."}
   {:id :LOOP-LOCK-TIMEOUT-028 :status :active
    :ears "When a project command runs out of time acquiring the runner lock, it shall exit 2 with an unknown receipt at stage lock and include the elapsed queue_s. It shall leave the lock owner's state and last-result pointer alone."

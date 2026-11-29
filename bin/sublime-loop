@@ -873,13 +873,18 @@ RUNNER_CODE_PATHS = ('bin/', 'src/', 'deps.edn', 'tests.edn')
 # INTENT: LOOP-DIRTY-PATHS-027
 def code_dirty(porcelain):
     """Check the destination and source paths in NUL-delimited porcelain v1 records."""
-    records = iter(porcelain.split('\0'))
+    if porcelain and not porcelain.endswith('\0'):
+        return None
+    records = iter(porcelain.split('\0')[:-1])
     for record in records:
-        if not record:
-            break
+        if len(record) < 4 or record[2] != ' ':
+            return None
         paths = [record[3:]]
         if any(status in 'RC' for status in record[:2]):
-            paths.append(next(records))
+            source = next(records, '')
+            if not source:
+                return None
+            paths.append(source)
         if any(path == code or (code.endswith('/') and path.startswith(code))
                for path in paths for code in RUNNER_CODE_PATHS):
             return True
@@ -999,12 +1004,13 @@ class BootFailed(RuntimeError):
 class BootTimeout(RuntimeError):
     """The launcher ran past its startup budget without publishing a session."""
 
-    def __init__(self, log_path, seconds, start_load, end_load, group_may_be_running):
+    def __init__(self, log_path, seconds, start_load, end_load, group_may_be_running, session_error):
         start, end = start_load['per_core'], end_load['per_core']
         self.budget = {'seconds': seconds, 'per_core_start': start, 'per_core_end': end,
                        'load_1m_end': end_load['load_1m']}
         self.log_path = str(log_path)
         self.group_may_be_running = group_may_be_running
+        self.session_error = session_error
         self.log_bytes, self.log_last_line = None, ''
         with suppress(OSError):
             with log_path.open('rb') as log:
@@ -1255,10 +1261,13 @@ class Loop:
                 next_sample = now + BOOT_LOAD_INTERVAL_S
             remaining = started + seconds - now
             # Check the session after the deadline sample, including at expiry.
+            session_error = None
             try:
                 session = json.loads(self.session_path.read_text())
-            except (FileNotFoundError, json.JSONDecodeError):
+            except FileNotFoundError:
                 pass
+            except json.JSONDecodeError as exc:
+                session_error = str(exc)
             else:
                 if session['generation'] != generation:
                     raise RuntimeError('unexpected generation during startup')
@@ -1300,7 +1309,7 @@ class Loop:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 group_may_be_running = True
-        raise BootTimeout(log_path, seconds, start_load, end_load, group_may_be_running)
+        raise BootTimeout(log_path, seconds, start_load, end_load, group_may_be_running, session_error)
 
     def command(self, command, names, options=None):
         if command == 'up':
@@ -1603,6 +1612,9 @@ def main(argv=None):
                        'boot_log_last_line': exc.log_last_line}
             if exc.group_may_be_running:
                 receipt['boot_group_may_be_running'] = True
+            if exc.session_error:
+                receipt['boot_session_error'] = exc.session_error
+                print(f'sublime-loop: could not read {loop.session_path}: {exc.session_error}', file=sys.stderr)
         except Exception as exc:
             receipt = {'status': 'unknown', 'error': str(exc)}
             if isinstance(exc, NoReceipt) and getattr(exc, 'run_budget', None) is not None:

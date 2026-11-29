@@ -212,6 +212,7 @@ class StaleRecoveryTest(Workspace):
 
 class RunnerLifetimeTest(Workspace):
     # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+    # INTENT-TEST: LOOP-IDLE-USAGE-029
     def test_idle_minutes_reaches_the_runner(self):
         self.assertIn('-J-Ddev.loop.idle-minutes=0',
                       cli.runner_command(self.root, ':test', GEN, idle_minutes=0))
@@ -815,6 +816,8 @@ class BootBudgetTest(Workspace):
         self.assertEqual(('unknown', 'boot', 'timeout', 2),
                          (receipt['status'], receipt.get('stage'), receipt.get('cause'), code))
         self.assertGreater(now, 90)
+        self.assertIn('Expecting property name', receipt.get('boot_session_error', ''))
+        self.assertIn(receipt['boot_session_error'], self.boot_stderr)
         killpg.assert_called_once_with(123, cli.signal.SIGTERM)
 
     # INTENT-TEST: LOOP-BOOT-BUDGET-021
@@ -928,11 +931,10 @@ class BootBudgetTest(Workspace):
 
                 def sleep(seconds):
                     nonlocal now
-                    self.assertLess(now, 3)
-                    now += seconds
+                    self.assertLess(now, 500)
+                    now += 1
 
-                with mock.patch.object(cli, 'LOCK_WAIT_S', 1), \
-                        mock.patch.object(cli.fcntl, busy_lock, side_effect=busy), \
+                with mock.patch.object(cli.fcntl, busy_lock, side_effect=busy), \
                         mock.patch.object(cli.time, 'monotonic', side_effect=lambda: now), \
                         mock.patch.object(cli.time, 'sleep', side_effect=sleep), \
                         mock.patch.object(cli.Loop, 'command') as command:
@@ -941,8 +943,8 @@ class BootBudgetTest(Workspace):
                 self.assertEqual(('dev-loop.v1', 'unknown', 'lock', 2),
                                  (receipt['schema'], receipt['status'], receipt['stage'], code))
                 self.assertEqual(round(now, 4), receipt['queue_s'])
-                self.assertGreaterEqual(receipt['queue_s'], 1)
-                self.assertIn('runner busy for 1 seconds', receipt['error'])
+                self.assertEqual(480, receipt['queue_s'])
+                self.assertIn('runner busy for 480 seconds', receipt['error'])
                 self.assertEqual(receipt, json.loads(Path(receipt['wrapper_receipt']).read_text()))
                 self.assertEqual('owner receipt', latest.read_text())
 
@@ -1012,14 +1014,38 @@ class DirtyCodeTest(unittest.TestCase):
             checkout = self.clean_git_checkout(tmp)
             (checkout / 'docs/notes -> src').mkdir()
             (checkout / 'docs/notes -> src/only-docs.md').write_text('docs')
+            newline_path = checkout / 'docs/notes\n?? src'
+            newline_path.mkdir()
+            (newline_path / 'only-docs.md').write_text('docs')
             self.assertFalse(self.dirty_code(checkout))
             (checkout / 'src/café .clj').write_text('code')
             self.assertTrue(self.dirty_code(checkout), 'Git would quote the source path')
 
     # INTENT-TEST: LOOP-DIRTY-PATHS-027
+    def test_dirty_code_preserves_undecodable_git_bytes(self):
+        # Inject Git's bytes so this also runs on filesystems that require valid UTF-8.
+        status = b' M src/raw-\xff.clj\0'
+        results = [subprocess.CompletedProcess([], 0, b'abc1234\n'),
+                   subprocess.CompletedProcess([], 0, status)]
+        with mock.patch.object(cli, 'RUNNER_GIT_CACHE', {}), \
+                mock.patch.object(cli.subprocess, 'run', side_effect=results):
+            self.assertEqual(status, os.fsencode(cli.runner_git_facts()['status']))
+            self.assertTrue(cli.runner_version()['dirty_code'])
+
+    # INTENT-TEST: LOOP-DIRTY-PATHS-027
     def test_dirty_code_checks_copies_without_losing_status_bytes(self):
         self.assertTrue(cli.code_dirty(' C docs/copy.clj\0src/a.clj\0'))
         self.assertFalse(cli.code_dirty('C  docs/copy.clj\0docs/a.clj\0'))
+
+    # INTENT-TEST: LOOP-DIRTY-PATHS-027
+    def test_truncated_git_status_cannot_prove_clean_code(self):
+        for output in ('R  docs/renamed.md', 'R  docs/renamed.md\0', ' M docs/old.md\n'):
+            with self.subTest(output=output):
+                facts = {'commit': 'abc1234', 'status': output}
+                with mock.patch.object(cli, 'runner_git_facts', return_value=facts):
+                    version = cli.runner_version()
+                self.assertTrue(version['dirty'])
+                self.assertIsNone(version['dirty_code'])
 
 
 class OutsideScopeRenderTest(unittest.TestCase):
@@ -1050,6 +1076,7 @@ class OutsideScopeRenderTest(unittest.TestCase):
 
     # INTENT-TEST: LOOP-CLI-DIAGNOSTICS-026
     def test_the_not_loaded_count_is_rendered_once(self):
+        # The cold probe regression for three unrequested namespaces records this integer.
         receipt = {'status': 'pass', 'not-loaded-namespaces': 3}
         self.assertEqual(1, cli.render_check(receipt).splitlines().count(
             'test-focus: not loaded: 3 namespaces outside the request'))
@@ -2372,6 +2399,7 @@ class RunnerReapTest(Workspace):
         self.assertEqual([], self.inventory(self.ps_line(namespace_in_root)))
 
     # INTENT-TEST: LOOP-LIST-REAP-024
+    # INTENT-TEST: LOOP-RUNNER-ARGV-030
     def test_non_java_and_ambiguous_markers_are_unverifiable(self):
         command = marker_command(self.root / 'missing')
         mutated = [

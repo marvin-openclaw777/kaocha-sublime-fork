@@ -415,9 +415,9 @@ Every command prints one `dev-loop.v1` JSON receipt and also writes it to
 Useful fields in a check receipt: `counts` (tests, assertions, pass, fail, error,
 skipped-by-focus), `failures` and `failures-omitted` (see section 7), `wall_s` (time for
 this check), `reload-targets` (namespaces reloaded), `path` (Kaocha run receipt, EDN),
-`checks` (the targets you named), `not-loaded-namespaces` (test namespaces you did not
-name: a focused check never loads them, so another seat's broken file cannot block yours;
-the cold gate still does, and stderr reports the count when positive), `outside-scope-load-errors` (unnamed test files whose `ns` form
+`checks` (the targets you named), `not-loaded-namespaces` (count of test namespaces outside the request, also shown on
+stderr when positive. A focused check skips these namespaces before load. The cold
+gate still loads them), `outside-scope-load-errors` (unnamed test files whose `ns` form
 cannot be read: skipped and named, with a stderr line; the cold suite will fail on them),
 `runner` (`commit`, `dirty` for any uncommitted change in the kaocha-sublime checkout,
 `dirty_code` for changes under `bin/`, `src/`, `deps.edn` or `tests.edn` only), `unmapped` (vars the reload removed because their file no
@@ -510,6 +510,7 @@ most 3 attempts.
   every five seconds during boot. An unavailable sample counts as one per core.
   Read `boot_budget` for the seconds allowed and the load at the start and end.
   Use the byte count and last line to see how far startup got in `boot_log`.
+  `boot_session_error` records a session JSON decode error if the final read failed.
   If `boot_group_may_be_running` is true, the launcher did not exit during cleanup.
   `check --timeout` controls the check's wait for a run receipt.
 - **`install clj-nrepl-eval`** — see Prerequisites.
