@@ -33,6 +33,8 @@ LIBRARY = Path(__file__).resolve().parent.parent
 RUNNER_NS = 'kaocha-sublime.runner'
 GENERATION_PROP = '-Ddev.loop.generation='
 ROOT_PROP = '-Ddev.loop.root='
+IDLE_PROP = '-Ddev.loop.idle-minutes='
+DEFAULT_IDLE_MINUTES = 60
 LIBRARY_ALIAS = ':kaocha-sublime/library'
 # What kaocha-sublime.runner needs beyond the library's own deps.edn (Clojure, Kaocha).
 # Pinned here, in a fingerprinted file, so a version change forces a JVM restart.
@@ -51,10 +53,12 @@ def library_sdeps(library=LIBRARY):
             json.dumps(str(library)) + '} ' + deps + '} :main-opts ["-m" "' + RUNNER_NS + '"]}}}')
 
 
-def runner_command(root, aliases, generation, library=LIBRARY):
+def runner_command(root, aliases, generation, library=LIBRARY, *, idle_minutes=DEFAULT_IDLE_MINUTES):
+    if not 0 <= idle_minutes < 2**63:
+        raise ValueError('--idle-minutes must be within the nonnegative JVM long range')
     return ['clojure', '-Sdeps', library_sdeps(library), '-J-Xms64m', '-J-Xmx512m',
             '-J' + GENERATION_PROP + generation, '-J' + ROOT_PROP + str(root),
-            '-M' + aliases + LIBRARY_ALIAS]
+            '-J' + IDLE_PROP + str(idle_minutes), '-M' + aliases + LIBRARY_ALIAS]
 
 
 def default_aliases(root):
@@ -583,6 +587,16 @@ def probe_process(pid):
     return {'exists': True, 'zombie': state.startswith('Z'), 'command': command}
 
 
+def session_owner():
+    pid = os.getppid()
+    with suppress(OSError, ValueError, subprocess.CalledProcessError):
+        output = subprocess.check_output(['ps', '-p', str(pid), '-o', 'lstart=,tty='], text=True,
+                                         env=dict(os.environ, LC_ALL='C'), stderr=subprocess.DEVNULL)
+        start, tty = output.strip().rsplit(None, 1)
+        return {'pid': pid, 'start': start, 'zmx_session': os.environ.get('ZMX_SESSION'),
+                'tty': tty if tty not in ('?', '??') else None}
+
+
 def port_listeners(port):
     """PIDs LISTENing on TCP port. Raises when lsof itself is unavailable or errs."""
     if not shutil.which('lsof'):
@@ -901,7 +915,7 @@ def read_transport(path, request_id):
 
 
 class Loop:
-    def __init__(self, root, aliases, env, explicit_aliases=False):
+    def __init__(self, root, aliases, env, explicit_aliases=False, *, idle_minutes=DEFAULT_IDLE_MINUTES):
         self.load = load_per_core
         self.clock = time.monotonic
         self.sleep = time.sleep
@@ -909,11 +923,13 @@ class Loop:
         self.aliases = aliases
         self.explicit_aliases = explicit_aliases
         self.env = env
+        self.idle_minutes = idle_minutes
         self.run = root / '.dev-loop'
         self.session_path = self.run / 'session.json'
         self.taint = self.run / 'tainted'
         self.run_budget = None
         self.jvm_commit = None
+        self.previous_exit = None
 
     # INTENT: LOOP-RUN-BUDGET-016
     def evaluate(self, session, expression, timeout=None, margin=3, budget=None):
@@ -1050,6 +1066,14 @@ class Loop:
                                str(session.get('aliases')) + ' -> ' + self.aliases +
                                '); run sublime-loop down then up')
 
+    def read_previous_exit(self):
+        with suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+            previous = json.loads((self.run / 'exit.json').read_text())
+            retired = json.loads((self.run / 'session.exited.json').read_text())
+            generation = previous['generation']
+            if generation == retired['generation'] == str(uuid.UUID(generation)):
+                return previous
+
     def boot(self):
         session, stale = self.load_session()
         if session is not None:
@@ -1063,7 +1087,10 @@ class Loop:
         env = dict(os.environ, DEV_LOOP_GENERATION=generation)
         env.update(self.env)
         jvm_commit = runner_version()['commit']
-        command = runner_command(self.root, self.aliases, generation)
+        command = runner_command(self.root, self.aliases, generation, idle_minutes=self.idle_minutes)
+        if self.previous_exit:
+            (self.run / 'exit.json').replace(self.run / f"exit-{self.previous_exit['generation']}.json")
+        owner = session_owner()
         log_path = self.run / 'boot.log'
         with log_path.open('w') as log:
             start_load = end_load = self.load()
@@ -1089,6 +1116,7 @@ class Loop:
                 session['environment'] = environment_fingerprint(self.root, self.aliases)
                 session['aliases'] = self.aliases
                 session['jvm_commit'] = jvm_commit
+                session['owner'] = owner
                 self.jvm_commit = jvm_commit
                 tmp = self.run / 'session.json.tmp'
                 tmp.write_text(json.dumps(session))
@@ -1135,6 +1163,8 @@ class Loop:
             if stale and command in ('status', 'down'):
                 return {'status': 'stopped', 'stale_record': stale['path'],
                         'stale_reason': stale['reason']}
+            if command == 'status' and self.previous_exit is not None:
+                return {'status': 'stopped'}
             suffix = ' (stale record archived to ' + stale['path'] + ')' if stale else ''
             raise RuntimeError('no owned test process; run sublime-loop up' + suffix)
         if command == 'down':
@@ -1283,6 +1313,8 @@ def parse(argv):
                              'when deps.edn defines it); the library alias is always appended')
     parser.add_argument('--env', action='append', default=[], metavar='KEY=VALUE',
                         help='extra runner env; {state_dir} expands to <root>/.dev-loop')
+    parser.add_argument('--idle-minutes', type=int, default=DEFAULT_IDLE_MINUTES, metavar='N',
+                        help='up: idle timeout for a new JVM (default 60, 0 disables)')
     parser.add_argument('--timeout', type=positive_timeout, default=None, metavar='SECONDS',
                         help='check: explicit run receipt wait budget')
     parser.add_argument('--repeat', default='1', metavar='N',
@@ -1337,16 +1369,18 @@ def main(argv=None):
         if not sep or not key:
             raise RuntimeError('--env expects KEY=VALUE: ' + item)
         env[key] = value.replace('{state_dir}', str(root / '.dev-loop'))
-    loop = Loop(root, aliases, env, explicit)
+    loop = Loop(root, aliases, env, explicit, idle_minutes=args.idle_minutes)
     loop.run.mkdir(exist_ok=True)
     start = time.monotonic()
     with (loop.run / 'lock').open('a') as lock:
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except BlockingIOError:
+            except (BlockingIOError, PermissionError):
                 if time.monotonic() - start > LOCK_WAIT_S:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
                     raise RuntimeError(f'runner busy for {LOCK_WAIT_S} seconds; existing owner retains the lock')
                 time.sleep(.05)
         queue_s = time.monotonic() - start
@@ -1355,6 +1389,8 @@ def main(argv=None):
         if load is not None:
             loop.run_budget = run_budget(load['per_core'], args.timeout)
         try:
+            if args.command in ('up', 'status') and not loop.session_path.exists():
+                loop.previous_exit = loop.read_previous_exit()
             receipt = loop.command(args.command, names, check_options(args))
         except Unverified as exc:
             receipt = {'status': 'unverified', 'error': str(exc), 'evidence': exc.evidence,
@@ -1374,6 +1410,8 @@ def main(argv=None):
             receipt = {'status': 'unknown', 'error': str(exc)}
             if isinstance(exc, NoReceipt) and getattr(exc, 'run_budget', None) is not None:
                 receipt['run_budget'] = dict(exc.run_budget)
+        if loop.previous_exit and not loop.session_path.exists():
+            receipt['previous_exit'] = loop.previous_exit
         if load is not None:
             # INTENT: LOOP-RECEIPT-LOAD-SLOWEST-006
             end_load = loop.load()

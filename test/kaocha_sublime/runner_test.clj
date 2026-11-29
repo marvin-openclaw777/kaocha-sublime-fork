@@ -647,3 +647,111 @@
       (finally
         (.delete f)
         (remove-ns ns-sym)))))
+
+
+;; INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+(deftest lifetime-verdict-table
+  (let [state {:now 2000 :last-activity 1000 :busy? false :root-exists? true :ttl-ms 1000}]
+    (doseq [[changes verdict] [[{:now 1999} nil]
+                               [{} :idle-ttl]
+                               [{:now 2001} :idle-ttl]
+                               [{:busy? true} nil]
+                               [{:root-exists? false} :root-gone]
+                               [{:root-exists? false :busy? true} nil]
+                               [{:ttl-ms 0} nil]
+                               [{:ttl-ms 0 :root-exists? false} :root-gone]]]
+      (is (= verdict (runner/lifetime-verdict (merge state changes))) (pr-str changes)))))
+
+;; INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+(deftest watchdog-waits-for-the-check
+  (let [clock (atom 1000)
+        activity (atom {:last-activity 0})
+        entered (promise)
+        exits (atom [])
+        tick (fn []
+               (deliver entered true)
+               (runner/watchdog-tick! activity #(deref clock) (constantly true) 1000
+                                      #(swap! exits conj %)))]
+    (let [watchdog (locking runner/runner-lock
+                     (let [task (future (tick))]
+                       (is (= true (deref entered 1000 false)))
+                       (is (= ::blocked (deref task 50 ::blocked)))
+                       (is (empty? @exits))
+                       (swap! activity assoc :last-activity @clock)
+                       task))]
+      (is (nil? (deref watchdog 1000 ::blocked)))
+      (is (empty? @exits)))
+    (reset! clock 2000)
+    (tick)
+    (is (= [{:reason :idle-ttl :idle_s 1.0}] @exits))))
+
+
+;; INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+(deftest watchdog-requires-consecutive-missing-root-samples
+  (let [activity (atom {:last-activity 0})
+        present? (atom false)
+        exits (atom [])
+        tick #(runner/watchdog-tick! activity (constantly 1000) (fn [] @present?) 0
+                                     (fn [exit] (swap! exits conj (:reason exit))))]
+    (tick)
+    (reset! present? true)
+    (tick)
+    (reset! present? false)
+    (tick)
+    (is (empty? @exits))
+    (tick)
+    (is (= [:root-gone] @exits))))
+
+;; INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+(deftest watchdog-publishes-with-the-cli-lock
+  (let [dir (.toFile (java.nio.file.Files/createTempDirectory
+                     "runner-lifetime" (make-array java.nio.file.attribute.FileAttribute 0)))
+        lock-file (io/file dir "lock")
+        session (io/file dir "session.json")
+        retired (io/file dir "session.exited.json")
+        exit (io/file dir "exit.json")
+        activity (atom {:last-activity 0})
+        exits (atom 0)
+        child (.start (ProcessBuilder.
+                       ["python3" "-c"
+                        (str "import fcntl, sys\n"
+                             "with open(sys.argv[1], 'a') as lock:\n"
+                             "    fcntl.lockf(lock, fcntl.LOCK_EX)\n"
+                             "    print('locked', flush=True)\n"
+                             "    sys.stdin.read()\n")
+                        (str lock-file)]))
+        session-text #(runner/write-json (array-map :root (str dir) :pid 123
+                                                    :generation % :role "test-only"))]
+    (try
+      (with-open [file (java.io.RandomAccessFile. lock-file "rw")
+                  output (io/reader (.getInputStream child))]
+        (let [tick #(#'runner/watchdog-step! dir % activity (constantly 1000)
+                                               (constantly true) 1000 (.getChannel file)
+                                               (fn [] (swap! exits inc)))]
+          (spit session (session-text "ours"))
+          (is (= "locked" (.readLine output)))
+          (tick "ours")
+          (is (zero? @exits))
+          (is (not (.exists exit)))
+          (is (.exists session))
+          (.close (.getOutputStream child))
+          (is (= 0 (.waitFor child)))
+          (tick "superseded")
+          (is (= 1 @exits))
+          (is (= (session-text "ours") (slurp session)))
+          (is (not (.exists exit)))
+          (swap! activity dissoc :exiting?)
+          (tick "ours")
+          (is (= 2 @exits))
+          (is (not (.exists session)))
+          (is (= (session-text "ours") (slurp retired)))
+          (let [receipt (slurp exit)
+                at (second (re-find #"\"at\":\"([^\"]+)\"" receipt))]
+            (is (str/includes? receipt "\"reason\":\"idle-ttl\""))
+            (is (str/includes? receipt "\"idle_s\":1.0"))
+            (is (str/includes? receipt "\"generation\":\"ours\""))
+            (is (instance? java.time.Instant (java.time.Instant/parse at))))))
+      (finally
+        (.destroyForcibly child)
+        (doseq [f (reverse (file-seq dir))]
+          (.delete f))))))

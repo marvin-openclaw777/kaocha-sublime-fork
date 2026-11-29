@@ -14,7 +14,7 @@ set -euo pipefail
 # INTENT: LOOP-USAGE-015
 for arg in "$@"; do
   case "$arg" in --help|-h)
-    echo "Usage: warm-jvm --root DIR [--aliases :a:b] [--env KEY=VALUE]"
+    echo "Usage: warm-jvm --root DIR [--aliases :a:b] [--env KEY=VALUE] [--idle-minutes N]"
     # This header, from line 2 to the `set` line, with the comment marker stripped. POSIX
     # awk, not a one-line sed block: BSD sed (macOS) rejects `{...;}` on one line, and under
     # `set -e` that would make --help exit non-zero instead of printing the usage.

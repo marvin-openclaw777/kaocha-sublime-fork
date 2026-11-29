@@ -149,6 +149,9 @@ check() {
 } 3>&1
 out="$(check)" && rc=0 || rc=$?
 case "$out" in
+  *'"error": "no owned test process; run sublime-loop up'*)
+    cold "warm JVM exited before the check"; up
+    out="$(check)" && rc=0 || rc=$? ;;
   *'runner or dependencies changed'*)
     cold "dependencies, runner or aliases changed"
     down; up

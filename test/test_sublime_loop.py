@@ -209,6 +209,110 @@ class StaleRecoveryTest(Workspace):
         self.assertEqual('unknown', receipt['status'])
 
 
+class RunnerLifetimeTest(Workspace):
+    # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+    def test_idle_minutes_reaches_the_runner(self):
+        self.assertIn('-J-Ddev.loop.idle-minutes=0',
+                      cli.runner_command(self.root, ':test', GEN, idle_minutes=0))
+        self.assertIn('-J-Ddev.loop.idle-minutes=60', cli.runner_command(self.root, ':test', GEN))
+
+        def spawn(command, **kwargs):
+            self.write_session(record(self.root, 123, generation=kwargs['env']['DEV_LOOP_GENERATION']))
+            return mock.Mock()
+
+        owner = {'pid': 42, 'start': 'start', 'zmx_session': 'zmx', 'tty': 'tty'}
+        with mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
+                mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
+                mock.patch.object(cli.Loop, 'attest'), \
+                mock.patch.object(cli, 'session_owner', return_value=owner):
+            receipt, code = self.invoke('up', '--idle-minutes', '0')
+        self.assertEqual(('ready', 0, owner), (receipt['status'], code, receipt['owner']))
+        session = json.loads((self.run_dir / 'session.json').read_text())
+        self.assertEqual(owner, session['owner'])
+        self.assertEqual(60, cli.parse(['up']).idle_minutes)
+
+    def write_previous_exit(self, generation=GEN):
+        previous = {'reason': 'idle-ttl', 'generation': generation, 'idle_s': 3600, 'at': '2026-11-29T06:00:00Z'}
+        (self.run_dir / 'exit.json').write_text(json.dumps(previous))
+        (self.run_dir / 'session.exited.json').write_text(json.dumps(record(self.root, 123)))
+        return previous
+
+    # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+    def test_previous_exit_appears_in_status(self):
+        previous = self.write_previous_exit()
+        receipt, code = self.invoke('status')
+        self.assertEqual(('stopped', 0, previous),
+                         (receipt['status'], code, receipt.get('previous_exit')))
+        owner = {'pid': 42}
+        session = dict(record(self.root, 123, generation='new-generation'), owner=owner)
+        self.write_session(session)
+        with mock.patch.object(cli.Loop, 'load_session', return_value=(session, None)):
+            receipt, code = self.invoke('status')
+        self.assertEqual(('ready', 0, None, owner),
+                         (receipt['status'], code, receipt.get('previous_exit'), receipt.get('owner')))
+
+    # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+    def test_mismatched_exit_is_never_current(self):
+        self.write_previous_exit('not-the-last-session')
+        receipt, code = self.invoke('status')
+        self.assertEqual(('unknown', 2, None), (receipt['status'], code, receipt.get('previous_exit')))
+
+    # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+    def test_new_boot_archives_the_exit_and_does_not_report_it_as_current(self):
+        previous = self.write_previous_exit()
+
+        def spawn(command, **kwargs):
+            self.write_session(record(self.root, 123, generation=kwargs['env']['DEV_LOOP_GENERATION']))
+            return mock.Mock()
+
+        with mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
+                mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
+                mock.patch.object(cli.Loop, 'attest'), \
+                mock.patch.object(cli, 'session_owner', return_value=None):
+            receipt, code = self.invoke('up')
+        self.assertEqual(('ready', 0, None), (receipt['status'], code, receipt.get('previous_exit')))
+        self.assertFalse((self.run_dir / 'exit.json').exists())
+        self.assertEqual(previous, json.loads((self.run_dir / f'exit-{GEN}.json').read_text()))
+
+    # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+    def test_previous_exit_cannot_mask_a_boot_failure(self):
+        self.write_previous_exit()
+        launcher = mock.Mock()
+        launcher.poll.return_value = 17
+        with mock.patch.object(cli.subprocess, 'Popen', return_value=launcher), \
+                mock.patch.object(cli.shutil, 'which', return_value='/fake-client'), \
+                mock.patch.object(cli, 'session_owner', return_value=None):
+            receipt, code = self.invoke('up')
+        self.assertEqual(('failed', 1, 17), (receipt['status'], code, receipt.get('boot_exit')))
+
+    # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+    def test_owner_probe_tolerates_a_single_token_or_empty_output(self):
+        for output in ('?', ''):
+            with mock.patch.object(cli.subprocess, 'check_output', return_value=output):
+                self.assertIsNone(cli.session_owner())
+
+    # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+    def test_attestation_uses_read_only_identity(self):
+        loop = cli.Loop(self.root, ':test', {})
+        session = record(self.root, 123)
+        with mock.patch.object(loop, 'evaluate', return_value=session) as evaluate:
+            loop.attest(session)
+        self.assertEqual(cli.RUNNER_NS + '/identity-data', evaluate.call_args.args[1])
+
+    # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+    def test_cli_record_lock_is_in_the_runner_state_dir(self):
+        lock_paths = []
+        lockf = cli.fcntl.lockf
+
+        def capture(lock, operation):
+            lock_paths.append(Path(lock.name))
+            return lockf(lock, operation)
+
+        with mock.patch.object(cli.fcntl, 'lockf', side_effect=capture):
+            self.invoke('status')
+        self.assertEqual([self.run_dir / 'lock'], lock_paths)
+
+
 class FingerprintTest(Workspace):
     def test_environment_includes_library_sources_from_script_location(self):
         library = cli.LIBRARY
@@ -575,7 +679,8 @@ class BootFailedTest(Workspace):
                 return 0
             process.poll.side_effect = poll
             return process
-        with mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
+        with mock.patch.object(cli, 'session_owner', return_value={}), \
+                mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
                 mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
                 mock.patch.object(loop, 'attest'):
             session, _ = loop.boot()
@@ -622,6 +727,7 @@ class BootBudgetTest(Workspace):
                 mock.patch.object(cli, 'Loop', return_value=loop), \
                 mock.patch.object(cli, 'runner_command'), \
                 mock.patch.object(cli, 'runner_version', return_value={'commit': 'fake'}), \
+                mock.patch.object(cli, 'session_owner', return_value={}), \
                 mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
                 mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
                 mock.patch.object(loop, 'attest'), \
@@ -739,8 +845,8 @@ class BootBudgetTest(Workspace):
         now = 0
         release_at = 479
 
-        def flock(*args):
-            if now < release_at:
+        def flock(lock, operation):
+            if operation != cli.fcntl.LOCK_UN and now < release_at:
                 raise BlockingIOError
 
         def sleep(seconds):
@@ -1023,6 +1129,24 @@ class TestFocusStatusRoutingTest(unittest.TestCase):
         self.assertIn('COLD START -- no warm JVM for this root', done.stderr)
         self.assertIn('up', calls)
         self.assertEqual('{"status": "pass"}\n', done.stdout)
+
+
+    # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+    def test_runner_exits_between_status_and_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            focus, log = fake_focus(tmp, '{"status": "ready"}')
+            loop = Path(focus).with_name('sublime-loop')
+            script = loop.read_text()
+            refusal = '{"status": "unknown", "error": "no owned test process; run sublime-loop up"}'
+            loop.write_text(script.replace("  *' check '*)", "  *' check '*) "
+                f"if ! grep -q ' up$' {log}; then echo '{refusal}'; exit 2; fi; "))
+            done = subprocess.run([focus, '--root', '.', 'a.core-test'], capture_output=True, text=True, timeout=30)
+            calls = log.read_text().splitlines()
+        self.assertEqual(0, done.returncode)
+        self.assertIn('COLD START', done.stderr)
+        self.assertEqual('{"status": "pass"}\n', done.stdout)
+        self.assertEqual(['status', 'check a.core-test', 'up', 'check a.core-test'],
+                         [call.removeprefix('--root . ') for call in calls])
 
 
 # ---------------------------------------------------------------- ks-y5y: parsed deps fingerprint
@@ -1683,7 +1807,8 @@ class ApprovedLoopContractsTest(Workspace):
         def spawn(command, **kwargs):
             self.write_session(dict(record(self.root, 123, generation=kwargs['env']['DEV_LOOP_GENERATION'])))
             return mock.Mock()
-        with mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
+        with mock.patch.object(cli, 'session_owner', return_value={}), \
+                mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
                 mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
                 mock.patch.object(cli, 'runner_version', return_value={'commit': 'boot-commit'}), \
                 mock.patch.object(loop, 'attest'):
