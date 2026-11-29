@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -221,15 +222,31 @@ class RunnerLifetimeTest(Workspace):
             return mock.Mock()
 
         owner = {'pid': 42, 'start': 'start', 'zmx_session': 'zmx', 'tty': 'tty'}
-        with mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
+        with mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn) as launch, \
                 mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
                 mock.patch.object(cli.Loop, 'attest'), \
                 mock.patch.object(cli, 'session_owner', return_value=owner):
             receipt, code = self.invoke('up', '--idle-minutes', '0')
+        self.assertIn('-J-Ddev.loop.idle-minutes=0', launch.call_args.args[0])
         self.assertEqual(('ready', 0, owner), (receipt['status'], code, receipt['owner']))
         session = json.loads((self.run_dir / 'session.json').read_text())
         self.assertEqual(owner, session['owner'])
         self.assertEqual(60, cli.parse(['up']).idle_minutes)
+
+    # INTENT-TEST: LOOP-IDLE-USAGE-029
+    def test_invalid_idle_minutes_are_refused_before_boot(self):
+        for value in ('-1', str(2**63), '1.5'):
+            with self.subTest(value=value):
+                result = subprocess.run([SCRIPT.with_name('warm-jvm'), '--root', str(self.root),
+                                         '--idle-minutes', value], capture_output=True, text=True, timeout=15)
+                self.assertEqual(2, result.returncode)
+                self.assertIn('usage:', result.stderr.lower())
+                self.assertIn('--idle-minutes', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertEqual(('dev-loop.v1', 'unknown'),
+                                 tuple(json.loads(result.stdout)[key] for key in ('schema', 'status')))
+                self.assertFalse((self.run_dir / 'lock').exists())
+        self.assertEqual(2**63 - 1, cli.parse(['up', '--idle-minutes', str(2**63 - 1)]).idle_minutes)
 
     def write_previous_exit(self, generation=GEN):
         previous = {'reason': 'idle-ttl', 'generation': generation, 'idle_s': 3600, 'at': '2026-11-29T06:00:00Z'}
@@ -353,6 +370,7 @@ def git_repo_with_project(base, name='proj'):
     return project
 
 
+@unittest.skipUnless(shutil.which('git'), 'git is required')
 class RootResolutionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -433,6 +451,7 @@ class FailureSummaryTest(Workspace):
 
 
 class TestFocusRootTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('git'), 'git is required')
     def test_a_wrong_root_is_refused_without_a_cold_start(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -667,6 +686,7 @@ class BootFailedTest(Workspace):
         self.assertEqual(['Execution error at x.', 'cause line', 'after'], receipt['error_context'])
 
     # INTENT-TEST: LOOP-BOOT-FAILED-019
+    # INTENT-TEST: LOOP-BOOT-RECHECK-025
     def test_a_session_published_as_the_process_exits_is_not_a_failed_boot(self):
         loop = cli.Loop(self.root, ':test', {})
         loop.load_session = lambda: (None, None)
@@ -682,21 +702,30 @@ class BootFailedTest(Workspace):
         with mock.patch.object(cli, 'session_owner', return_value={}), \
                 mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
                 mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
-                mock.patch.object(loop, 'attest'):
+                mock.patch.object(loop, 'attest'), mock.patch.object(loop, 'sleep') as sleep:
             session, _ = loop.boot()
         self.assertEqual(123, session['pid'])
+        sleep.assert_called_once()
+        self.assertGreater(sleep.call_args.args[0], 0)
 
 
 class BootBudgetTest(Workspace):
     def boot_with_load(self, per_core, *, publish_at=None, publish_generation=None,
-                       exit_at=None, waits=None, signals=None, log_text='', args=()):
+                       exit_at=None, waits=None, signals=None, log_text='', args=(),
+                       partial_at=None, finish_partial=True):
         loop = cli.Loop(self.root, ':test', {})
         now = 0.0
         process = mock.Mock(pid=123, returncode=7)
         process.wait.side_effect = waits
         generation = None
 
+        partial = False
+
         def poll():
+            nonlocal partial
+            if partial_at is not None and now >= partial_at and not partial:
+                loop.session_path.write_text('{')
+                partial = True
             if publish_at is not None and now >= publish_at:
                 self.write_session(record(self.root, process.pid, generation=publish_generation or generation))
             if exit_at is not None and now >= exit_at:
@@ -710,6 +739,8 @@ class BootBudgetTest(Workspace):
         def sleep(seconds):
             nonlocal now
             now += seconds
+            if partial and finish_partial:
+                self.write_session(record(self.root, process.pid, generation=generation))
             if now > 500:
                 raise AssertionError('boot did not stop at its capped deadline')
 
@@ -723,7 +754,7 @@ class BootBudgetTest(Workspace):
         loop.clock = lambda: now
         loop.sleep = sleep
         process.poll.side_effect = poll
-        with mock.patch.object(loop, 'load', side_effect=load), \
+        with redirect_stderr(io.StringIO()) as err, mock.patch.object(loop, 'load', side_effect=load), \
                 mock.patch.object(cli, 'Loop', return_value=loop), \
                 mock.patch.object(cli, 'runner_command'), \
                 mock.patch.object(cli, 'runner_version', return_value={'commit': 'fake'}), \
@@ -733,7 +764,10 @@ class BootBudgetTest(Workspace):
                 mock.patch.object(loop, 'attest'), \
                 mock.patch.object(cli.os, 'killpg', side_effect=signals) as killpg, \
                 mock.patch.object(cli.os, 'kill') as kill:
-            receipt, code = self.invoke(*args, 'up')
+            with redirect_stdout(io.StringIO()) as out:
+                code = cli.main(['--root', str(self.root), *args, 'up'])
+            receipt = json.loads(out.getvalue())
+        self.boot_stderr = err.getvalue()
         kill.assert_not_called()
         return receipt, code, now, killpg
 
@@ -750,6 +784,7 @@ class BootBudgetTest(Workspace):
         killpg.assert_not_called()
 
     # INTENT-TEST: LOOP-BOOT-BUDGET-021
+    # INTENT-TEST: LOOP-BOOT-RECHECK-025
     def test_a_boot_timeout_reports_its_budget_and_load(self):
         log = 'starting\n' * (1 << 17) + 'waiting for JVM\n\n'
         receipt, code, now, killpg = self.boot_with_load(3.0, log_text=log)
@@ -762,15 +797,31 @@ class BootBudgetTest(Workspace):
         self.assertEqual(len(log.encode()), receipt['boot_log_bytes'])
         self.assertEqual('waiting for JVM', receipt['boot_log_last_line'])
         self.assertEqual(str(self.run_dir / 'boot.log'), receipt['boot_log'])
+        self.assertIn(str(self.run_dir / 'boot.log'), self.boot_stderr)
         self.assertEqual('startup exceeded 360 seconds (per-core load 3 at start, 3 at end); see boot.log',
                          receipt['error'])
         self.assertEqual(receipt, json.loads((self.run_dir / 'last-result.json').read_text()))
+
+    # INTENT-TEST: LOOP-BOOT-RECHECK-025
+    def test_a_partial_session_at_the_deadline_gets_a_backoff(self):
+        receipt, code, now, killpg = self.boot_with_load(0, partial_at=90)
+        self.assertEqual(('ready', 0), (receipt['status'], code))
+        self.assertGreater(now, 90)
+        killpg.assert_not_called()
+
+    # INTENT-TEST: LOOP-BOOT-RECHECK-025
+    def test_a_session_still_partial_after_the_deadline_times_out(self):
+        receipt, code, now, killpg = self.boot_with_load(0, partial_at=90, finish_partial=False)
+        self.assertEqual(('unknown', 'boot', 'timeout', 2),
+                         (receipt['status'], receipt.get('stage'), receipt.get('cause'), code))
+        self.assertGreater(now, 90)
+        killpg.assert_called_once_with(123, cli.signal.SIGTERM)
 
     # INTENT-TEST: LOOP-BOOT-BUDGET-021
     def test_a_session_published_at_the_deadline_is_not_killed(self):
         receipt, code, now, killpg = self.boot_with_load(0, publish_at=90)
         self.assertEqual(('ready', 0), (receipt['status'], code))
-        self.assertAlmostEqual(90, now)
+        self.assertAlmostEqual(90.1, now)
         killpg.assert_not_called()
 
     # INTENT-TEST: LOOP-BOOT-BUDGET-021
@@ -841,6 +892,7 @@ class BootBudgetTest(Workspace):
                 killpg.assert_called_once_with(123, cli.signal.SIGTERM)
 
     # INTENT-TEST: LOOP-BOOT-BUDGET-021
+    # INTENT-TEST: LOOP-LOCK-TIMEOUT-028
     def test_the_lock_wait_outlasts_a_long_boot(self):
         now = 0
         release_at = 479
@@ -861,12 +913,41 @@ class BootBudgetTest(Workspace):
                 mock.patch.object(cli.Loop, 'command', return_value={'status': 'stopped'}):
             receipt, code = self.invoke('down')
             self.assertEqual(('stopped', 0, 479), (receipt['status'], code, receipt['queue_s']))
-            now, release_at = 0, 600
-            with self.assertRaisesRegex(RuntimeError, 'runner busy for 480 seconds; existing owner retains the lock'):
-                self.invoke('down')
-            self.assertIn(now, (480, 481))
+
+    # INTENT-TEST: LOOP-LOCK-TIMEOUT-028
+    def test_a_lock_timeout_emits_an_unknown_receipt(self):
+        latest = self.run_dir / 'last-result.json'
+        latest.write_text('owner receipt')
+        for busy_lock in ('flock', 'lockf'):
+            with self.subTest(busy_lock=busy_lock):
+                now = 0.0
+
+                def busy(lock, operation):
+                    if operation != cli.fcntl.LOCK_UN:
+                        raise BlockingIOError
+
+                def sleep(seconds):
+                    nonlocal now
+                    self.assertLess(now, 3)
+                    now += seconds
+
+                with mock.patch.object(cli, 'LOCK_WAIT_S', 1), \
+                        mock.patch.object(cli.fcntl, busy_lock, side_effect=busy), \
+                        mock.patch.object(cli.time, 'monotonic', side_effect=lambda: now), \
+                        mock.patch.object(cli.time, 'sleep', side_effect=sleep), \
+                        mock.patch.object(cli.Loop, 'command') as command:
+                    receipt, code = self.invoke('down')
+                command.assert_not_called()
+                self.assertEqual(('dev-loop.v1', 'unknown', 'lock', 2),
+                                 (receipt['schema'], receipt['status'], receipt['stage'], code))
+                self.assertEqual(round(now, 4), receipt['queue_s'])
+                self.assertGreaterEqual(receipt['queue_s'], 1)
+                self.assertIn('runner busy for 1 seconds', receipt['error'])
+                self.assertEqual(receipt, json.loads(Path(receipt['wrapper_receipt']).read_text()))
+                self.assertEqual('owner receipt', latest.read_text())
 
 
+@unittest.skipUnless(shutil.which('git'), 'git is required')
 class DirtyCodeTest(unittest.TestCase):
     # INTENT-TEST: LOOP-DIRTY-CODE-020
     def test_dirty_code_counts_only_what_the_runner_executes(self):
@@ -898,8 +979,52 @@ class DirtyCodeTest(unittest.TestCase):
             self.assertIsNone(cli.runner_version()['dirty_code'], 'not a git checkout')
 
 
+    def clean_git_checkout(self, tmp):
+        checkout = Path(tmp).resolve()
+        (checkout / 'docs').mkdir()
+        (checkout / 'src').mkdir()
+        (checkout / 'docs/a.md').write_text('docs')
+        (checkout / 'src/a.clj').write_text('code')
+        self.git(checkout, 'init', '-q')
+        self.git(checkout, 'add', '.')
+        self.git(checkout, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'fixture')
+        return checkout
+
+    def git(self, checkout, *args):
+        subprocess.run(['git', '-C', str(checkout), *args], check=True)
+
+    def dirty_code(self, checkout):
+        with mock.patch.object(cli, 'LIBRARY', checkout), mock.patch.object(cli, 'RUNNER_GIT_CACHE', {}):
+            return cli.runner_version()['dirty_code']
+
+    # INTENT-TEST: LOOP-DIRTY-PATHS-027
+    def test_dirty_code_handles_git_rename_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = self.clean_git_checkout(tmp)
+            self.git(checkout, 'mv', 'docs/a.md', 'docs/b.md')
+            self.assertFalse(self.dirty_code(checkout))
+            self.git(checkout, 'mv', 'src/a.clj', 'docs/b.clj')
+            self.assertTrue(self.dirty_code(checkout), 'the source of a rename counts')
+
+    # INTENT-TEST: LOOP-DIRTY-PATHS-027
+    def test_dirty_code_preserves_literal_git_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = self.clean_git_checkout(tmp)
+            (checkout / 'docs/notes -> src').mkdir()
+            (checkout / 'docs/notes -> src/only-docs.md').write_text('docs')
+            self.assertFalse(self.dirty_code(checkout))
+            (checkout / 'src/café .clj').write_text('code')
+            self.assertTrue(self.dirty_code(checkout), 'Git would quote the source path')
+
+    # INTENT-TEST: LOOP-DIRTY-PATHS-027
+    def test_dirty_code_checks_copies_without_losing_status_bytes(self):
+        self.assertTrue(cli.code_dirty(' C docs/copy.clj\0src/a.clj\0'))
+        self.assertFalse(cli.code_dirty('C  docs/copy.clj\0docs/a.clj\0'))
+
+
 class OutsideScopeRenderTest(unittest.TestCase):
     # INTENT-TEST: AGENT-OUTSIDE-SCOPE-LOAD-023
+    # INTENT-TEST: LOOP-CLI-DIAGNOSTICS-026
     def test_outside_scope_load_errors_are_rendered(self):
         receipt = {'status': 'pass', 'outside-scope-load-errors': [
             {'namespace': 'openai.openai-talks-test', 'file': 'test/openai/openai_talks_test.clj', 'line': 1,
@@ -914,6 +1039,21 @@ class OutsideScopeRenderTest(unittest.TestCase):
             {'file': 'test/eof_test.clj', 'message': 'EOF while reading'}]})
         self.assertIn('unreadable ns form (test/eof_test.clj)', unreadable)
         self.assertNotIn('None', unreadable)
+
+
+    # INTENT-TEST: LOOP-CLI-DIAGNOSTICS-026
+    def test_outside_scope_load_errors_without_a_message_use_a_fallback(self):
+        for error in ({}, {'message': None}):
+            text = cli.render_outside_scope({'outside-scope-load-errors': [error]})
+            self.assertIn('load error', text)
+            self.assertNotIn('None', text)
+
+    # INTENT-TEST: LOOP-CLI-DIAGNOSTICS-026
+    def test_the_not_loaded_count_is_rendered_once(self):
+        receipt = {'status': 'pass', 'not-loaded-namespaces': 3}
+        self.assertEqual(1, cli.render_check(receipt).splitlines().count(
+            'test-focus: not loaded: 3 namespaces outside the request'))
+        self.assertEqual('', cli.render_outside_scope({'not-loaded-namespaces': 0}))
 
 
 # ---------------------------------------------------------------- ks-1ag: probes under load
@@ -1104,6 +1244,16 @@ class TestFocusStatusRoutingTest(unittest.TestCase):
         self.assertIn('test-focus: the warm JVM did not start (classpath): '
                       'Error building classpath. Local lib genek/logging not found: /x', done.stderr)
         self.assertNotIn('check', calls)
+
+    # INTENT-TEST: LOOP-CLI-DIAGNOSTICS-026
+    def test_a_failed_boot_without_a_cause_prints_unknown(self):
+        up = '{"status": "failed", "error_detail": "launch failed"}'
+        with tempfile.TemporaryDirectory() as tmp:
+            focus, _ = fake_focus(tmp, '{"status": "stopped"}', up_json=up, up_exit=1)
+            done = subprocess.run([focus, '--root', '.', 'a.core-test'], capture_output=True, text=True, timeout=30)
+        self.assertEqual(1, done.returncode)
+        self.assertEqual(up + '\n', done.stdout)
+        self.assertIn('test-focus: the warm JVM did not start (unknown): launch failed', done.stderr)
 
     # INTENT-TEST: LOOP-PROBE-UNVERIFIED-003
     def test_unverified_is_reported_and_never_cold_started(self):
@@ -1408,6 +1558,7 @@ class ReceiptLoadSlowestTest(ScriptedCheckTest):
                             environment=cli.environment_fingerprint(self.root))
 
     # INTENT-TEST: LOOP-NESTED-PROBE-022
+    # INTENT-TEST: LOOP-CLI-DIAGNOSTICS-026
     def test_nested_probe_guidance_is_printed_once_and_the_jvm_stays_usable(self):
         guidance = ('these tests start their own Kaocha run; only the cold gate gives a verdict: '
                     'clojure -J-Xms64m -J-Xmx512m -M:test')
@@ -1421,7 +1572,7 @@ class ReceiptLoadSlowestTest(ScriptedCheckTest):
                 self.assertEqual(1, receipt['nested-probe-refusals'])
                 self.assertEqual(1, receipt['counts']['fail'])
                 self.assertEqual(1, err.count(guidance))
-                self.assertIn(guidance, err.splitlines())
+                self.assertIn('test-focus: ' + guidance, err.splitlines())
                 self.assertFalse((self.run_dir / 'tainted').exists())
                 following, code, _ = self.invoke_check(run_receipt('pass', timing('a.core-test/example')),
                                                        'check', 'a.core-test')
@@ -1781,6 +1932,7 @@ class ApprovedLoopContractsTest(Workspace):
         self.assertEqual(363, calls[0][1]['timeout'])
 
     # INTENT-TEST: LOOP-RUNNER-VERSION-017
+    @unittest.skipUnless(shutil.which('git'), 'git is required')
     def test_receipt_carries_runner_commits(self):
         receipt, code = self.invoke('status')
         commit = subprocess.check_output(['git', '-C', str(cli.LIBRARY), 'rev-parse', '--short', 'HEAD'], text=True).strip()
@@ -1836,6 +1988,7 @@ class ApprovedLoopContractsTest(Workspace):
                 self.assertTrue(cli.runner_version()['dirty'], 'an untracked file was added')
 
     # INTENT-TEST: LOOP-RUNNER-VERSION-017
+    @unittest.skipUnless(shutil.which('git'), 'git is required')
     def test_the_library_git_state_is_read_once_per_process(self):
         real_run = cli.subprocess.run
         git_calls = []
@@ -1855,7 +2008,8 @@ class ApprovedLoopContractsTest(Workspace):
 
     # INTENT-TEST: LOOP-RUNNER-VERSION-017
     def test_a_jvm_on_older_code_warns_and_keeps_the_verdict(self):
-        runner = cli.runner_version('older-commit')
+        with mock.patch.object(cli, 'runner_git_facts', return_value={'commit': 'abc1234', 'status': ''}):
+            runner = cli.runner_version('older-commit')
         self.assertTrue(runner['drift'])
         with tempfile.TemporaryDirectory() as tmp:
             focus, _ = fake_focus(tmp, '{"status": "ready"}')
@@ -2200,6 +2354,22 @@ class RunnerReapTest(Workspace):
                 if flag == '--reap':
                     self.assertIn('would-reap', result.stderr)
                 self.assertFalse((Path(tmp) / '.dev-loop').exists())
+
+    # INTENT-TEST: LOOP-RUNNER-ARGV-030
+    def test_runner_namespace_can_appear_away_from_the_tail(self):
+        command = marker_command(self.root / 'missing')
+        variants = (command + ' trailing arg',
+                    command.replace('clojure.main -m', 'clojure.main --report stderr -m'),
+                    command.replace('clojure.main ', '') + ' clojure.main')
+        for launch in variants:
+            with self.subTest(launch=launch):
+                runner, = self.inventory(self.ps_line(launch))
+                self.assertEqual((GEN, str(self.root / 'missing'), 'orphan-root-gone'),
+                                 (runner['generation'], runner['root'], runner['disposition']))
+        unrelated = command.replace(cli.RUNNER_NS, cli.RUNNER_NS + '-other')
+        self.assertEqual([], self.inventory(self.ps_line(unrelated)))
+        namespace_in_root = unrelated.replace('/missing', f'/missing {cli.RUNNER_NS} child')
+        self.assertEqual([], self.inventory(self.ps_line(namespace_in_root)))
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_non_java_and_ambiguous_markers_are_unverifiable(self):
