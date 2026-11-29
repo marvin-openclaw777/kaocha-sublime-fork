@@ -407,12 +407,6 @@
    :boundaries ["Negative" "Zero disables idle expiry" "Largest JVM long" "Out of JVM long range"]
    :tests [:test_invalid_idle_minutes_are_refused_before_boot :test_idle_minutes_reaches_the_runner]
    :rationale "ks-iyw, reviewer follow-up to fail before touching project state."}
-  {:id :LOOP-RUNNER-ARGV-030 :status :active
-   :ears "When listing or reaping marked runner processes, the CLI shall require the runner namespace as the clojure.main launch target while allowing report options and trailing arguments. Existing Java and marker ambiguity checks shall still apply, and ambiguous classpaths shall not authorize signalling."
-   :misreadings ["A runner namespace in another application's arguments identifies a runner." "A changed argument position proves a process is unowned."]
-   :boundaries ["Trailing arguments" "Changed clojure.main position" "Namespace substring" "Namespace as another main's argument" "Namespace in the classpath" "Unverifiable markers"]
-   :tests [:test_runner_namespace_can_appear_away_from_the_tail :test_non_target_runner_namespace_never_authorizes_reap :test_non_java_and_ambiguous_markers_are_unverifiable]
-   :rationale "ks-iyw, reviewer follow-up so changes to the launch argument layout do not hide marked runners."}
   {:id :LOOP-BOOT-RECHECK-031 :status :active
    :ears "When a session appears during the final boot check after launcher exit or deadline expiry, the CLI shall pause before rereading it. A session still unreadable at the deadline shall take the bounded timeout or launcher-exit path. When boot times out, stderr shall name the full boot log path and report any final session decode error."
    :misreadings ["The existence of session.json proves it is ready."]

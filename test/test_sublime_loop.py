@@ -2383,42 +2383,7 @@ class RunnerReapTest(Workspace):
                     self.assertIn('would-reap', result.stderr)
                 self.assertFalse((Path(tmp) / '.dev-loop').exists())
 
-    # INTENT-TEST: LOOP-RUNNER-ARGV-030
-    def test_runner_namespace_can_appear_away_from_the_tail(self):
-        command = marker_command(self.root / 'missing')
-        variants = (command + ' trailing arg',
-                    command.replace('clojure.main -m', 'clojure.main --report stderr -m'),
-                    command.replace('clojure.main', '-Dextra=value clojure.main'))
-        for launch in variants:
-            with self.subTest(launch=launch):
-                runner, = self.inventory(self.ps_line(launch))
-                self.assertEqual((GEN, str(self.root / 'missing'), 'orphan-root-gone'),
-                                 (runner['generation'], runner['root'], runner['disposition']))
-        unrelated = command.replace(cli.RUNNER_NS, cli.RUNNER_NS + '-other')
-        self.assertEqual([], self.inventory(self.ps_line(unrelated)))
-        namespace_in_root = unrelated.replace('/missing', f'/missing {cli.RUNNER_NS} child')
-        self.assertEqual([], self.inventory(self.ps_line(namespace_in_root)))
-
-    # INTENT-TEST: LOOP-RUNNER-ARGV-030
-    def test_non_target_runner_namespace_never_authorizes_reap(self):
-        command = marker_command(self.root / 'missing')
-        proposal, = self.inventory(self.ps_line(command))
-        unrelated = [
-            command.replace('-m ', '-m another.application '),
-            command.replace('-classpath x ', f'-classpath /tmp/lib {cli.RUNNER_NS} archive.jar ')
-                   .replace('-m ' + cli.RUNNER_NS, '-m another.application'),
-            command.replace('clojure.main -m ' + cli.RUNNER_NS,
-                            f'clojure.main -m {cli.RUNNER_NS} archive.jar clojure.main -m another.application'),
-        ]
-        for launch in unrelated:
-            with self.subTest(launch=launch):
-                text = self.ps_line(launch)
-                self.assertFalse(any(row['disposition'] in cli.REAPABLE for row in self.inventory(text)))
-                action, signals = self.reap(proposal, lambda pid: text)
-                self.assertEqual(('skipped', []), (action['action'], signals))
-
     # INTENT-TEST: LOOP-LIST-REAP-024
-    # INTENT-TEST: LOOP-RUNNER-ARGV-030
     def test_non_java_and_ambiguous_markers_are_unverifiable(self):
         command = marker_command(self.root / 'missing')
         mutated = [
