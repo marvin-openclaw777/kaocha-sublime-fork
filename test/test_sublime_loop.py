@@ -2264,7 +2264,7 @@ class RunnerReapTest(Workspace):
                 'clojure.main', '-m', cli.RUNNER_NS]
 
     def read_argv(self, pid):
-        return self.argv_by_pid[pid], {}
+        return self.argv_by_pid[pid], []
 
     def start_ticks(self, pid):
         return 100
@@ -2406,6 +2406,7 @@ class RunnerReapTest(Workspace):
             argv.extend(app_args)
             env = dict(os.environ, SUBLIME_ARGV_TEST='a b')
             env.pop('JDK_JAVA_OPTIONS', None)
+            env.pop('_JAVA_OPTIONS', None)
             with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as child:
                 try:
                     self.assertTrue(select.select([child.stdout], [], [], 15)[0], 'Java child did not start')
@@ -2607,15 +2608,20 @@ class RunnerReapTest(Workspace):
             ['--add-opens', '--module=other/main'], ['--unknown-option', 'value'],
             ['-cp', 'duplicate'],
         ]
-        cases = [([java[0], *options, *java[1:]], {}) for options in refused]
-        cases.append((java, {'JDK_JAVA_OPTIONS': '--add-opens'}))
-        cases.append(([java[0], cli.ROOT_PROP[:-1], *java[1:]], {}))
+        cases = [([java[0], *options, *java[1:]], []) for options in refused]
+        cases.extend([
+            (java, ['JDK_JAVA_OPTIONS=--add-opens']),
+            (java, ['_JAVA_OPTIONS=-Ddev.loop.root=/actual']),
+        ])
+        cases.append(([java[0], cli.ROOT_PROP[:-1], *java[1:]], []))
         for marker_index, invalid in [(2, cli.GENERATION_PROP + '-' * 36),
                                       (3, cli.ROOT_PROP + 'relative'),
                                       (4, cli.IDLE_PROP + '1234567')]:
-            cases.extend([([java[0], java[marker_index], *java[1:]], {}),
-                          ([(invalid if i == marker_index else arg) for i, arg in enumerate(java)], {})])
-        cases.append(([java[0], *java[5:], *java[2:5]], {}))
+            cases.extend([([java[0], java[marker_index], *java[1:]], []),
+                          ([(invalid if i == marker_index else arg) for i, arg in enumerate(java)], [])])
+        cases.append(([java[0], *java[5:], *java[2:5]], []))
+        cases.append(([java[0], *java[1:3], '--add-opens', java[3], *java[4:]], []))
+        cases.append(([java[0], *java[1:3], '-cp', java[3], *java[-3:]], []))
         for argv, env in cases:
             with self.subTest(argv=argv, env=env):
                 read = lambda pid: (argv, env)
@@ -2636,7 +2642,7 @@ class RunnerReapTest(Workspace):
             return read
 
         for read in (unreadable(PermissionError('argv')), unreadable(OSError('environment')),
-                     lambda pid: ([*java, 'different'], {})):
+                     lambda pid: ([*java, 'different'], [])):
             with self.subTest(read=read):
                 runner, = self.inventory(text, read)
                 self.assertEqual('unverifiable', runner['disposition'])
@@ -2658,11 +2664,15 @@ class RunnerReapTest(Workspace):
         text = self.ps_line(java)
         for argv in decoys:
             with self.subTest(argv=argv):
-                self.assertEqual([], self.inventory(text, lambda pid: (argv, {})))
+                self.assertEqual([], self.inventory(text, lambda pid: (argv, [])))
+
+        wrapper = decoys[2]
+        data = struct.pack('=i', len(wrapper)) + b'/bin/bash\0\0' + os.fsencode('\0'.join([*wrapper, '']))
+        self.assertEqual([], self.inventory(self.ps_line(wrapper), lambda pid: cli.parse_procargs(data)))
 
     # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
     def test_incomplete_classpath_option_is_unknown(self):
-        self.assertIsNone(cli.launch_shape(['/usr/bin/java', '-cp'], {}))
+        self.assertIsNone(cli.launch_shape(['/usr/bin/java', '-cp'], []))
 
     # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
     def test_reap_skips_same_pid_after_exec(self):
@@ -2685,7 +2695,7 @@ class RunnerReapTest(Workspace):
         with self.native_java('a b', '', '-Dx= y') as (pid, argv, _):
             actual, env = cli.read_argv(pid)
             self.assertEqual(argv, actual)
-            self.assertEqual('a b', env['SUBLIME_ARGV_TEST'])
+            self.assertIn('SUBLIME_ARGV_TEST=a b', env)
             with cli.reap_target(pid) as send:
                 send(0)
 
@@ -2693,8 +2703,11 @@ class RunnerReapTest(Workspace):
     def test_macos_procargs_buffer(self):
         data = (struct.pack('=i', 4) + b'/usr/bin/java\0\0\0/usr/bin/java\0a b\0\0-Dx= y\0'
                 b'EMPTY=\0OTHER=a=b\0')
-        self.assertEqual((['/usr/bin/java', 'a b', '', '-Dx= y'], {'EMPTY': '', 'OTHER': 'a=b'}),
+        self.assertEqual((['/usr/bin/java', 'a b', '', '-Dx= y'], ['EMPTY=', 'OTHER=a=b']),
                          cli.parse_procargs(data))
+        for incomplete in (data[:-2], data.split(b'EMPTY=', 1)[0]):
+            with self.subTest(incomplete=incomplete), self.assertRaises(OSError):
+                cli.parse_procargs(incomplete)
 
     # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
     def test_macos_empty_argv0_cannot_bind(self):
@@ -2711,3 +2724,40 @@ class RunnerReapTest(Workspace):
                     b'/usr/bin/java\0\0java\0'):
             with self.subTest(raw=raw), self.assertRaises(OSError):
                 cli.parse_procargs(struct.pack('=i', 2) + raw)
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_reap_read_error_does_not_confirm_exit(self):
+        text = self.ps_line(self.java(self.root / 'missing'))
+        runner, = self.inventory(text)
+
+        def read(pid):
+            if signalled and source == 'argv':
+                raise error
+            return self.read_argv(pid)
+
+        def ps(pid):
+            if signalled and source == 'ps':
+                raise error
+            return text
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def target(pid):
+            return nullcontext(signalled.append)
+
+        cases = [
+            ('argv', PermissionError('cannot read argv'), ('unconfirmed', 0)),
+            ('argv', FileNotFoundError('cannot read proc entry'), ('unconfirmed', 0)),
+            ('ps', subprocess.CalledProcessError(3, 'ps'), ('unconfirmed', 0)),
+            ('argv', ProcessLookupError(), ('reaped', self.owned_rss)),
+        ]
+        for source, error, expected in cases:
+            with self.subTest(source=source, error=error):
+                signalled = []
+                elapsed = 0
+                action = cli.reap_runner(runner, True, ps, target, lambda: elapsed, sleep,
+                                         lambda: self.now, read=read, start=self.start_ticks)
+                self.assertEqual([cli.signal.SIGTERM], signalled)
+                self.assertEqual(expected, (action['action'], action['rss_freed_kib']))

@@ -420,7 +420,7 @@
    :tests [:test_verified_java_launch_shapes :test_unverifiable_java_launch_shapes :test_unreadable_or_unbound_argv_is_never_signalled
            :test_non_java_and_ambiguous_markers_are_unverifiable :test_native_ps_columns_match_runner_parser
            :test_java_decoys_are_not_listed :test_incomplete_classpath_option_is_unknown :test_reap_skips_same_pid_after_exec
-           :test_reap_skips_reused_pid_within_the_same_second
+           :test_reap_skips_reused_pid_within_the_same_second :test_reap_read_error_does_not_confirm_exit
            :test_native_argv_preserves_argument_boundaries
            :test_macos_procargs_buffer :test_macos_empty_argv0_cannot_bind :test_macos_truncated_procargs_buffer]
    :rationale "ks-5ip: prove launcher argument boundaries using the kernel argument vector before trusting process markers."}]}
