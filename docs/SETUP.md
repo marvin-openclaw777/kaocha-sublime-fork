@@ -410,14 +410,14 @@ Every command prints one `dev-loop.v1` JSON receipt and also writes it to
 | `stopped` | `down` worked, or a stale session record was archived. | — |
 | `unverified` | The JVM process is alive and owns its port, but no nREPL answer arrived in time (machine under load). Not ready, not gone. | Retry later. `evidence` has the pid, port, attempts and load. To replace it: `down`, then `up`. |
 | `failed` | `stage: boot`: the launcher exited before the JVM started (`cause`: `classpath`, `killed` or `exited`). Certain, not a guess. | Read `error_detail` (also on stderr) and `error_context`; the whole log is `boot_log`. Fix the cause; do not retry blindly. |
-| `unknown` | Lock timeout, an unexpected loop error, or a boot that exceeded its load-scaled allowance (`stage: boot`, `cause: timeout`). | Read `error`. For a boot timeout, the receipt includes the allowance and load in `boot_budget`, plus `boot_log`, `boot_log_bytes` and `boot_log_last_line`. |
+| `unknown` | Lock timeout (`stage: lock`, wait in `queue_s` seconds), an unexpected loop error, or a boot that exceeded its load-scaled allowance (`stage: boot`, `cause: timeout`). | Read `error`. For a boot timeout, the receipt includes the allowance and load in `boot_budget`, plus `boot_log`, `boot_log_bytes` and `boot_log_last_line`. |
 
 Useful fields in a check receipt: `counts` (tests, assertions, pass, fail, error,
 skipped-by-focus), `failures` and `failures-omitted` (see section 7), `wall_s` (time for
 this check), `reload-targets` (namespaces reloaded), `path` (Kaocha run receipt, EDN),
-`checks` (the targets you named), `not-loaded-namespaces` (test namespaces you did not
-name: a focused check never loads them, so another seat's broken file cannot block yours;
-the cold gate still does), `outside-scope-load-errors` (unnamed test files whose `ns` form
+`checks` (the targets you named), `not-loaded-namespaces` (count of test namespaces outside the request, also shown on
+stderr when positive. A focused check skips these namespaces before load. The cold
+gate still loads them), `outside-scope-load-errors` (unnamed test files whose `ns` form
 cannot be read: skipped and named, with a stderr line; the cold suite will fail on them),
 `runner` (`commit`, `dirty` for any uncommitted change in the kaocha-sublime checkout,
 `dirty_code` for changes under `bin/`, `src/`, `deps.edn` or `tests.edn` only), `unmapped` (vars the reload removed because their file no
@@ -467,7 +467,8 @@ most 3 attempts.
 - **`runner busy for 480 seconds`** — another command holds `.dev-loop/lock` for this
   root. A queued command can wait up to eight minutes for the lock, including the
   longest startup allowance plus 30 seconds. Wait for the owner to finish and leave
-  the lock in place.
+  the lock in place. The timed-out command writes its own receipt and leaves
+  `last-result.json` to the lock owner.
 - **`test process tainted`** — `sublime-loop --root R down`, then start again.
   `test-focus` does this automatically.
 - **`runner or dependencies changed`** — what `deps.edn`/`tests.edn` say about the runner,
@@ -509,6 +510,7 @@ most 3 attempts.
   every five seconds during boot. An unavailable sample counts as one per core.
   Read `boot_budget` for the seconds allowed and the load at the start and end.
   Use the byte count and last line to see how far startup got in `boot_log`.
+  `boot_session_error` records a session JSON decode error if the final read failed.
   If `boot_group_may_be_running` is true, the launcher did not exit during cleanup.
   `check --timeout` controls the check's wait for a run receipt.
 - **`install clj-nrepl-eval`** — see Prerequisites.

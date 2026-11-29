@@ -100,6 +100,7 @@ up() {
   if [ "$rc" -eq 0 ]; then printf '%s\n' "$r" >&2; return 0; fi
   case "$r" in *'"status": "unverified"'*) unverified "$r" ;; esac
   # INTENT: LOOP-BOOT-FAILED-019
+  # INTENT: LOOP-CLI-DIAGNOSTICS-026
   # The cause on stderr, so the reader need not open boot.log. A receipt this cannot read
   # still gets the plain line; the receipt and exit code below never depend on it.
   printf '%s' "$r" | python3 -c '
@@ -109,7 +110,7 @@ try:
 except (ValueError, IndexError):
     r = None
 if isinstance(r, dict) and r.get("error_detail"):
-    print("test-focus: the warm JVM did not start (%s): %s" % (r.get("cause"), r["error_detail"]), file=sys.stderr)
+    print("test-focus: the warm JVM did not start (%s): %s" % (r.get("cause") or "unknown", r["error_detail"]), file=sys.stderr)
 else:
     print("test-focus: the warm JVM did not start; see the receipt", file=sys.stderr)
 ' || echo "test-focus: the warm JVM did not start; see the receipt" >&2

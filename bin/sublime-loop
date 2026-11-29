@@ -381,7 +381,7 @@ def render_failures(receipt):
             receipt.get('status', '').upper(), counts.get('tests'), counts.get('fail'), counts.get('error')))
     # INTENT: LOOP-NESTED-PROBE-022
     if receipt.get('stage') == 'nested-probe' and receipt.get('error'):
-        out.append(one_line(receipt['error'], 600))
+        out.append('test-focus: ' + one_line(receipt['error'], 600))
     elif receipt.get('error') and not failures:
         stage = ' at stage ' + receipt['stage'] if receipt.get('stage') else ''
         out.append('test-focus: %s%s: %s' % (receipt.get('status', '').upper(), stage,
@@ -484,17 +484,22 @@ def render_stale(receipt):
 
 
 # INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
+# INTENT: LOOP-CLI-DIAGNOSTICS-026
 def render_outside_scope(receipt):
-    """One line per test namespace the probe skipped because it failed to load and was not
-    requested: the verdict is the requested tests' own; the cold suite will still fail."""
+    """Report namespaces outside the probe request and unreadable test files."""
     out = []
+    # src/kaocha/plugin/run_receipt.clj's not-loaded-namespaces returns (count (filter ...)).
+    # src/kaocha_sublime/runner.clj's check! forwards that field unchanged.
+    count = receipt.get('not-loaded-namespaces') or 0
+    if count > 0:
+        out.append(f'test-focus: not loaded: {count} namespaces outside the request')
     for e in receipt.get('outside-scope-load-errors') or []:
         where = e.get('file') or '?'
         if e.get('line'):
             where += ':%s' % e['line']
         out.append('test-focus: skipped %s (%s), not requested: it failed to load: %s; '
                    'the cold suite will fail on it' % (e.get('namespace') or 'unreadable ns form', where,
-                                                       e.get('message')))
+                                                       e.get('message') or 'load error'))
     return '\n'.join(out) + '\n' if out else ''
 
 
@@ -848,11 +853,13 @@ def runner_git_facts():
         def git(*args):
             try:
                 result = subprocess.run(['git', '-C', str(LIBRARY), *args],
-                                        capture_output=True, text=True, timeout=10)
-                return result.stdout.strip() if result.returncode == 0 else None
+                                        capture_output=True, timeout=10)
+                return os.fsdecode(result.stdout) if result.returncode == 0 else None
             except (OSError, subprocess.SubprocessError):
                 return None
-        facts = {'commit': git('rev-parse', '--short', 'HEAD'), 'status': git('status', '--porcelain')}
+        commit = git('rev-parse', '--short', 'HEAD')
+        facts = {'commit': commit.strip() if commit is not None else None,
+                 'status': git('status', '--porcelain=v1', '-z')}
         RUNNER_GIT_CACHE[str(LIBRARY)] = facts
     return facts
 
@@ -862,14 +869,24 @@ def runner_git_facts():
 RUNNER_CODE_PATHS = ('bin/', 'src/', 'deps.edn', 'tests.edn')
 
 
+# INTENT: LOOP-DIRTY-PATHS-027
 def code_dirty(porcelain):
-    """True when a `git status --porcelain` line names a path the runner executes, either side
-    of a rename. Other changes (bd bookkeeping under .beads, docs, logs) set only dirty."""
-    for line in porcelain.splitlines():
-        for path in line[3:].split(' -> '):
-            path = path.strip().strip('"')
-            if any(path == c or (c.endswith('/') and path.startswith(c)) for c in RUNNER_CODE_PATHS):
-                return True
+    """Check the destination and source paths in NUL-delimited porcelain v1 records."""
+    if porcelain and not porcelain.endswith('\0'):
+        return None
+    records = iter(porcelain.split('\0')[:-1])
+    for record in records:
+        if len(record) < 4 or record[2] != ' ':
+            return None
+        paths = [record[3:]]
+        if any(status in 'RC' for status in record[:2]):
+            source = next(records, '')
+            if not source:
+                return None
+            paths.append(source)
+        if any(path == code or (code.endswith('/') and path.startswith(code))
+               for path in paths for code in RUNNER_CODE_PATHS):
+            return True
     return False
 
 
@@ -986,12 +1003,13 @@ class BootFailed(RuntimeError):
 class BootTimeout(RuntimeError):
     """The launcher ran past its startup budget without publishing a session."""
 
-    def __init__(self, log_path, seconds, start_load, end_load, group_may_be_running):
+    def __init__(self, log_path, seconds, start_load, end_load, group_may_be_running, session_error):
         start, end = start_load['per_core'], end_load['per_core']
         self.budget = {'seconds': seconds, 'per_core_start': start, 'per_core_end': end,
                        'load_1m_end': end_load['load_1m']}
         self.log_path = str(log_path)
         self.group_may_be_running = group_may_be_running
+        self.session_error = session_error
         self.log_bytes, self.log_last_line = None, ''
         with suppress(OSError):
             with log_path.open('rb') as log:
@@ -1233,6 +1251,7 @@ class Loop:
         started = self.clock()
         seconds = boot_budget(start_load['per_core'])
         next_sample = started + BOOT_LOAD_INTERVAL_S
+        final_recheck = False
         while True:
             now = self.clock()
             if now >= next_sample or now >= started + seconds:
@@ -1241,8 +1260,14 @@ class Loop:
                 next_sample = now + BOOT_LOAD_INTERVAL_S
             remaining = started + seconds - now
             # Check the session after the deadline sample, including at expiry.
-            if self.session_path.exists():
+            session_error = None
+            try:
                 session = json.loads(self.session_path.read_text())
+            except FileNotFoundError:
+                pass
+            except json.JSONDecodeError as exc:
+                session_error = str(exc)
+            else:
                 if session['generation'] != generation:
                     raise RuntimeError('unexpected generation during startup')
                 # Record what this JVM was started with first: if the attest below goes
@@ -1260,9 +1285,11 @@ class Loop:
                 return session, stale
             exit_code = process.poll()
             if exit_code is not None or remaining <= 0:
-                # A session may have appeared during the process check. Look once more
-                # before reporting a failure or stopping the group.
-                if self.session_path.exists():
+                # INTENT: LOOP-BOOT-RECHECK-031
+                # A session may have appeared during poll or still be mid-write.
+                if not final_recheck and self.session_path.exists():
+                    final_recheck = True
+                    self.sleep(.1)
                     continue
                 if exit_code is not None:
                     raise BootFailed(log_path, exit_code)
@@ -1281,7 +1308,7 @@ class Loop:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 group_may_be_running = True
-        raise BootTimeout(log_path, seconds, start_load, end_load, group_may_be_running)
+        raise BootTimeout(log_path, seconds, start_load, end_load, group_may_be_running, session_error)
 
     def command(self, command, names, options=None):
         if command == 'up':
@@ -1439,8 +1466,27 @@ class Loop:
         return receipt, first
 
 
+# INTENT: LOOP-IDLE-USAGE-029
+def idle_minutes_arg(value):
+    message = '--idle-minutes must be a whole number in the nonnegative JVM long range'
+    try:
+        minutes = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(message) from None
+    if not 0 <= minutes < 2**63:
+        raise argparse.ArgumentTypeError(message)
+    return minutes
+
+
+class ReceiptArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        print(json.dumps({'schema': 'dev-loop.v1', 'status': 'unknown', 'error': message,
+                          'runner': runner_version()}))
+        super().error(message)
+
+
 def parse(argv):
-    parser = argparse.ArgumentParser(prog='sublime-loop')
+    parser = ReceiptArgumentParser(prog='sublime-loop')
     parser.description = 'Commands include up, status, check, down, list and reap.'
     parser.add_argument('--root', default='.', help='Clojure project root (has deps.edn)')
     parser.add_argument('--yes', action='store_true', help='reap: send signals to eligible JVMs')
@@ -1449,7 +1495,7 @@ def parse(argv):
                              'when deps.edn defines it); the library alias is always appended')
     parser.add_argument('--env', action='append', default=[], metavar='KEY=VALUE',
                         help='extra runner env; {state_dir} expands to <root>/.dev-loop')
-    parser.add_argument('--idle-minutes', type=int, default=DEFAULT_IDLE_MINUTES, metavar='N',
+    parser.add_argument('--idle-minutes', type=idle_minutes_arg, default=DEFAULT_IDLE_MINUTES, metavar='N',
                         help='up: idle timeout for a new JVM (default 60, 0 disables)')
     parser.add_argument('--timeout', type=positive_timeout, default=None, metavar='SECONDS',
                         help='check: explicit run receipt wait budget')
@@ -1492,6 +1538,21 @@ def check_options(args):
     return out
 
 
+def publish_receipt(loop, receipt, start, queue_s, *, update_latest=True):
+    receipt['runner'] = runner_version(loop.jvm_commit)
+    receipt.update(schema='dev-loop.v1', root=str(loop.root), wall_s=round(time.monotonic() - start, 4),
+                   queue_s=round(queue_s, 4))
+    receipt_path = loop.run / ('result-' + str(uuid.uuid4()) + '.json')
+    receipt['wrapper_receipt'] = str(receipt_path)
+    payload = json.dumps(receipt, indent=2) + '\n'
+    receipt_path.write_text(payload)
+    if update_latest:
+        latest = loop.run / 'last-result.tmp'
+        latest.write_text(payload)
+        latest.replace(loop.run / 'last-result.json')
+    print(json.dumps(receipt))
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     args = parse(argv)
@@ -1518,9 +1579,13 @@ def main(argv=None):
                 fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except (BlockingIOError, PermissionError):
-                if time.monotonic() - start > LOCK_WAIT_S:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
-                    raise RuntimeError(f'runner busy for {LOCK_WAIT_S} seconds; existing owner retains the lock')
+                # INTENT: LOOP-LOCK-TIMEOUT-028
+                waited = time.monotonic() - start
+                if waited >= LOCK_WAIT_S:
+                    receipt = {'status': 'unknown', 'stage': 'lock',
+                               'error': f'runner busy for {LOCK_WAIT_S} seconds; existing owner retains the lock'}
+                    publish_receipt(loop, receipt, start, waited, update_latest=False)
+                    return 2
                 time.sleep(.05)
         queue_s = time.monotonic() - start
         names = [n for arg in args.names for n in arg.split(',') if n]
@@ -1540,11 +1605,15 @@ def main(argv=None):
                        'error_detail': exc.detail, 'error_context': exc.context, 'boot_exit': exc.exit_code,
                        'boot_log': exc.log_path}
         except BootTimeout as exc:
+            print(f'sublime-loop: {exc} ({exc.log_path})', file=sys.stderr)
             receipt = {'status': 'unknown', 'stage': 'boot', 'cause': 'timeout', 'error': str(exc),
                        'boot_budget': exc.budget, 'boot_log': exc.log_path, 'boot_log_bytes': exc.log_bytes,
                        'boot_log_last_line': exc.log_last_line}
             if exc.group_may_be_running:
                 receipt['boot_group_may_be_running'] = True
+            if exc.session_error:
+                receipt['boot_session_error'] = exc.session_error
+                print(f'sublime-loop: could not read {loop.session_path}: {exc.session_error}', file=sys.stderr)
         except Exception as exc:
             receipt = {'status': 'unknown', 'error': str(exc)}
             if isinstance(exc, NoReceipt) and getattr(exc, 'run_budget', None) is not None:
@@ -1558,17 +1627,7 @@ def main(argv=None):
                 receipt['run_budget']['per_core_end'] = end_load['per_core']
             receipt.update(load_1m=load['load_1m'], cpus=load['cpus'], per_core=load['per_core'],
                            load_1m_end=end_load['load_1m'])
-        receipt['runner'] = runner_version(loop.jvm_commit)
-        receipt.update(schema='dev-loop.v1', root=str(root), wall_s=round(time.monotonic() - start, 4),
-                       queue_s=round(queue_s, 4))
-        receipt_path = loop.run / ('result-' + str(uuid.uuid4()) + '.json')
-        receipt['wrapper_receipt'] = str(receipt_path)
-        payload = json.dumps(receipt, indent=2) + '\n'
-        receipt_path.write_text(payload)
-        latest = loop.run / 'last-result.tmp'
-        latest.write_text(payload)
-        latest.replace(loop.run / 'last-result.json')
-        print(json.dumps(receipt))
+        publish_receipt(loop, receipt, start, queue_s)
         if args.command == 'check':
             sys.stderr.write(render_check(receipt))
         if receipt['status'] in ('unknown', 'unverified'):
