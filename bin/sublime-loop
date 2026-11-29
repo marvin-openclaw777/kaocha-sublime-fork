@@ -785,14 +785,14 @@ def reap_runner(row, yes, ps, target, clock, sleep, now, *, read=read_argv, star
     def wait_for_exit(seconds):
         deadline = clock() + seconds
         try:
-            while ps(row['pid']).strip():
+            while (fields := ps(row['pid']).split(None, 9)) and not fields[8].startswith('Z'):
                 read(row['pid'])
                 if (remaining := deadline - clock()) <= 0:
                     return False
                 sleep(min(.2, remaining))
         except ProcessLookupError:
             pass
-        except (FileNotFoundError, BlockingIOError) as exc:
+        except (FileNotFoundError, BlockingIOError, IndexError) as exc:
             raise OSError(str(exc)) from exc
         return True
 

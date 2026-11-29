@@ -2391,9 +2391,13 @@ class RunnerReapTest(Workspace):
         java, javac = shutil.which('java'), shutil.which('javac')
         if not (java and javac) or sys.platform not in ('linux', 'darwin'):
             self.skipTest('requires a JDK and Linux or macOS')
-        if sys.platform == 'darwin' and java == '/usr/bin/java':
-            home = subprocess.check_output(['/usr/libexec/java_home'], text=True).strip()
-            java, javac = (str(Path(home) / 'bin' / tool) for tool in ('java', 'javac'))
+        if sys.platform == 'darwin' and (java == '/usr/bin/java' or javac == '/usr/bin/javac'):
+            home = subprocess.run(['/usr/libexec/java_home'], capture_output=True, text=True, timeout=10)
+            if home.returncode:
+                self.skipTest('requires an installed macOS JDK')
+            java, javac = (str(Path(home.stdout.strip()) / 'bin' / tool) for tool in ('java', 'javac'))
+            if not (os.access(java, os.X_OK) and os.access(javac, os.X_OK)):
+                self.skipTest('requires an installed macOS JDK')
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'main.java'
             source.write_text('package clojure; public class main {'
@@ -2421,17 +2425,39 @@ class RunnerReapTest(Workspace):
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     def test_global_list_and_reap_routes_need_no_root(self):
-        with self.native_java() as (pid, _, tmp):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            argv = self.java(folder / 'missing root -Dx')
+            matching = self.ps_line(argv)
+            mismatched = self.ps_line([*argv, 'ps-only argument'], pid=5050)
+            warm = shutil.copy2(SCRIPT.with_name('warm-jvm'), folder)
+            loop = folder / SCRIPT.name
+            loop.write_text(
+                '#!/usr/bin/env python3\n'
+                'from functools import partial\n'
+                'import sys\n'
+                f'sys.path.insert(0, {str(Path(__file__).parent)!r})\n'
+                'from test_sublime_loop import cli\n'
+                f'cli.read_runner_ps = lambda pid=None: {matching + mismatched!r}\n'
+                f'cli.runner_rows = partial(cli.runner_rows, read=lambda pid: ({argv!r}, []), start=lambda pid: 100)\n'
+                'sys.exit(cli.main())\n'
+            )
+            loop.chmod(0o755)
             for flag in ('--list', '--reap'):
-                result = subprocess.run([SCRIPT.with_name('warm-jvm'), flag], cwd=tmp,
-                                        capture_output=True, text=True, timeout=15)
+                result = subprocess.run([warm, flag], cwd=tmp, capture_output=True, text=True, timeout=15)
                 self.assertEqual(0, result.returncode, result.stderr + result.stdout)
                 receipt = json.loads(result.stdout)
-                runner, = [row for row in receipt['runners'] if row['pid'] == pid]
-                self.assertEqual('orphan-root-gone', runner['disposition'])
+                rows = receipt['runners']
+                self.assertEqual('orphan-root-gone', rows[0]['disposition'])
+                self.assertEqual(str(folder / 'missing root -Dx'), rows[0]['root'])
+                self.assertNotIn('_identity', rows[0])
                 if flag == '--reap':
-                    self.assertEqual('would-reap', runner['action'])
-                self.assertFalse((Path(tmp) / '.dev-loop').exists())
+                    self.assertEqual(1, len(rows))
+                    self.assertEqual('would-reap', rows[0]['action'])
+                else:
+                    self.assertEqual(2, len(rows))
+                    self.assertEqual('unverifiable', rows[1]['disposition'])
+                self.assertFalse((folder / '.dev-loop').exists())
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
@@ -2666,9 +2692,8 @@ class RunnerReapTest(Workspace):
             with self.subTest(argv=argv):
                 self.assertEqual([], self.inventory(text, lambda pid: (argv, [])))
 
-        wrapper = decoys[2]
-        data = struct.pack('=i', len(wrapper)) + b'/bin/bash\0\0' + os.fsencode('\0'.join([*wrapper, '']))
-        self.assertEqual([], self.inventory(self.ps_line(wrapper), lambda pid: cli.parse_procargs(data)))
+        data = struct.pack('=i', len(java)) + b'/bin/bash\0\0' + os.fsencode('\0'.join([*java, '']))
+        self.assertEqual([], self.inventory(text, lambda pid: cli.parse_procargs(data)))
 
     # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
     def test_incomplete_classpath_option_is_unknown(self):
@@ -2684,6 +2709,7 @@ class RunnerReapTest(Workspace):
         self.assertEqual(('skipped', []), (action['action'], signals))
 
     # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux uses exact process start ticks')
     def test_reap_skips_reused_pid_within_the_same_second(self):
         text = self.ps_line(self.java(self.root / 'missing'))
         runner, = self.inventory(text)
@@ -2698,6 +2724,27 @@ class RunnerReapTest(Workspace):
             self.assertIn('SUBLIME_ARGV_TEST=a b', env)
             with cli.reap_target(pid) as send:
                 send(0)
+
+    # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    def test_native_reap_confirms_exit_before_parent_collects_child(self):
+        @contextmanager
+        def target(pid):
+            with cli.reap_target(pid) as send:
+                def signal_and_wait_for_zombie(sig):
+                    send(sig)
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        if cli.read_runner_ps(pid).split(None, 9)[8].startswith('Z'):
+                            return
+                        time.sleep(.01)
+                    self.fail('the child did not exit after the signal')
+                yield signal_and_wait_for_zombie
+
+        with self.native_java() as (pid, _, _):
+            row, = cli.runner_rows(cli.read_runner_ps(pid))
+            runner = cli.runner_disposition(row, time.time())
+            result = cli.reap_runner(runner, True, cli.read_runner_ps, target, time.monotonic, time.sleep, time.time)
+            self.assertEqual(('reaped', runner['rss_kib']), (result['action'], result['rss_freed_kib']))
 
     # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
     def test_macos_procargs_buffer(self):
