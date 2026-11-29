@@ -35,7 +35,7 @@ Warm checks are for iteration. A cold full-suite run remains the commit gate, be
 
 - Replacing the cold full suite as the commit gate.
 - Coverage or mutation runs (instrumentation distorts a warm JVM; those belong to separate tools).
-- Managing JVMs for roots other than the one named, or the application's own runtime JVM.
+- Managing JVMs for roots other than the one named, except listing and reaping provably orphaned warm runners. Managing the application's own runtime JVM.
 
 ## Tenets
 

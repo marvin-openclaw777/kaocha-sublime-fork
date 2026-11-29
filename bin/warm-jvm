@@ -15,6 +15,7 @@ set -euo pipefail
 for arg in "$@"; do
   case "$arg" in --help|-h)
     echo "Usage: warm-jvm --root DIR [--aliases :a:b] [--env KEY=VALUE] [--idle-minutes N]"
+    echo "       warm-jvm --list | --reap [--yes]"
     # This header, from line 2 to the `set` line, with the comment marker stripped. POSIX
     # awk, not a one-line sed block: BSD sed (macOS) rejects `{...;}` on one line, and under
     # `set -e` that would make --help exit non-zero instead of printing the usage.
@@ -22,8 +23,12 @@ for arg in "$@"; do
     exit 0 ;;
   esac
 done
+loop="$(cd "$(dirname "$0")" && pwd)/sublime-loop"
+case "${1:-}" in
+  --list|--reap) operation="${1#--}"; shift; exec "$loop" "$@" "$operation" ;;
+esac
 has_root=0
 for arg in "$@"; do [ "$arg" != --root ] || has_root=1; done
 [ "$has_root" -eq 1 ] || {
   echo "warm-jvm: --root DIR is required (current directory: $PWD)" >&2; exit 2; }
-exec "$(cd "$(dirname "$0")" && pwd)/sublime-loop" "$@" up
+exec "$loop" "$@" up
