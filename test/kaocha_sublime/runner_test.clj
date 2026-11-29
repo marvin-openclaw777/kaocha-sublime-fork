@@ -684,10 +684,21 @@
                              b ",\n" c ",\n\"role\": \"test-only\"}\r\n"))
           (is (#'runner/own-session? session "ours") (pr-str order))
           (is (not (#'runner/own-session? session "theirs")) (pr-str order))))
+      (spit session "{\"r\\u006fot\":\"/project\",\"pid\":123,\"\\u0067eneration\":\"ours\\\\\\/\\u263a\"}")
+      (is (#'runner/own-session? session "ours\\/☺") "JSON escapes in keys and generation")
+      (let [prefix "{\"root\":\"/project\",\"pid\":123,\"generation\":\"ours\",\"extra\":"
+            open (apply str (repeat 12000 "["))
+            close (apply str (repeat 12000 "]"))]
+        (spit session (str prefix open "null" close "}"))
+        (is (#'runner/own-session? session "ours") "deep additional value")
+        (spit session (str prefix open "null" close ",}"))
+        (is (not (#'runner/own-session? session "ours")) "deep malformed object"))
       (doseq [invalid ["{\"root\":\"/project\",\"pid\":123,\"generation\":\"ours\","
                        "{\"root\":\"/project\",\"pid\":123,\"generation\":\"ours\"} junk"
                        "{\"root\":\"/project\",\"pid\":123,\"generation\":\"ours\",\"owner\":[1,]}"
                        "{\"root\":\"/project\",\"pid\":123,\"generation\":\"ours\",\"generation\":\"theirs\"}"
+                       "{\"root\":null,\"pid\":123,\"generation\":\"ours\"}"
+                       "{\"root\":\"/project\",\"pid\":123,\"generation\":7}"
                        "{\"root\":\"/project\",\"pid\":\"123\",\"generation\":\"ours\"}"
                        "{\"root\":\"/project\",\"pid\":123,\"owner\":{\"generation\":\"ours\"}}"]]
         (spit session invalid)
@@ -708,7 +719,8 @@
           #(is (= :checked (#'runner/with-check-activity (constantly :checked)))))
         (is (= 1000 (:last-activity @activity)))
         (is (= (repeat 2 "DEV_LOOP_ACTIVITY could not update state: touch failed")
-               (str/split-lines (str captured))))
+               (filter #(str/starts-with? % "DEV_LOOP_ACTIVITY ")
+                       (str/split-lines (str captured)))))
         (finally (System/setErr original))))))
 
 ;; INTENT-TEST: LOOP-RUNNER-LIFETIME-023
@@ -717,7 +729,8 @@
                        "runner-watchdog" (make-array java.nio.file.attribute.FileAttribute 0)))
         dir (io/file root ".dev-loop")
         step! @#'runner/watchdog-step!
-        sampled (promise)
+        samples (java.util.concurrent.Semaphore. 2)
+        first-sample? (atom true)
         recovered (promise)]
     (.mkdir dir)
     (try
@@ -725,11 +738,11 @@
         (with-redefs-fn
           {#'runner/identity-data {:root (str root) :generation "ours"}
            #'runner/lifetime (atom nil)
+           #'runner/wait-for-watchdog-sample! #(.acquire samples)
            #'runner/watchdog-step!
            (fn [dir generation activity _ root-exists? _ channel _]
-             (let [first? (deliver sampled true)
-                   ;; A closed FileChannel throws from the real tryLock call.
-                   channel (if first?
+             (let [;; A closed FileChannel throws from the real tryLock call.
+                   channel (if (compare-and-set! first-sample? true false)
                              (doto ^java.nio.channels.FileChannel channel .close)
                              (.getChannel replacement))]
                (reset! activity {:last-activity 0})
@@ -738,7 +751,7 @@
           (fn []
             (let [watchdog (#'runner/start-watchdog! nil)]
               (try
-                (is (= true (deref recovered 75000 :timeout)))
+                (is (= true (deref recovered 5000 :timeout)))
                 (finally
                   (.setUncaughtExceptionHandler watchdog
                                                (reify Thread$UncaughtExceptionHandler

@@ -100,6 +100,11 @@
   ;; EDN can decode a validated JSON string once JSON's optional slash escape is removed.
   (edn/read-string (str/replace token #"\\[\\/]" {"\\/" "/" "\\\\" "\\\\"})))
 
+(defn- json-scalar-token? [token]
+  (and token (or (#{"true" "false" "null"} token)
+                 (re-matches json-string-token token)
+                 (re-matches json-number-token token))))
+
 (defn- session-fields [body]
   (let [tokens (volatile! (re-seq session-token body))]
     (letfn [(pop-token! []
@@ -118,27 +123,47 @@
                     (cond
                       (= "," delimiter) (recur)
                       (not= end delimiter) (invalid!))))))
-            (read-field! []
+            (read-key! []
               (let [key-token (pop-token!)]
                 (when-not (and key-token (re-matches json-string-token key-token))
                   (invalid!))
                 (expect! ":")
-                [(decode-json-string key-token) (read-value!)]))
+                key-token))
             (read-value! []
-              (let [token (pop-token!)]
-                (case token
-                  "{" (do (read-items! "}" read-field!) nil)
-                  "[" (do (read-items! "]" read-value!) nil)
-                  ("true" "false" "null") token
-                  (if (and token (or (re-matches json-string-token token)
-                                     (re-matches json-number-token token)))
-                    token
-                    (invalid!)))))]
+              ;; Keep pending syntax on an explicit stack while skipping composite values.
+              (loop [pending '(:value)]
+                (when-let [expected (first pending)]
+                  (let [pending (rest pending)]
+                    (case expected
+                      :value (let [token (pop-token!)]
+                               (case token
+                                 "{" (recur (conj pending :object-start))
+                                 "[" (recur (conj pending :array-start))
+                                 (if (json-scalar-token? token)
+                                   (if (empty? pending) token (recur pending))
+                                   (invalid!))))
+                      :object-start (if (= "}" (first @tokens))
+                                      (do (pop-token!) (recur pending))
+                                      (recur (conj pending :object-key)))
+                      :object-key (do (read-key!)
+                                      (recur (conj pending :object-tail :value)))
+                      :object-tail (case (pop-token!)
+                                     "}" (recur pending)
+                                     "," (recur (conj pending :object-key))
+                                     (invalid!))
+                      :array-start (if (= "]" (first @tokens))
+                                     (do (pop-token!) (recur pending))
+                                     (recur (conj pending :array-tail :value)))
+                      :array-tail (case (pop-token!)
+                                    "]" (recur pending)
+                                    "," (recur (conj pending :array-tail :value))
+                                    (invalid!)))))))]
       (try
         (expect! "{")
         (let [fields (volatile! {})]
           (read-items! "}" (fn []
-                            (let [[field value] (read-field!)]
+                            (let [field (decode-json-string (read-key!))
+                                  value (read-value!)]
                               (when (#{"root" "pid" "generation"} field)
                                 (when (contains? @fields field) (invalid!))
                                 (vswap! fields assoc field value)))))
@@ -202,6 +227,8 @@
             (move-state! session (io/file dir "session.exited.json"))))
         (finally (shutdown!))))))
 
+(defn- wait-for-watchdog-sample! [] (Thread/sleep 30000))
+
 (defn- start-watchdog! [server]
   (let [dir (io/file (:root identity-data) ".dev-loop")
         ttl-ms (.toMillis TimeUnit/MINUTES (Long/parseLong (System/getProperty "dev.loop.idle-minutes" "60")))
@@ -210,7 +237,7 @@
     (doto (Thread.
            (fn []
              (while true
-               (Thread/sleep 30000)
+               (wait-for-watchdog-sample!)
                (try
                  (watchdog-step! dir (:generation identity-data) lifetime monotonic-ms
                                  #(.isDirectory (.getParentFile dir)) ttl-ms channel

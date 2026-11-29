@@ -380,6 +380,6 @@
   {:id :LOOP-SESSION-OWNERSHIP-025 :status :active
    :ears "When the runner reads session.json to renew activity or retire the session, it shall recognize an object with a string root, an integer PID and a matching generation regardless of member order, JSON whitespace or additional fields. A malformed record shall give no ownership evidence."
    :misreadings ["The JVM and CLI must serialize session members in the same order." "A generation in a nested value establishes ownership."]
-   :boundaries ["All orders of the three fields" "Additional fields before, between and after ownership fields" "A superseded generation" "Missing fields or malformed JSON"]
+   :boundaries ["All orders of the three fields" "Additional fields before, between and after ownership fields" "A superseded generation" "Missing fields or malformed JSON" "Duplicate top-level ownership fields give no ownership evidence"]
    :tests [:session-ownership-reads-top-level-fields-in-any-order]
    :rationale "ks-iyw: the runner and its launcher both write session.json. Reading it independently of member order preserves lifetime bookkeeping without adding a runner dependency."}]}
