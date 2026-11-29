@@ -141,10 +141,10 @@ try:
         sys.exit(1)
     elapsed = previous["idle_s"]
     minutes = previous.get("idle_minutes", int(elapsed // 60))
-    last = datetime.fromisoformat(previous["at"]) - timedelta(seconds=elapsed)
+    last = datetime.fromisoformat(previous["at"].replace("Z", "+00:00")) - timedelta(seconds=elapsed)
     print(f"test-focus: COLD START: the warm JVM stopped after {minutes} idle minutes "
           f"(last check {last.astimezone():%H:%M}). Booting a new one.", file=sys.stderr)
-except (KeyError, ValueError, TypeError, OverflowError, OSError):
+except (AttributeError, KeyError, ValueError, TypeError, OverflowError, OSError):
     sys.exit(1)
 ' || cold "no warm JVM for this root"
     up ;;

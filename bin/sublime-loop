@@ -724,11 +724,11 @@ def inventory_check_lock(state):
     try:
         file = (state / 'check.lock').open('r')
     except FileNotFoundError:
-        yield
+        yield False
     else:
         with file:
             fcntl.lockf(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            yield
+            yield True
 
 
 def runner_disposition(row, now, *, locked=False):
@@ -776,15 +776,16 @@ def runner_disposition(row, now, *, locked=False):
         return row
     ttl = row['idle_minutes']
     busy = False
+    idle_proven = locked
     if not locked:
         try:
-            with inventory_check_lock(state):
-                pass
+            with inventory_check_lock(state) as held:
+                idle_proven = held
         except (BlockingIOError, PermissionError):
             busy = True
         except OSError:
             return row
-    expired = ttl and idle >= 60 * ttl and not busy and not (state / 'tainted').exists()
+    expired = ttl and idle >= 60 * ttl and idle_proven and not (state / 'tainted').exists()
     return dict(row, owner=session.get('owner'), idle_s=round(idle, 1), check_in_flight=busy,
                 stops_in_s=max(0, 60 * ttl - round(idle, 1)) if ttl is not None and not expired else None,
                 disposition='idle-past-ttl' if expired else 'live')
@@ -828,7 +829,10 @@ def reap_runner(row, yes, ps, target, clock, sleep, now, *, read=read_argv, star
     missing = disposition == 'orphan-root-gone'
     try:
         with (nullcontext() if missing else (state / 'lock').open('r+')) as lock, \
-                (nullcontext() if missing else inventory_check_lock(state)), target(row['pid']) as send:
+                (nullcontext() if missing else inventory_check_lock(state)) as check_locked, \
+                target(row['pid']) as send:
+            if disposition == 'idle-past-ttl' and not check_locked:
+                return report('skipped')
             if lock is not None:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

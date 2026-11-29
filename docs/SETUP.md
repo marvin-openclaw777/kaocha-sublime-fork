@@ -508,8 +508,8 @@ most 3 attempts.
   proceed. A runner without a session is shown as `booting` during the startup
   allowance plus 60 seconds or while the root lock is held. Reap skips it.
   Busy locks are skipped. Reap returns exit 2 when a signal or exit
-  cannot be confirmed. The owner is for display. Runners from before the
-  idle-timeout marker can qualify through a missing root or superseded session.
+  cannot be confirmed. The owner is for display. A runner without an idle-timeout
+  marker or check lock can qualify through a missing root or superseded session.
 - **The runner retired between checks** — see [The idle timer](#the-idle-timer).
 - **`status: failed` (stage boot)** — the receipt's
   `error_detail` names the line that matters; the whole log is `<root>/.dev-loop/boot.log`.

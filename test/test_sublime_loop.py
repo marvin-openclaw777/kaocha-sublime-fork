@@ -1271,7 +1271,7 @@ class TestFocusStatusRoutingTest(unittest.TestCase):
     def test_focus_names_idle_retirement(self):
         done, calls = self.run_focus(json.dumps({
             'status': 'stopped', 'previous_exit': {'reason': 'idle-ttl', 'idle_minutes': 15,
-            'idle_s': 920, 'at': '2026-11-29T06:16:00+00:00'},
+            'idle_s': 920, 'at': '2026-11-29T06:16:00Z'},
         }))
         from datetime import datetime, timedelta
         last_check = (datetime.fromisoformat('2026-11-29T06:16:00+00:00')
@@ -1279,6 +1279,7 @@ class TestFocusStatusRoutingTest(unittest.TestCase):
         self.assertEqual(0, done.returncode, done.stderr)
         self.assertIn(f'COLD START: the warm JVM stopped after 15 idle minutes (last check {last_check}). '
                       'Booting a new one.', done.stderr)
+        self.assertNotIn('no warm JVM for this root', done.stderr)
         self.assertIn('up', calls)
 
     # INTENT-TEST: LOOP-BOOT-FAILED-019
@@ -2270,6 +2271,7 @@ class RunnerReapTest(Workspace):
     def setUp(self):
         super().setUp()
         (self.run_dir / 'lock').touch()
+        (self.run_dir / 'check.lock').touch()
         self.argv_by_pid = {}
 
     def ps_line(self, argv, pid=4242, started='Sun Nov 29 06:01:02 2026', age='02:30:50'):
@@ -2407,6 +2409,27 @@ class RunnerReapTest(Workspace):
         self.assertEqual('live', runner['disposition'])
 
     # INTENT-TEST: LOOP-IDLE-RESET-033
+    def test_list_names_idle_time_and_remaining_minutes(self):
+        self.write_session(record(self.root, 4242))
+        session = self.run_dir / 'session.json'
+        os.utime(session, (self.now - 71, self.now - 71))
+        rows = list(cli.runner_rows(self.ps_line(self.java(self.root, idle=15)),
+                                    self.read_argv, self.start_ticks))
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, 'read_runner_ps'), mock.patch.object(cli, 'runner_rows', return_value=rows), \
+                mock.patch.object(cli.time, 'time', return_value=self.now), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(0, cli.main(['list']))
+        self.assertIn(f'pid=4242 root={self.root} idle for 1 min, stops in 14 min', err.getvalue())
+        self.assertEqual(829, json.loads(out.getvalue())['runners'][0]['stops_in_s'])
+        self.assertEqual(self.now - 71, session.stat().st_mtime)
+
+        # A runner with no check lock cannot prove its elapsed idle time is safe to reap.
+        (self.run_dir / 'check.lock').unlink()
+        os.utime(session, (0, 0))
+        self.assertEqual('live', cli.runner_disposition(rows[0], self.now)['disposition'])
+
+    # INTENT-TEST: LOOP-IDLE-RESET-033
     def test_inventory_shows_a_long_check_and_keeps_it_out_of_reap(self):
         self.write_session(record(self.root, 4242))
         session = self.run_dir / 'session.json'
@@ -2429,8 +2452,8 @@ class RunnerReapTest(Workspace):
                 self.assertEqual(('skipped', []), (action['action'], signals))
                 out, err = io.StringIO(), io.StringIO()
                 with mock.patch.object(cli, 'read_runner_ps', return_value=text), \
-                        mock.patch.object(cli, 'runner_rows', return_value=cli.runner_rows(
-                            text, self.read_argv, self.start_ticks)), \
+                        mock.patch.object(cli, 'runner_rows', return_value=list(cli.runner_rows(
+                            text, self.read_argv, self.start_ticks))), \
                         redirect_stdout(out), redirect_stderr(err):
                     self.assertEqual(0, cli.main(['list']))
                 self.assertIn(f'pid=4242 root={self.root} check in flight', err.getvalue())

@@ -428,6 +428,6 @@
    :ears "A warm runner with no check for the idle period shall stop; the period shall restart when a check starts and again when it ends; a check in flight shall never be stopped by the idle timer; status and list shall not reset it."
    :misreadings ["The idle period measures the duration of a check." "A bare nREPL eval renews the idle period."]
    :boundaries ["15 minutes by default" "Check crosses the idle deadline" "Check races retirement" "Inventory and reap while a check holds the lock"]
-   :tests [:watchdog-waits-for-the-check :idle-period-restarts-at-check-entry-and-exit :retirement-refuses-the-next-check :idle-default-is-fifteen-minutes :test_idle_minutes_reaches_the_runner
-           :test_focus_names_idle_retirement :test_inventory_shows_a_long_check_and_keeps_it_out_of_reap :test_runner_exits_between_status_and_check]
+   :tests [:watchdog-waits-for-the-check :idle-period-restarts-at-check-entry-and-exit :retirement-refuses-the-next-check :idle-default-is-fifteen-minutes :runner-check-lock-is-visible-to-inventory :test_idle_minutes_reaches_the_runner
+           :test_focus_names_idle_retirement :test_list_names_idle_time_and_remaining_minutes :test_inventory_shows_a_long_check_and_keeps_it_out_of_reap :test_runner_exits_between_status_and_check]
    :rationale "Warm JVMs occupy memory between checks. Retire them automatically and explain the next cold start."}]}

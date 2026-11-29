@@ -751,6 +751,7 @@
           (fn []
             (let [watchdog (#'runner/start-watchdog! nil)]
               (try
+                (is (.isFile (io/file dir "check.lock")))
                 (is (= true (deref recovered 5000 :timeout)))
                 (finally
                   (.setUncaughtExceptionHandler watchdog
@@ -911,3 +912,22 @@
     (try
       (is (= 15 (#'runner/idle-minutes)))
       (finally (when previous (System/setProperty key previous))))))
+
+;; INTENT-TEST: LOOP-IDLE-RESET-033
+(deftest runner-check-lock-is-visible-to-inventory
+  (let [file (java.io.File/createTempFile "runner-check-lock" ".lock")
+        activity (atom {:check-lock file})
+        try-lock #(let [child (.start (ProcessBuilder.
+                                      ["python3" "-c"
+                                       (str "import fcntl, sys\n"
+                                            "with open(sys.argv[1]) as lock:\n"
+                                            "    try: fcntl.lockf(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
+                                            "    except (BlockingIOError, PermissionError): sys.exit(7)\n")
+                                       (str file)]))]
+                    (.waitFor child))]
+    (try
+      (with-redefs-fn {#'runner/lifetime activity}
+        (fn []
+          (is (= 7 (#'runner/with-check-activity try-lock)))
+          (is (zero? (try-lock)))))
+      (finally (.delete file)))))
