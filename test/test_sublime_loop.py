@@ -1076,8 +1076,9 @@ class OutsideScopeRenderTest(unittest.TestCase):
 
     # INTENT-TEST: LOOP-CLI-DIAGNOSTICS-026
     def test_the_not_loaded_count_is_rendered_once(self):
-        # The cold probe regression for three unrequested namespaces records this integer.
-        receipt = {'status': 'pass', 'not-loaded-namespaces': 3}
+        # Receipt projection captured by the cold gate in defects_test.clj's
+        # a-broken-test-namespace-outside-the-request-does-not-block-the-probe.
+        receipt = json.loads('{"not-loaded-namespaces":3,"closure":{"selected":1,"total":4}}')
         self.assertEqual(1, cli.render_check(receipt).splitlines().count(
             'test-focus: not loaded: 3 namespaces outside the request'))
         self.assertEqual('', cli.render_outside_scope({'not-loaded-namespaces': 0}))

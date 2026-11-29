@@ -488,6 +488,8 @@ def render_stale(receipt):
 def render_outside_scope(receipt):
     """Report namespaces outside the probe request and unreadable test files."""
     out = []
+    # src/kaocha/plugin/run_receipt.clj's not-loaded-namespaces returns (count (filter ...)).
+    # src/kaocha_sublime/runner.clj's check! forwards that field unchanged.
     count = receipt.get('not-loaded-namespaces') or 0
     if count > 0:
         out.append(f'test-focus: not loaded: {count} namespaces outside the request')
