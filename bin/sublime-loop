@@ -605,6 +605,8 @@ def session_owner():
 
 # INTENT: LOOP-LIST-REAP-024
 REAPABLE = frozenset(('orphan-root-gone', 'orphan-superseded', 'idle-past-ttl'))
+RUNNER_ENTRY = re.compile(r'(?<!\S)clojure\.main(?: --report \S+)? (?:-m|--main) '
+                          + re.escape(RUNNER_NS) + r'(?!\S)')
 REAP_OPTIONS = re.compile(
     r' ' + re.escape(GENERATION_PROP) + r'([0-9a-f-]{36}) ' + re.escape(ROOT_PROP) + r'(/.*?)'
     r'(?: ' + re.escape(IDLE_PROP) + r'([0-9]+))?(?: -Dclojure\.basis=.+)?$')
@@ -627,10 +629,13 @@ def runner_rows(output):
             continue
         pid, age, rss, command = fields[0], fields[6], fields[7], fields[9]
         prefix, separator, launch = command.partition(' -classpath ')
-        if RUNNER_NS not in (launch if separator else command).split():
+        entry = RUNNER_ENTRY.search(launch if separator else command)
+        if entry is None:
             continue
         match = REAP_OPTIONS.search(prefix) if separator and Path(command.split(None, 1)[0]).name == 'java' else None
-        if match and (re.search(r'[?\\\x00-\x1f]| -\S', match[2]) or command.count(separator) != 1 or any(
+        if match and (not re.fullmatch(r'\S+(?: -\S+)* ', launch[:entry.start()])
+                or launch.split().count('clojure.main') != 1
+                or re.search(r'[?\\\x00-\x1f]| -\S', match[2]) or command.count(separator) != 1 or any(
                 prefix.count(' ' + prop) > 1 for prop in (GENERATION_PROP, ROOT_PROP, IDLE_PROP, '-Dclojure.basis='))):
             match = None  # ps flattens argv. Ambiguous paths cannot prove a deletion.
         generation, root, ttl = match.groups() if match else (None, None, None)

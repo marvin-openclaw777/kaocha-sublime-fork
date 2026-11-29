@@ -2388,7 +2388,7 @@ class RunnerReapTest(Workspace):
         command = marker_command(self.root / 'missing')
         variants = (command + ' trailing arg',
                     command.replace('clojure.main -m', 'clojure.main --report stderr -m'),
-                    command.replace('clojure.main ', '') + ' clojure.main')
+                    command.replace('clojure.main', '-Dextra=value clojure.main'))
         for launch in variants:
             with self.subTest(launch=launch):
                 runner, = self.inventory(self.ps_line(launch))
@@ -2398,6 +2398,24 @@ class RunnerReapTest(Workspace):
         self.assertEqual([], self.inventory(self.ps_line(unrelated)))
         namespace_in_root = unrelated.replace('/missing', f'/missing {cli.RUNNER_NS} child')
         self.assertEqual([], self.inventory(self.ps_line(namespace_in_root)))
+
+    # INTENT-TEST: LOOP-RUNNER-ARGV-030
+    def test_non_target_runner_namespace_never_authorizes_reap(self):
+        command = marker_command(self.root / 'missing')
+        proposal, = self.inventory(self.ps_line(command))
+        unrelated = [
+            command.replace('-m ', '-m another.application '),
+            command.replace('-classpath x ', f'-classpath /tmp/lib {cli.RUNNER_NS} archive.jar ')
+                   .replace('-m ' + cli.RUNNER_NS, '-m another.application'),
+            command.replace('clojure.main -m ' + cli.RUNNER_NS,
+                            f'clojure.main -m {cli.RUNNER_NS} archive.jar clojure.main -m another.application'),
+        ]
+        for launch in unrelated:
+            with self.subTest(launch=launch):
+                text = self.ps_line(launch)
+                self.assertFalse(any(row['disposition'] in cli.REAPABLE for row in self.inventory(text)))
+                action, signals = self.reap(proposal, lambda pid: text)
+                self.assertEqual(('skipped', []), (action['action'], signals))
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     # INTENT-TEST: LOOP-RUNNER-ARGV-030
