@@ -2056,3 +2056,164 @@ class ApprovedLoopContractsTest(Workspace):
                 if process.poll() is None:
                     process.kill()
                     process.communicate()
+
+
+class RunnerReapTest(Workspace):
+    now = 10000
+    owned_rss = 24680
+
+    def ps_line(self, command, pid=4242, started='Sun Nov 29 06:01:02 2026'):
+        return f'{pid} {started} 02:30:50 {self.owned_rss} Sl {command}\n'
+
+    def inventory(self, text):
+        return cli.runner_inventory(lambda: text, lambda: self.now)
+
+    def reap(self, runner, ps, *, yes=True, vanishes=True):
+        signals = []
+        elapsed = 0
+
+        def kill(pid, sig):
+            signals.append((pid, sig, elapsed))
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def current(pid):
+            if signals and (vanishes or signals[-1][1] == cli.signal.SIGKILL):
+                return ''
+            return ps(pid)
+
+        action = cli.reap_runner(runner, yes, current, kill, lambda: elapsed, sleep, lambda: self.now)
+        return action, signals
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_reaps_a_runner_whose_root_is_gone(self):
+        text = self.ps_line(marker_command(self.root / 'gone root'))
+        runner, = self.inventory(text)
+        self.assertEqual(('orphan-root-gone', '02:30:50', self.owned_rss, str(self.root / 'gone root')),
+                         (runner['disposition'], runner['age'], runner['rss_kib'], runner['root']))
+        action, signals = self.reap(runner, lambda pid: text)
+        self.assertEqual([(4242, cli.signal.SIGTERM, 0)], signals)
+        self.assertEqual(('reaped', self.owned_rss), (action['action'], action['rss_freed_kib']))
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_reaps_a_superseded_generation(self):
+        self.write_session(record(self.root, 9090, generation='current'))
+        (self.run_dir / 'exit.json').write_text(json.dumps({'generation': GEN, 'idle_s': 600}))
+        text = self.ps_line(marker_command(self.root))
+        runner, = self.inventory(text)
+        self.assertEqual(('orphan-superseded', 600), (runner['disposition'], runner['idle_s']))
+        action, signals = self.reap(runner, lambda pid: text)
+        self.assertEqual('reaped', action['action'])
+        self.assertEqual([(4242, cli.signal.SIGTERM, 0)], signals)
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_recent_runner_and_unmarked_java_never_receive_signals(self):
+        owner = {'pid': 4321, 'start': 'reported only'}
+        session = self.run_dir / 'session.json'
+        self.write_session(dict(record(self.root, 4242), owner=owner))
+        os.utime(session, (self.now - 5, self.now - 5))
+        marked = marker_command(self.root).replace(' -classpath', ' -Ddev.loop.idle-minutes=60 -classpath')
+        legacy = '/usr/bin/java -Xmx512m -classpath x clojure.main -m kaocha-sublime.runner'
+        text = self.ps_line(marked) + self.ps_line(legacy, pid=5050)
+        live, unverifiable = self.inventory(text)
+        self.assertEqual(('live', 5, owner), (live['disposition'], live['idle_s'], live['owner']))
+        self.assertEqual('unverifiable', unverifiable['disposition'])
+        for runner in (live, unverifiable):
+            _, signals = self.reap(runner, lambda pid: text)
+            self.assertEqual([], signals)
+        self.assertEqual(self.now - 5, session.stat().st_mtime)
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_reused_pid_is_never_signalled(self):
+        command = marker_command(self.root / 'missing')
+        runner, = self.inventory(self.ps_line(command))
+        replacement = self.ps_line(command, started='Sun Nov 29 09:01:02 2026')
+        action, signals = self.reap(runner, lambda pid: replacement)
+        self.assertEqual([], signals)
+        self.assertEqual(0, action['rss_freed_kib'])
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_dry_run_sends_no_signals(self):
+        text = self.ps_line(marker_command(self.root / 'missing'))
+        runner, = self.inventory(text)
+        action, signals = self.reap(runner, lambda pid: text, yes=False)
+        self.assertEqual([], signals)
+        self.assertEqual(('would-reap', 0), (action['action'], action['rss_freed_kib']))
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_term_escalates_only_after_ten_seconds(self):
+        text = self.ps_line(marker_command(self.root / 'missing'))
+        runner, = self.inventory(text)
+        action, signals = self.reap(runner, lambda pid: text, vanishes=False)
+        self.assertEqual([(4242, cli.signal.SIGTERM, 0), (4242, cli.signal.SIGKILL, 10)], signals)
+        self.assertEqual('reaped', action['action'])
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_idle_timeout_only_applies_with_the_marker_and_without_an_in_flight_check(self):
+        session = self.run_dir / 'session.json'
+        self.write_session(record(self.root, 4242))
+        os.utime(session, (0, 0))
+        command = marker_command(self.root)
+        for minutes, want in [(None, 'live'), (0, 'live'), (60, 'idle-past-ttl')]:
+            marker = f' -Ddev.loop.idle-minutes={minutes}' if minutes is not None else ''
+            text = self.ps_line(command.replace(' -classpath', marker + ' -classpath'))
+            runner, = self.inventory(text)
+            self.assertEqual(want, runner['disposition'])
+        (self.run_dir / 'tainted').touch()
+        runner, = self.inventory(text)
+        self.assertEqual('live', runner['disposition'])
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_global_list_and_reap_routes_need_no_root(self):
+        text = self.ps_line(marker_command(self.root / 'missing'))
+        for flag in ('--list', '--reap'):
+            with tempfile.TemporaryDirectory() as tmp:
+                ps = Path(tmp) / 'ps'
+                ps.write_text('#!/bin/sh\ncat <<\'EOF_PS\'\n' + text + 'EOF_PS\n')
+                ps.chmod(0o755)
+                result = subprocess.run([SCRIPT.with_name('warm-jvm'), flag], cwd=tmp,
+                                        env=dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH']),
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(0, result.returncode, result.stderr + result.stdout)
+                receipt = json.loads(result.stdout)
+                self.assertEqual('orphan-root-gone', receipt['runners'][0]['disposition'])
+                if flag == '--reap':
+                    self.assertIn('would-reap', result.stderr)
+                self.assertFalse((Path(tmp) / '.dev-loop').exists())
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_non_java_and_ambiguous_markers_are_unverifiable(self):
+        command = marker_command(self.root / 'missing')
+        mutated = [
+            command.replace('/usr/bin/java', '/usr/bin/fake'),
+            command.replace(' -classpath', ' -Dclojure.basis=a -Dclojure.basis=b -classpath'),
+            command.replace(' -classpath', ' -classpath duplicate -classpath'),
+        ]
+        for rendered in mutated:
+            with self.subTest(rendered=rendered):
+                text = self.ps_line(rendered)
+                runner, = self.inventory(text)
+                self.assertEqual('unverifiable', runner['disposition'])
+                _, signals = self.reap(runner, lambda pid: text)
+                self.assertEqual([], signals)
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_matching_session_that_appears_after_listing_is_protected(self):
+        text = self.ps_line(marker_command(self.root))
+        runner, = self.inventory(text)
+        self.assertEqual('orphan-superseded', runner['disposition'])
+        self.write_session(record(self.root, 4242))
+        os.utime(self.run_dir / 'session.json', (self.now, self.now))
+        _, signals = self.reap(runner, lambda pid: text)
+        self.assertEqual([], signals)
+
+    # INTENT-TEST: LOOP-LIST-REAP-024
+    def test_busy_cli_lock_prevents_reaping(self):
+        text = self.ps_line(marker_command(self.root))
+        runner, = self.inventory(text)
+        with (self.run_dir / 'lock').open('w') as lock:
+            cli.fcntl.flock(lock, cli.fcntl.LOCK_EX)
+            _, signals = self.reap(runner, lambda pid: text)
+        self.assertEqual([], signals)

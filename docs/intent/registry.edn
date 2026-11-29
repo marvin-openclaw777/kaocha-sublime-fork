@@ -350,4 +350,11 @@
    :misreadings ["A busy check can be interrupted by the watchdog." "Zero disables the root check." "The recorded owner authorizes signalling."]
    :boundaries ["Root gone while busy" "Read-only status just before expiry" "Custom timeout and zero" "Previously exited runner" "Superseded session"]
    :tests [:lifetime-verdict-table :watchdog-waits-for-the-check :watchdog-publishes-with-the-cli-lock :watchdog-requires-consecutive-missing-root-samples :test_runner_exits_between_status_and_check :test_idle_minutes_reaches_the_runner :test_previous_exit_appears_in_status]
-   :rationale "ks-bf8, Gene's 2026-11-28 decision 6a after seven orphaned runners retained about 3.3 GB."}]}
+   :rationale "ks-bf8, Gene's 2026-11-28 decision 6a after seven orphaned runners retained about 3.3 GB."}
+  {:id :LOOP-LIST-REAP-024 :status :active
+   :ears "When listing warm JVMs, identify them from their launcher markers and show the generation, root, age, RSS, idle evidence, recorded owner and disposition without changing their state. When explicitly confirmed, reap only JVMs proven orphaned or idle past the configured timeout and revalidate the PID start and markers immediately before each signal. Dry runs shall send no signals."
+   :misreadings ["An owner PID authorizes signalling." "An old record proves a current process is idle." "A PID alone identifies a JVM."]
+   :boundaries ["Root removed" "Superseded or absent session" "Current session" "Legacy process without markers" "Reused PID" "Busy root lock" "Dry run"]
+   :tests [:test_reaps_a_runner_whose_root_is_gone :test_reaps_a_superseded_generation :test_recent_runner_and_unmarked_java_never_receive_signals
+           :test_reused_pid_is_never_signalled :test_dry_run_sends_no_signals :test_term_escalates_only_after_ten_seconds]
+   :rationale "ks-bf8, Gene's 2026-11-28 decision 6a. The recorded owner is display evidence only."}]}

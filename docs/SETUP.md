@@ -8,11 +8,14 @@ Three commands do the work, all in this library's `bin/`:
 
 | Command | What it does |
 |---|---|
-| `warm-jvm --root DIR` | Starts (or confirms) the warm JVM for a project root. Same as `sublime-loop up`. |
+| `warm-jvm --root DIR [--idle-minutes N]` | Starts (or confirms) the warm JVM for a project root. Same as `sublime-loop up`. |
+| `warm-jvm --list` | Shows warm JVMs across roots. Same as `sublime-loop list`. |
+| `warm-jvm --reap [--yes]` | Previews cleanup across roots. Add `--yes` to signal eligible JVMs. Same as `sublime-loop reap [--yes]`. |
 | `test-focus NS...` | Runs the named test namespaces in that JVM. Starts or restarts the JVM if needed, with a loud `COLD START` line. |
-| `sublime-loop` | The engine: `up`, `status`, `check NS...`, `down`. |
+| `sublime-loop` | The engine: `up`, `status`, `check NS...`, `down`, `list`, `reap`. |
 
-`warm-jvm` requires `--root DIR`. Bare `test-focus` uses the current directory only
+Starting with `warm-jvm` requires `--root DIR`. Listing and reaping run across
+roots without `--root`. Bare `test-focus` uses the current directory only
 when `.dev-loop/session.json` records a warm JVM there; otherwise it refuses with exit 2
 and starts nothing. Give `--root DIR` explicitly to allow a cold start. All three
 commands accept `--help` or `-h` without contacting a JVM.
@@ -478,6 +481,19 @@ most 3 attempts.
   `session.json` to `session.stale-<pid>-<UTC>.json` and reports `stale_record`.
   `up` then starts fresh. A process that is not proven to be this loop's JVM is never
   signalled.
+- **JVMs remain after their worktree is removed** — run `warm-jvm --list` from
+  any directory. The receipt shows each runner's PID, root, generation, age, RSS
+  in KiB, idle evidence, recorded owner and disposition. `warm-jvm --reap` previews
+  the cleanup. Add `--yes` to send SIGTERM and, after 10 seconds, SIGKILL to eligible
+  JVMs that still match the process identity. Each action reports estimated RSS freed.
+  Eligible dispositions are `orphan-root-gone`, `orphan-superseded`, and
+  `idle-past-ttl`. The owner is for display. Runners from before the idle-timeout
+  marker can still qualify through a missing root or superseded session.
+- **The runner retired between checks** — a new JVM defaults to 60 idle minutes.
+  Set `--idle-minutes N` on `warm-jvm --root R` or `sublime-loop --root R up` at
+  startup. Zero disables idle expiry. A watchdog exit shows in `status` as
+  `previous_exit` until the next boot archives it. A removed state directory
+  leaves the watchdog's reason in its boot log while that log is accessible.
 - **`status: failed` (stage boot)** — the receipt's
   `error_detail` names the line that matters; the whole log is `<root>/.dev-loop/boot.log`.
   Common causes: an alias that does not exist, a dep that does not resolve (check with
@@ -617,10 +633,14 @@ Note the load average beside every timing you report. On a laptop with large swa
 
 ```sh
 KS=~/src.local/kaocha-sublime
-$KS/bin/warm-jvm     --root R [--aliases :a:b]           # start (background)
+$KS/bin/warm-jvm     --root R [--aliases :a:b] [--idle-minutes N]
+$KS/bin/warm-jvm     --list                            # list runners across roots
+$KS/bin/warm-jvm     --reap [--yes]                    # preview or perform cleanup
 $KS/bin/test-focus   --root R [--aliases :a:b] NS|NS/VAR... # focused check
 $KS/bin/test-focus   --root R --repeat 10 NS/VAR            # flake hunt: tally + verdict
 $KS/bin/test-focus   --root R --perf [NS...]                # ^:perf tests, load first
 $KS/bin/sublime-loop --root R [--aliases :a:b] status     # is it up?
 $KS/bin/sublime-loop --root R down                        # stop
+$KS/bin/sublime-loop list
+$KS/bin/sublime-loop reap [--yes]
 ```

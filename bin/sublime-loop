@@ -12,7 +12,7 @@ appended last), so a repo alias never names this library's path and worktrees wo
 Uses the installed clj-nrepl-eval client, not a bencode copy.
 """
 import argparse
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import datetime
 import fcntl
 import hashlib
@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -595,6 +596,136 @@ def session_owner():
         start, tty = output.strip().rsplit(None, 1)
         return {'pid': pid, 'start': start, 'zmx_session': os.environ.get('ZMX_SESSION'),
                 'tty': tty if tty not in ('?', '??') else None}
+
+
+# INTENT: LOOP-LIST-REAP-024
+REAPABLE = frozenset(('orphan-root-gone', 'orphan-superseded', 'idle-past-ttl'))
+REAP_OPTIONS = re.compile(
+    r' ' + re.escape(GENERATION_PROP) + r'([0-9a-f-]{36}) ' + re.escape(ROOT_PROP) + r'(/.*?)'
+    r'(?: ' + re.escape(IDLE_PROP) + r'([0-9]+))?(?: -Dclojure\.basis=.+)?$')
+
+
+def read_runner_ps(pid=None):
+    select = ['-p', str(pid)] if pid is not None else ['-ax']
+    result = subprocess.run(['ps', '-ww', *select, '-o', 'pid=,lstart=,etime=,rss=,stat=,command='],
+                            capture_output=True, text=True, errors='backslashreplace', env=dict(os.environ, LC_ALL='C'))
+    if result.returncode != 1 or pid is None or result.stderr:
+        result.check_returncode()
+    return result.stdout
+
+
+def runner_rows(output):
+    for line in output.splitlines():
+        fields = line.rstrip().split(None, 9)
+        if len(fields) != 10 or fields[8].startswith('Z') or not fields[9].endswith(' clojure.main -m ' + RUNNER_NS):
+            continue
+        pid, age, rss, command = fields[0], fields[6], fields[7], fields[9]
+        if not pid.isdecimal() or int(pid) < 2 or not rss.isdecimal():
+            continue
+        prefix, classpath, _ = command.partition(' -classpath ')
+        match = REAP_OPTIONS.search(prefix) if classpath and Path(command.split(None, 1)[0]).name == 'java' else None
+        if match and (re.search(r'[?\\\x00-\x1f]| -\S', match[2]) or command.count(classpath) != 1 or any(
+                prefix.count(' ' + prop) > 1 for prop in (GENERATION_PROP, ROOT_PROP, IDLE_PROP, '-Dclojure.basis='))):
+            match = None  # ps flattens argv. Ambiguous paths cannot prove a deletion.
+        generation, root, ttl = match.groups() if match else (None, None, None)
+        yield {'pid': int(pid), 'start': ' '.join(fields[1:6]), 'age': age, 'rss_kib': int(rss),
+               'generation': generation, 'root': root, 'idle_minutes': int(ttl) if ttl is not None else None}
+
+
+def runner_disposition(row, now):
+    row = dict(row, idle_s=None, owner=None, disposition='unverifiable')
+    if not row['generation']:
+        return row
+    root = Path(row['root'])
+    state = root / '.dev-loop'
+    try:
+        if not stat.S_ISDIR(root.stat().st_mode):
+            return dict(row, disposition='orphan-root-gone')
+        with (state / 'session.json').open() as file:
+            session = json.load(file)
+            idle = max(0, now - os.fstat(file.fileno()).st_mtime)
+    except FileNotFoundError as exc:
+        if exc.filename == str(root):
+            return dict(row, disposition='orphan-root-gone')
+        session = {}
+    except (OSError, ValueError):
+        return row
+    if not isinstance(session, dict):
+        return row
+    if session.get('generation') != row['generation']:
+        with suppress(OSError, ValueError, AttributeError):
+            previous = json.loads((state / 'exit.json').read_text())
+            if previous.get('generation') == row['generation']:
+                row['idle_s'] = previous.get('idle_s')
+        return dict(row, disposition='orphan-superseded')
+    if session.get('pid') != row['pid']:
+        return row
+    ttl = row['idle_minutes']
+    expired = ttl and idle >= 60 * ttl and not (state / 'tainted').exists()
+    return dict(row, owner=session.get('owner'), idle_s=round(idle, 1),
+                disposition='idle-past-ttl' if expired else 'live')
+
+
+def runner_inventory(ps, now):
+    return [runner_disposition(row, now()) for row in runner_rows(ps())]
+
+
+def reap_runner(row, yes, ps, kill, clock, sleep, now):
+    def report(action, freed=0):
+        return dict(row, action=action, rss_freed_kib=freed)
+
+    def still_same():
+        keys = ('pid', 'start', 'generation', 'root', 'idle_minutes')
+        return any(all(current[key] == row[key] for key in keys) for current in runner_rows(ps(row['pid'])))
+
+    def wait_for_exit(seconds):
+        deadline = clock() + seconds
+        while still_same():
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return False
+            sleep(min(.2, remaining))
+        return True
+
+    if row['disposition'] not in REAPABLE:
+        return report('skipped')
+    if not yes:
+        return report('would-reap')
+    try:
+        with ExitStack() as resources:
+            with suppress(FileNotFoundError):
+                lock = resources.enter_context((Path(row['root']) / '.dev-loop' / 'lock').open('r+'))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if runner_disposition(row, now())['disposition'] not in REAPABLE or not still_same():
+                return report('skipped')
+            kill(row['pid'], signal.SIGTERM)
+            if not wait_for_exit(10):
+                if runner_disposition(row, now())['disposition'] not in REAPABLE or not still_same():
+                    return report('skipped')
+                kill(row['pid'], signal.SIGKILL)
+                if not wait_for_exit(1):
+                    return report('unconfirmed')
+            return report('reaped', row['rss_kib'])
+    except ProcessLookupError:
+        return report('skipped')
+    except (OSError, subprocess.CalledProcessError) as exc:
+        return dict(report('unconfirmed'), error=str(exc))
+
+
+def inventory_command(args):
+    if args.root is not None or args.names or (args.yes and args.command != 'reap'):
+        raise ValueError('list and reap are global commands, and --yes applies only to reap')
+    rows = runner_inventory(read_runner_ps, time.time)
+    if args.command == 'reap':
+        rows = [reap_runner(row, args.yes, read_runner_ps, os.kill, time.monotonic, time.sleep, time.time)
+                for row in rows if row['disposition'] in REAPABLE]
+        for row in rows:
+            print(f"{row['action']} pid={row['pid']} {row['disposition']} "
+                  f"rss_kib={row['rss_kib']} rss_freed_kib={row['rss_freed_kib']}", file=sys.stderr)
+    status = 'unknown' if any(row.get('action') == 'unconfirmed' for row in rows) else 'ready'
+    print(json.dumps({'schema': 'dev-loop.v1', 'status': status, 'runners': rows}))
+    return 0 if status == 'ready' else 2
 
 
 def port_listeners(port):
@@ -1307,7 +1438,8 @@ class Loop:
 
 def parse(argv):
     parser = argparse.ArgumentParser(prog='sublime-loop')
-    parser.add_argument('--root', default='.', help='Clojure project root (has deps.edn)')
+    parser.add_argument('--root', help='Clojure project root (has deps.edn, defaults to cwd)')
+    parser.add_argument('--yes', action='store_true', help='reap: send signals to eligible JVMs')
     parser.add_argument('--aliases', default=None,
                         help='deps aliases for the runner JVM (default :test, plus :sublime '
                              'when deps.edn defines it); the library alias is always appended')
@@ -1358,7 +1490,11 @@ def check_options(args):
 
 def main(argv=None):
     args = parse(sys.argv[1:] if argv is None else argv)
-    root = resolve_root(args.root, Path.cwd())
+    if args.command in ('list', 'reap'):
+        return inventory_command(args)
+    if args.yes:
+        raise ValueError('--yes applies only to reap')
+    root = resolve_root(args.root or '.', Path.cwd())
     explicit = args.aliases is not None
     aliases = args.aliases if explicit else default_aliases(root)
     if not re.fullmatch(r'(:[A-Za-z0-9_.*+!?<>=/-]+)+', aliases):
