@@ -131,7 +131,23 @@ case "$status" in
   *'"status": "stopped"'*|*'no owned test process'*)
     [ "$has_root" -eq 1 ] || {
       echo "test-focus: --root DIR is required without a warm JVM (current directory: $PWD)" >&2; exit 2; }
-    cold "no warm JVM for this root"; up ;;
+    # INTENT: LOOP-IDLE-RESET-033
+    printf '%s' "$status" | python3 -c '
+import json, sys
+from datetime import datetime, timedelta
+try:
+    previous = json.load(sys.stdin)["previous_exit"]
+    if previous["reason"] != "idle-ttl":
+        sys.exit(1)
+    elapsed = previous["idle_s"]
+    minutes = previous.get("idle_minutes", int(elapsed // 60))
+    last = datetime.fromisoformat(previous["at"]) - timedelta(seconds=elapsed)
+    print(f"test-focus: COLD START: the warm JVM stopped after {minutes} idle minutes "
+          f"(last check {last.astimezone():%H:%M}). Booting a new one.", file=sys.stderr)
+except (KeyError, ValueError, TypeError, OverflowError, OSError):
+    sys.exit(1)
+' || cold "no warm JVM for this root"
+    up ;;
   *) echo "test-focus: the loop could not report on the warm JVM (no JVM started); see the receipt" >&2
      printf '%s\n' "$status"; exit 2 ;;
 esac

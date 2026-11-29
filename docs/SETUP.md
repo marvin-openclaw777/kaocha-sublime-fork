@@ -4,6 +4,21 @@ This guide sets up the kaocha-sublime warm test loop in a Clojure repo: one owne
 test-only JVM per project root, per checkout, that runs named test namespaces in
 seconds. It works in plain checkouts and in git worktrees, with no user-level config.
 
+## The idle timer
+
+A warm JVM stops by itself after 15 minutes with no check. It holds about 1 GB
+(978 MB measured while idle), and the number of JVMs that fit limits how many
+worktrees you can keep warm on a laptop. Every check restarts the timer at entry
+and again when it ends. The idle timer never interrupts a running check.
+`sublime-loop status` and `sublime-loop list` leave the timer alone.
+
+Set `--idle-minutes N` when starting a new JVM with `warm-jvm --root DIR` or
+`sublime-loop --root DIR up`. Use `--idle-minutes 0` to disable it.
+`sublime-loop list` shows the idle time and time remaining, or that a check is in
+flight. After an idle exit, `sublime-loop --root DIR status` shows `previous_exit`
+until the next boot archives it. With an explicit root, `test-focus` reports why
+the JVM stopped when it cold-starts.
+
 Three commands do the work, all in this library's `bin/`:
 
 | Command | What it does |
@@ -495,11 +510,7 @@ most 3 attempts.
   Busy locks are skipped. Reap returns exit 2 when a signal or exit
   cannot be confirmed. The owner is for display. Runners from before the
   idle-timeout marker can qualify through a missing root or superseded session.
-- **The runner retired between checks** — a new JVM defaults to 60 idle minutes.
-  Set `--idle-minutes N` on `warm-jvm --root R` or `sublime-loop --root R up` at
-  startup. Zero disables idle expiry. A watchdog exit shows in `status` as
-  `previous_exit` until the next boot archives it. A removed state directory
-  leaves the watchdog's reason in its boot log while that log is accessible.
+- **The runner retired between checks** — see [The idle timer](#the-idle-timer).
 - **`status: failed` (stage boot)** — the receipt's
   `error_detail` names the line that matters; the whole log is `<root>/.dev-loop/boot.log`.
   Common causes: an alias that does not exist, a dep that does not resolve (check with
