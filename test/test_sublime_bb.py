@@ -132,7 +132,7 @@ class CensusTest(unittest.TestCase):
         (cache / 'empty-bb.edn').write_text('{}')
         sources, errors = bb.source_files([self.root, outside], cache=cache)
         self.assertEqual([], errors)
-        paths = sources.paths
+        paths = sources.paths_by_root[self.root] + sources.paths_by_root[outside]
         census = bb.census_key(env_key, paths)
         self.assertNotIn(cache / 'empty-bb.edn', paths)
         self.assertEqual(census, bb.census_key(env_key, list(reversed(paths))))
@@ -175,6 +175,34 @@ class CensusTest(unittest.TestCase):
         self.assertFalse(json.loads(self.call().stdout)['cached'])
         linked_file.write_text('(ns alias) :edited')
         self.assertFalse(json.loads(self.call().stdout)['cached'])
+
+    @unittest.skipUnless(shutil.which('bb'), 'bb is required')
+    def test_symlinked_classpath_roots(self):
+        outside = self.base / 'external'
+        outside.mkdir()
+        source = outside / 'core.clj'
+        source.write_text('(ns core)')
+        src = self.root / 'src'
+        src.symlink_to(outside, target_is_directory=True)
+        other = self.write('other/core.clj', '(ns core)')
+        for entries, expected in (
+            ([outside, src], 'src/core.clj'),
+            ([src, outside], 'src/core.clj'),
+            ([outside, other.parent, src], 'other/core.clj'),
+            ([outside, src, other.parent], 'src/core.clj'),
+        ):
+            with self.subTest(entries=entries):
+                self.pathfile.write_text(os.pathsep.join(map(str, entries)))
+                done = self.call()
+                self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+                receipt = json.loads(done.stdout)
+                self.assertEqual('ok', receipt['status'])
+                self.assertEqual(1, receipt['namespaces_loadable'])
+                self.assertEqual(0, receipt['links_skipped'])
+                census = json.loads(Path(receipt['cache_path']).read_text())
+                self.assertEqual([('core', expected)], [(row['ns'], row['file']) for row in census['namespaces']])
+                paths = [entry / source.name for entry in entries]
+                self.assertEqual(bb.census_key(census['env_key'], paths), census['census_key'])
 
     @unittest.skipUnless(shutil.which('bb'), 'bb is required')
     def test_symlink_cycle(self):
