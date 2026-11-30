@@ -19,23 +19,10 @@ import time
 import unittest
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 
+from stats_test_support import isolate_stats as setUpModule
+
 SCRIPT = Path(__file__).resolve().parent.parent / 'bin' / 'sublime-loop'
 sys.path.insert(0, str(SCRIPT.parent))
-
-
-def setUpModule():
-    state = tempfile.TemporaryDirectory()
-    unittest.addModuleCleanup(state.cleanup)
-    previous = os.environ.get('KAOCHA_SUBLIME_STATE_DIR')
-    os.environ['KAOCHA_SUBLIME_STATE_DIR'] = state.name
-
-    def restore():
-        if previous is None:
-            os.environ.pop('KAOCHA_SUBLIME_STATE_DIR', None)
-        else:
-            os.environ['KAOCHA_SUBLIME_STATE_DIR'] = previous
-
-    unittest.addModuleCleanup(restore)
 
 
 def load_cli():

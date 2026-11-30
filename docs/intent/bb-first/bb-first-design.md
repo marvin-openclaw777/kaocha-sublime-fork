@@ -330,6 +330,24 @@ runtime across the paired checks.
 - **Tests:** a fixture log, then exact numbers for every line above; append from two processes at once gives
   whole lines; a logging failure leaves the check's exit code alone.
 
+### Stats isolation, temporary roots, and seat attribution
+
+- Test subprocesses that record focused checks inherit a temporary
+  `KAOCHA_SUBLIME_STATE_DIR`. Tests that inspect their own log can override it.
+  The cold Clojure gate uses receipt tools that do not append check stats.
+  (LOOP-BB-STATS-ISOLATION-052)
+- Across projects, classify the stored root after resolving aliases. Omit
+  records under the system temp directory or `/tmp` from the default `--all`
+  totals and disclose the count. Keep `/var/tmp` benchmark checkouts in scope.
+  `--include-temp-roots` restores the aggregate over all roots, and a
+  root-scoped report still includes the specified root. The log stays append-only.
+  (LOOP-BB-STATS-TEMP-053)
+- Writers set the optional seat at the common append point from the first
+  nonempty value of `KAOCHA_SUBLIME_SEAT` and `CD_SELF_HANDLE`, limited to 64
+  characters. The report's `by_seat` counts stats lines for each known seat,
+  including shadow comparisons, using the same scope as runtime counts.
+  (LOOP-BB-STATS-SEAT-054)
+
 ## P1 source traversal contract (written after the third Codex rejection of #19, 2026-11-30)
 
 The stop rule fired on #19. The design held in every round; each rejection was a new edge case in how source

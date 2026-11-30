@@ -533,4 +533,22 @@
    :misreadings ["The warning inventory is an environment-key input."]
    :boundaries ["A dangling classpath entry and a dangling link within a source directory" "A cached census after a missing link is removed" "A formerly missing source target becomes available"]
    :tests [:test_dangling_source_links :test_dangling_classpath_entry :test_census_classpath_collects_dangling_entries]
-   :rationale "docs/intent/bb-first/bb-first-design.md documents the warning and cache behavior."}]}
+   :rationale "docs/intent/bb-first/bb-first-design.md documents the warning and cache behavior."}
+  {:id :LOOP-BB-STATS-ISOLATION-052 :status :active
+   :ears "When the tool's test suite exercises a focused-check writer, the test shall direct the write to temporary state outside the user's default state directory."
+   :misreadings ["Filtering stats output prevents test writes."]
+   :boundaries ["Inherited state for CLI subprocesses" "Test-specific isolated logs" "Default state when HOME is set and no override is supplied by the caller"]
+   :tests [:test_suite_check_uses_isolated_state]
+   :rationale "Preserve the user's real workload log during suite runs."}
+  {:id :LOOP-BB-STATS-TEMP-053 :status :active
+   :ears "When asked for stats across all roots, the loop shall exclude records under the canonical system temporary directory or /tmp and disclose the number excluded in text and JSON. When --include-temp-roots is passed or a single root is selected, the loop shall include all records in that scope."
+   :misreadings ["excluded lines are deleted from the file" "All scratch checkouts are tests."]
+   :boundaries ["Unresolved root aliases" "Explicit root scope" "The selected time window" "/var/tmp benchmark checkouts"]
+   :tests [:test_stats_all_excludes_temp_roots :test_stats_all_keeps_var_tmp_when_it_is_the_temp_base :test_stats_fixture]
+   :rationale "Keep historical test traffic visible on demand while showing real workload totals by default."}
+  {:id :LOOP-BB-STATS-SEAT-054 :status :active
+   :ears "When a stats line is written, the loop shall add the first nonempty value of KAOCHA_SUBLIME_SEAT and CD_SELF_HANDLE as seat, limited to 64 characters, and omit seat when neither supplies a value. When generating stats, the loop shall provide JSON counts by known seat and display those counts in text when any counted line has a seat."
+   :misreadings ["the seat is inferred from the path"]
+   :boundaries ["Explicit seat overrides the calling handle" "Empty or absent values" "Legacy records without seats" "Excluded roots stay out of the seat breakdown"]
+   :tests [:test_stats_seat_environment :test_stats_all_excludes_temp_roots]
+   :rationale "Attribute checks to the caller even when multiple seats use the same checkout."}]}
