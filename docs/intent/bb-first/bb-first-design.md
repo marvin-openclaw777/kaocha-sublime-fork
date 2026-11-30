@@ -37,8 +37,9 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
      It gates **verified** and the **opt-in**.
    - `census_key`: `env_key` plus the sorted (path, sha256) of every `.clj`/`.cljc`/`.bb`/`.edn` file under every
      **directory** entry of the classpath, including `:local/root` directories outside R; jar entries are covered
-     by the classpath text in `env_key` and by content digests in `census_key` so rebuilding a jar
-     at the same path invalidates the census cache. It gates only the census cache.
+     by the classpath text in `env_key` and by sorted (path, size, mtime in nanoseconds) tuples in `census_key`.
+     Rebuilding a jar at the same path invalidates the census when its size or mtime changes. Stat calls keep
+     jar fingerprinting compatible with P2b’s under-100 ms routing budget. The key gates the census cache.
    So editing a test file reruns the census, but verified stays valid, and `auto` keeps serving bb through an
    edit-check loop.
 5. **Pin (rule 4):** a committed one-line file `<root>/.bb-version` holding an exact version (`1.13.224`).
@@ -66,8 +67,11 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
 ## P1: `sublime-loop bb-census --root R [--aliases A] [--refresh] [--classpath-file F]`
 
 - **Namespaces:** every `.clj`/`.cljc`/`.bb` file under the classpath's directory entries inside R. The ns
-  symbol comes from the `ns` form via a small regex: the first top-level `(ns <sym>` after comments and discarded forms. Do not reuse
-  `EdnReader` on Clojure source.
+  symbol comes from the first top-level `ns` form. One invocation of the resolved bb runs in R with the
+  same empty config as the load probes. It reads all candidate paths in a single batch with bb’s reader,
+  read-eval disabled and reader conditionals enabled for `:bb` and `:clj`. It returns one JSON document.
+  Files with reader errors or no namespace get rows with `ns: null` and cause `unreadable` or `no-ns`,
+  respectively. Only rows with a namespace go through the load probe.
 - **Load probe:** one fresh bb per namespace, run in a bounded pool (half the CPUs, at least 1), with cwd R and
   stdin `/dev/null`. Its own stdout is captured, never mixed into the receipt. Each probe gets its own process
   group, killed after 30 s (cause `timeout`). It evaluates
@@ -87,13 +91,14 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
   7. `other`.
   `(:gen-class)` loads under bb and is not a cause.
 - **Output:**
-  - `census.json`: `census_key`, `env_key`, bb version, pinned, and one entry per namespace (ns, file, kind,
-    loads, tests, tests_estimated, cause, detail).
+  - `census.json`: `census_key`, `env_key`, bb version, pinned, and one entry per namespace or file with a discovery
+    error (ns, file, kind, loads, tests, tests_estimated, cause, detail).
   - One JSON receipt on stdout (additive, `"status": "ok"`): the counts, `cached: true|false`, the cache path.
   - On stderr: `bb census (bb 1.13.224, pinned): 36/68 namespaces load (52.9%), 304/686 tests (44.3%)`, then the
     top three causes with counts.
   - On Anvil with a warm tools.deps cache, a matching `census_key` prints the cached Marvin census in under 1 s.
-- **Refusals (typed, exit 2):** no bb found, `clojure -Spath` failing (stderr tail included), no deps.edn.
+- **Refusals (typed, exit 2):** no bb found, `clojure -Spath` failing (stderr tail included), no deps.edn, or
+  a batch reader process failure.
 - `--classpath-file F` is the seam: it uses F's text instead of `clojure -Spath`, so the native test needs only bb.
 - **Not in P1:** the pin refusal, routing, verified, dropped, opt-in, stats.
 
@@ -102,13 +107,14 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
 - **Unit tests:**
   - classifier rules 1–7, on error texts captured from real bb 1.13.224 (keep the captured strings in the test,
     and mark which version each came from);
-  - ns-symbol reading (comments, metadata);
   - both keys change with each of their inputs and not otherwise; a source edit changes `census_key` and not
     `env_key`;
   - bb resolution order and version parsing;
   - the receipt and summary shape;
   - the cache hit.
-- **Native (bb only; skipped when no bb):** a fixture under a temp dir with `--classpath-file`:
+- **Native (bb only; skipped when no bb):** discovery fixtures cover nested metadata, reader conditionals,
+  discarded declarations, comment forms, unreadable source and files without an `ns` form. A separate fixture
+  under a temp dir with `--classpath-file` exercises loading:
   - one namespace that loads, with 2 deftests plus one inside `(comment ...)`: expect tests=2;
   - one importing `java.awt.image.BufferedImage`;
   - one requiring `next.jdbc`;
