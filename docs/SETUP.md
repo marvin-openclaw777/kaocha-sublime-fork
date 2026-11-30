@@ -45,6 +45,17 @@ flight. After an idle exit, `sublime-loop --root DIR status` shows `previous_exi
 until the next boot archives it. With an explicit root, `test-focus` reports why
 the JVM stopped when it cold-starts.
 
+## Metaspace recycling
+
+After a focused check's JVM reply, the warm runner measures used Metaspace. It
+retires at 300 MiB by default. A repeat finishes all its runs before the
+measurement. The next `test-focus --root DIR` reports the measured MiB and check
+count in its COLD START message and under `previous_exit` in the JSON receipt.
+
+Use `--recycle-metaspace-mib N` with `sublime-loop up`, `warm-jvm` or the
+`test-focus` command that starts the JVM. Use 0 to disable recycling.
+`sublime-loop ps` (also `list`) shows the threshold alongside the idle timer.
+
 ## The run limit
 
 A warm JVM stops a single check that reaches 15 minutes, including time spent
@@ -433,6 +444,7 @@ test-focus: COLD START -- no warm JVM for this root; starting the warm JVM (subl
 | Reason | Expected when |
 |---|---|
 | `no warm JVM for this root` | First check of a session, or after `down`. Once per session is normal. |
+| `previous warm JVM recycled at … MiB metaspace after … checks` | The previous JVM reached its metaspace threshold after a check. |
 | `warm JVM tainted` | A previous check did not finish cleanly. |
 | `dependencies, runner or aliases changed` | You changed what `deps.edn`/`tests.edn` say about the runner (`:deps`, `:paths`, another top-level key, or a used alias), pulled a library change, or passed different `--aliases`. Comments, whitespace, key order and unused aliases do not count. |
 

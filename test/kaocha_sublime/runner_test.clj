@@ -870,6 +870,43 @@
         (doseq [f (reverse (file-seq dir))]
           (.delete f))))))
 
+;; INTENT-TEST: LOOP-RECYCLE-METASPACE-048
+(deftest metaspace-recycle-threshold
+  (let [threshold (* 300 1024 1024)]
+    (is (false? (runner/recycle-metaspace? nil 300)))
+    (is (false? (runner/recycle-metaspace? threshold 0)))
+    (is (false? (runner/recycle-metaspace? (dec threshold) 300)))
+    (is (true? (runner/recycle-metaspace? threshold 300)))
+    (is (true? (runner/recycle-metaspace? (inc threshold) 300)))
+    (is (false? (runner/recycle-metaspace? Long/MAX_VALUE Long/MAX_VALUE)))))
+
+;; INTENT-TEST: LOOP-RECYCLE-METASPACE-048
+(deftest metaspace-retirement-publishes-exit
+  (let [dir (.toFile (java.nio.file.Files/createTempDirectory
+                     "runner-recycle" (make-array java.nio.file.attribute.FileAttribute 0)))
+        session (io/file dir "session.json")
+        exit (io/file dir "exit.json")
+        activity (atom {:session session :recycle-metaspace-mib 300 :check-count 139})
+        shutdowns (atom 0)]
+    (spit session (runner/write-json {:root (str dir) :pid 123 :generation "ours"}))
+    (try
+      (with-redefs-fn {#'runner/lifetime activity
+                       #'runner/identity-data {:generation "ours"}
+                       #'runner/used-metaspace-bytes (constantly (* 312 1024 1024))}
+        (fn []
+          (#'runner/recycle-after-check! #(swap! shutdowns inc))
+          (is (= 1 @shutdowns))
+          (is (not (.exists session)))
+          (is (.isFile (io/file dir "session.exited.json")))
+          (let [receipt (slurp exit)]
+            (is (str/includes? receipt "\"reason\":\"recycle-metaspace\""))
+            (is (str/includes? receipt "\"metaspace_mib\":312"))
+            (is (str/includes? receipt "\"check_count\":140"))
+            (is (str/includes? receipt "\"generation\":\"ours\"")))))
+      (finally
+        (doseq [f (reverse (file-seq dir))]
+          (.delete f))))))
+
 ;; INTENT-TEST: LOOP-IDLE-RESET-033
 (deftest idle-period-restarts-at-check-entry-and-exit
   (let [minute #(* % 60000)

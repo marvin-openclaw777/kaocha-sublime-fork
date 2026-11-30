@@ -40,7 +40,7 @@ set -euo pipefail
 # INTENT: LOOP-USAGE-015
 for arg in "$@"; do
   case "$arg" in --help|-h)
-    echo "Usage: test-focus [--root DIR] [--aliases :a:b] [--runtime auto|bb|jvm|shadow] [--timeout SECONDS] [--max-check-minutes N] [flags] NS|NS/VAR..."
+    echo "Usage: test-focus [--root DIR] [--aliases :a:b] [--runtime auto|bb|jvm|shadow] [--timeout SECONDS] [--max-check-minutes N] [--recycle-metaspace-mib MIB] [flags] NS|NS/VAR..."
     # This header, from line 2 to the `set` line, with the comment marker stripped. POSIX
     # awk, not a one-line sed block: BSD sed (macOS) rejects `{...;}` on one line, and under
     # `set -e` that would make --help exit non-zero instead of printing the usage.
@@ -57,7 +57,9 @@ while [ $# -gt 0 ]; do
         auto|bb|jvm|shadow) runtime="$2"; shift 2 ;;
         *) echo "test-focus: --runtime must be auto, bb, jvm or shadow" >&2; exit 2 ;;
       esac ;;
-    --root|--aliases|--env|--max-check-minutes)
+    # INTENT: LOOP-RECYCLE-METASPACE-048
+    --recycle-metaspace-mib=*) flags+=("$1"); shift ;;
+    --root|--aliases|--env|--max-check-minutes|--recycle-metaspace-mib)
       [ $# -ge 2 ] || { echo "test-focus: $1 needs a value" >&2; exit 2; }
       if [ "$1" = --root ]; then has_root=1; root="${2:-.}"; fi
       flags+=("$1" "$2"); shift 2 ;;
@@ -168,27 +170,22 @@ else:
   printf '%s\n' "$r"; exit "$rc"
 }
 down() { "$LOOP" ${flags[@]+"${flags[@]}"} down >&2 || true; }
-status="$(focus_loop ${flags[@]+"${flags[@]}"} status 2>/dev/null || true)"
-# A wrong --root is a usage error, never a cold start: say so and spend no JVM.
-case "$status" in
-  *'not a Clojure project root'*)
-    echo "test-focus: wrong --root (no JVM started); see the receipt for the paths tried" >&2
-    printf '%s\n' "$status"; exit 2 ;;
-esac
-case "$status" in
-  *'"status": "ready"'*) ;;
-  *'"status": "tainted"'*) cold "warm JVM tainted"; down; up ;;
-  *'"status": "unverified"'*) unverified "$status" ;;
-  *'"status": "stopped"'*|*'no owned test process'*)
-    [ "$has_root" -eq 1 ] || {
-      echo "test-focus: --root DIR is required without a warm JVM (current directory: $PWD)" >&2; exit 2; }
+describe_exit() {
     # INTENT: LOOP-IDLE-RESET-033
     # INTENT: LOOP-RUN-LIMIT-034
-    printf '%s' "$status" | python3 -c '
+    # INTENT: LOOP-RECYCLE-METASPACE-048
+    printf '%s' "$1" | python3 -c '
 import json, sys
 from datetime import datetime, timedelta
 try:
     previous = json.load(sys.stdin)["previous_exit"]
+    if previous["reason"] == "recycle-metaspace":
+        count = previous["check_count"]
+        unit = "check" if count == 1 else "checks"
+        mib = previous["metaspace_mib"]
+        print(f"test-focus: COLD START: previous warm JVM recycled at {mib} MiB "
+              f"metaspace after {count} {unit}. Booting a new one.", file=sys.stderr)
+        sys.exit(0)
     if previous["reason"] == "run-limit":
         targets = ", ".join(previous["running"]) or "all perf namespaces"
         minutes = previous["max_check_minutes"]
@@ -205,7 +202,26 @@ try:
           f"(last check {last.astimezone():%H:%M}). Booting a new one.", file=sys.stderr)
 except (AttributeError, KeyError, ValueError, TypeError, OverflowError, OSError):
     sys.exit(1)
-' || cold "no warm JVM for this root"
+'
+}
+status="$(focus_loop ${flags[@]+"${flags[@]}"} status 2>/dev/null || true)"
+# A malformed launch option or wrong root is a usage error before any cold start.
+case "$status" in
+  *'--recycle-metaspace-mib must be a whole number'*)
+    echo "test-focus: --recycle-metaspace-mib must be a whole number in the nonnegative JVM long range" >&2
+    printf '%s\n' "$status"; exit 2 ;;
+  *'not a Clojure project root'*)
+    echo "test-focus: wrong --root (no JVM started); see the receipt for the paths tried" >&2
+    printf '%s\n' "$status"; exit 2 ;;
+esac
+case "$status" in
+  *'"status": "ready"'*) ;;
+  *'"status": "tainted"'*) cold "warm JVM tainted"; down; up ;;
+  *'"status": "unverified"'*) unverified "$status" ;;
+  *'"status": "stopped"'*|*'no owned test process'*)
+    [ "$has_root" -eq 1 ] || {
+      echo "test-focus: --root DIR is required without a warm JVM (current directory: $PWD)" >&2; exit 2; }
+    describe_exit "$status" || cold "no warm JVM for this root"
     up ;;
   *) echo "test-focus: the loop could not report on the warm JVM (no JVM started); see the receipt" >&2
      record_stats "$status"
@@ -227,7 +243,9 @@ check() {
 out="$(check)" && rc=0 || rc=$?
 case "$out" in
   *'"error": "no owned test process; run sublime-loop up'*)
-    if [[ "$out" == *'"reason": "run-limit"'* ]]; then
+    if [[ "$out" == *'"reason": "recycle-metaspace"'* ]]; then
+      describe_exit "$out" || cold "warm JVM exited before the check"
+    elif [[ "$out" == *'"reason": "run-limit"'* ]]; then
       printf '%s' "$out" | python3 -c '
 import json, sys
 previous = json.load(sys.stdin)["previous_exit"]

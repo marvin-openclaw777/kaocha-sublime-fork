@@ -230,6 +230,66 @@ class StaleRecoveryTest(Workspace):
 
 
 class RunnerLifetimeTest(Workspace):
+    # INTENT-TEST: LOOP-RECYCLE-METASPACE-048
+    def test_recycle_option_reaches_runner(self):
+        prop = '-J-Ddev.loop.recycle-metaspace-mib='
+        self.assertIn(prop + '300', cli.runner_command(self.root, ':test', GEN))
+        self.assertIn(prop + '0', cli.runner_command(self.root, ':test', GEN, recycle_metaspace_mib=0))
+        owner = {'pid': 42, 'start': 'start', 'zmx_session': 'zmx', 'tty': 'tty'}
+
+        def spawn(command, **kwargs):
+            self.write_session(record(self.root, 123, generation=kwargs['env']['DEV_LOOP_GENERATION']))
+            return mock.Mock()
+
+        with mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn) as launch, \
+                mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
+                mock.patch.object(cli.Loop, 'attest'), mock.patch.object(cli, 'session_owner', return_value=owner), \
+                mock.patch.object(cli, 'runner_git_facts', return_value={'commit': 'abc', 'status': ''}), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(0, cli.main(['--root', str(self.root), 'up', '--recycle-metaspace-mib', '42']))
+        self.assertIn(prop + '42', launch.call_args.args[0])
+
+    # INTENT-TEST: LOOP-RECYCLE-METASPACE-048
+    def test_recycle_option_validation(self):
+        for command in (['sublime-loop', 'up'], ['test-focus', 'a.core-test'], ['warm-jvm']):
+            for value in ('-1', str(2**63), '1.5'):
+                with self.subTest(command=command, value=value):
+                    result = subprocess.run([SCRIPT.with_name(command[0]), '--root', str(self.root),
+                                             '--recycle-metaspace-mib', value, *command[1:]],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertEqual(2, result.returncode)
+                    self.assertIn('--recycle-metaspace-mib must be a whole number', result.stderr)
+                    self.assertFalse((self.run_dir / 'lock').exists())
+        self.assertEqual(2**63 - 1, cli.parse(
+            ['up', '--recycle-metaspace-mib', str(2**63 - 1)]).recycle_metaspace_mib)
+
+    # INTENT-TEST: LOOP-RECYCLE-METASPACE-048
+    def test_recycle_receipt_is_on_first_check_and_sampling_follows_reply(self):
+        loop = cli.Loop(self.root, ':test', {})
+        previous = {'reason': 'recycle-metaspace', 'metaspace_mib': 312, 'check_count': 140}
+        session = record(self.root, 123)
+        session.update(previous_exit=previous, recycle_metaspace_mib=300)
+        self.write_session(session)
+        calls = []
+
+        def finish_check(*args):
+            calls.append('reply')
+            return {'status': 'pass', 'counts': {'assertions': 2}}
+
+        def sample(*args):
+            calls.append('sample')
+            self.assertEqual('(' + cli.RUNNER_NS + '/recycle-after-check!)', args[1])
+
+        def load_session():
+            return json.loads(loop.session_path.read_text()), None
+
+        with mock.patch.object(loop, 'load_session', side_effect=load_session), \
+                mock.patch.object(loop, 'check', side_effect=finish_check), \
+                mock.patch.object(loop, 'evaluate', side_effect=sample):
+            self.assertEqual(previous, loop.command('check', ['a.core-test'])['previous_exit'])
+            self.assertNotIn('previous_exit', loop.command('check', ['a.core-test']))
+        self.assertEqual(['reply', 'sample', 'reply', 'sample'], calls)
+
     # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
     # INTENT-TEST: LOOP-IDLE-USAGE-029
     # INTENT-TEST: LOOP-IDLE-RESET-033
@@ -1381,6 +1441,18 @@ class TestFocusStatusRoutingTest(unittest.TestCase):
             focus, log = fake_focus(tmp, status_json)
             done = subprocess.run([focus, '--root', '.', 'a.core-test'], capture_output=True, text=True, timeout=30)
             return done, log.read_text().split()
+
+    # INTENT-TEST: LOOP-RECYCLE-METASPACE-048
+    def test_focus_names_metaspace_retirement(self):
+        previous = {'reason': 'recycle-metaspace', 'metaspace_mib': 312, 'check_count': 140}
+        with tempfile.TemporaryDirectory() as tmp:
+            focus, log = fake_focus(tmp, json.dumps({'status': 'stopped', 'previous_exit': previous}))
+            done = subprocess.run([focus, '--root', '.', '--recycle-metaspace-mib', '42', 'a.core-test'],
+                                  capture_output=True, text=True, timeout=30)
+            self.assertIn('--recycle-metaspace-mib 42 up', log.read_text())
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertIn('COLD START: previous warm JVM recycled at 312 MiB metaspace after 140 checks', done.stderr)
+        self.assertEqual('pass', json.loads(done.stdout)['status'])
 
     # INTENT-TEST: LOOP-IDLE-RESET-033
     def test_focus_names_idle_retirement(self):
@@ -2550,6 +2622,21 @@ class RunnerReapTest(Workspace):
         (self.run_dir / 'tainted').touch()
         runner, = self.inventory(text)
         self.assertEqual('live', runner['disposition'])
+
+    # INTENT-TEST: LOOP-RECYCLE-METASPACE-048
+    def test_ps_shows_metaspace_recycle_setting(self):
+        self.write_session(record(self.root, 4242))
+        out, err = io.StringIO(), io.StringIO()
+        argv = self.java(self.root, idle=0)
+        argv.insert(2, '-Ddev.loop.recycle-metaspace-mib=0')
+        rows = cli.runner_rows
+        with mock.patch.object(cli, 'read_runner_ps', return_value=self.ps_line(argv)), \
+                mock.patch.object(cli, 'runner_rows', wraps=lambda text: list(
+                    rows(text, self.read_argv, self.start_ticks))), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(0, cli.main(['ps']))
+        self.assertIn('no idle timer, metaspace recycle off', err.getvalue())
+        self.assertEqual(0, json.loads(out.getvalue())['runners'][0]['recycle_metaspace_mib'])
 
     # INTENT-TEST: LOOP-IDLE-RESET-033
     def test_list_names_idle_time_and_remaining_minutes(self):
