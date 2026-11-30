@@ -205,6 +205,21 @@ class CensusTest(unittest.TestCase):
                 self.assertEqual(bb.census_key(census['env_key'], paths), census['census_key'])
 
     @unittest.skipUnless(shutil.which('bb'), 'bb is required')
+    def test_absolute_entry_through_a_link_to_the_project(self):
+        # macOS: /var/folders is /private/var/folders, so a classpath written with the
+        # unresolved path names project directories through a link.
+        self.write('src/core.clj', '(ns core)')
+        alias = self.base / 'alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.pathfile.write_text(str(alias / 'src'))
+        done = self.call()
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        receipt = json.loads(done.stdout)
+        self.assertEqual(('ok', 1), (receipt['status'], receipt['namespaces_loadable']))
+        census = json.loads(Path(receipt['cache_path']).read_text())
+        self.assertEqual([('core', 'src/core.clj')], [(row['ns'], row['file']) for row in census['namespaces']])
+
+    @unittest.skipUnless(shutil.which('bb'), 'bb is required')
     def test_symlink_cycle(self):
         self.write('src/core.clj', '(ns core)')
         src = self.root / 'src'
