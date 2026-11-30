@@ -49,7 +49,7 @@ class BbParityTest(unittest.TestCase):
         self.cache.mkdir(parents=True)
         self.start_patch(patch('pathlib.Path.home', return_value=self.state))
         self.start_patch(patch.object(sublime_bb, 'resolve_bb', return_value='/mock/bb'))
-        self.start_patch(patch.object(sublime_bb, 'bb_version', return_value='1.13.224'))
+        self.start_patch(patch.object(sublime_bb, 'check_version', return_value='1.13.224'))
         self.start_patch(patch.object(sublime_bb, 'read_classpath', return_value=str(self.alias)))
         self.start_patch(patch.object(sublime_bb, 'discover', return_value=[
             {'ns': 'alpha-test'}, {'ns': 'beta-test'}, {'ns': 'library'},
@@ -184,6 +184,12 @@ class BbParityTest(unittest.TestCase):
             self.assertEqual(json.loads(record.read_text())['root'], str(self.root.resolve()))
             self.assertEqual(verified['env_key'], sublime_bb.environment_key(
                 second, (second / 'deps.edn').read_bytes(), ':test', '1.13.224', str(second)))
+            _, stderr = self.invoke('bb-opt-in', code=2, root=second)
+            self.assertIn('sublime-loop parity', stderr)
+            self.assertFalse((second / '.bb-first').exists())
+            second_record = sublime_bb.verified_path(second, verified['env_key'])
+            second_record.parent.mkdir(parents=True)
+            shutil.copyfile(record, second_record)
             _, stderr = self.invoke('bb-opt-in', code=2, root=second)
             self.assertIn('sublime-loop parity', stderr)
             self.assertFalse((second / '.bb-first').exists())

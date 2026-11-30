@@ -1,7 +1,8 @@
 """Babashka census and focused checks on the project's tools.deps classpath."""
 from collections import Counter, namedtuple
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import ExitStack, suppress
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 from itertools import chain
@@ -20,7 +21,7 @@ import uuid
 from zipfile import BadZipFile, ZipFile
 
 # INTENT: LOOP-BB-CENSUS-040
-BB_SCHEMA = 5
+BB_SCHEMA = 6
 SOURCE_SUFFIXES = ('.bb', '.clj', '.cljc')
 SourceFiles = namedtuple('SourceFiles', 'paths_by_root links_skipped')
 LITERALS = re.compile(r'"(?:[^"\\]|\\.)*"|\\(?:[A-Za-z0-9_]+|.)|;[^\n]*', re.S)
@@ -96,8 +97,8 @@ def digest(*parts):
 def environment_key(root, deps, aliases, version, classpath):
     normalized = []
     for entry in classpath.split(os.pathsep):
-        path = project_visible(root, root / entry) if entry else Path()
-        normalized.append(str(path.relative_to(root)) if path.is_relative_to(root) else entry)
+        path = project_visible(root, Path(os.path.abspath(root / entry)))
+        normalized.append(str(path.relative_to(root) if path.is_relative_to(root) else path))
     return digest(deps, aliases, version, os.pathsep.join(normalized), BB_SCHEMA)
 
 
@@ -288,12 +289,14 @@ def project_visible(root, entry):
     real = Path(os.path.realpath(entry))
     return root / real.relative_to(root) if real.is_relative_to(root) else entry
 
-def census(root, aliases, args):
+def census(root, aliases, args, *, pinned=None):
     pin = None
     with suppress(FileNotFoundError):
         pin = (root / '.bb-version').read_text().strip()
-    binary = resolve_bb(pin)
-    version = bb_version(binary)
+    if pinned is None:
+        binary = resolve_bb(pin)
+        pinned = binary, bb_version(binary)
+    binary, version = pinned
     classpath = read_classpath(root, aliases, args.classpath_file)
     entries = list(dict.fromkeys(project_visible(root, root / entry)
                                  for entry in classpath.split(os.pathsep) if entry))
@@ -370,11 +373,7 @@ def main(args, resolve_root, default_aliases):
 
 
 # INTENT: LOOP-BB-AUTHORITY-039
-def check_version(binary, pin, cache, *, verify_installed=False):
-    if binary is None:
-        return bb_version(binary)
-    if not verify_installed and pin and Path(binary) == Path.home() / '.local/share/kaocha-sublime/bb' / pin / 'bb':
-        return pin
+def check_version(binary, cache):
     path = Path(binary).resolve()
     stat = path.stat()
     key = [str(path), stat.st_mtime_ns, stat.st_size]
@@ -388,29 +387,113 @@ def check_version(binary, pin, cache, *, verify_installed=False):
     return version
 
 
-def check_command(root, cache, aliases, names, *, require_pin=False):
-    pin = (root / '.bb-version').read_text().strip() if (root / '.bb-version').is_file() else None
-    if require_pin and not pin:
-        raise CensusError('no-pin', 'Shadow requires .bb-version')
-    binary = resolve_bb(pin)
-    version = check_version(binary, pin, cache, verify_installed=require_pin)
-    if require_pin and pin != version:
-        raise CensusError('pin-mismatch', f'.bb-version requires {pin}; found {version}')
+# INTENT: ksf15
+# INTENT: LOOP-BB-PIN-042
+def pinned_bb(root, cache, *, require_pin):
+    pin_file = root / '.bb-version'
+    pin = pin_file.read_text().strip() if pin_file.is_file() else ''
+    if not pin and not require_pin:
+        binary = resolve_bb(None)
+        if binary is None:
+            raise CensusError('no-bb', 'No bb executable found')
+        return binary, check_version(binary, cache)
+    install = ('bash <(curl -fsSL https://raw.githubusercontent.com/babashka/babashka/master/install)'
+               ' --version {pin} --dir ~/.local/share/kaocha-sublime/bb/{pin}')
+    if not re.fullmatch(r'\d+\.\d+\.\d+', pin):
+        raise CensusError('no-pin', 'Set an exact version in .bb-version and replace <pin> below:\n'
+                          + install.format(pin='<pin>'))
+    failures = []
+    for binary in dict.fromkeys(filter(None, (resolve_bb(pin), shutil.which('bb')))):
+        try:
+            version = check_version(binary, cache)
+        except (CensusError, OSError) as exc:
+            failures.append(str(exc))
+        else:
+            if version == pin:
+                return binary, version
+            failures.append(f'found babashka {version}')
+    detail = '; '.join(failures) or 'no bb executable found'
+    raise CensusError('pin-mismatch' if failures else 'no-bb',
+                      f'.bb-version requires babashka {pin}; {detail}\n' + install.format(pin=pin))
+
+
+def checkout_classpath(root, cache, deps, aliases, version, auto):
     try:
         data = json.loads((cache / 'census.json').read_text())
         classpath = (cache / 'classpath').read_text()
-    except FileNotFoundError as exc:
-        raise CensusError('no-census', 'Run sublime-loop bb-census for this root and aliases first') from exc
-    env_key = environment_key(root, (root / 'deps.edn').read_bytes(), aliases, version, classpath)
-    if data['env_key'] != env_key:
-        raise CensusError('stale-census', 'Census environment changed; rerun sublime-loop bb-census')
-    rows = {row['ns']: row for row in data['namespaces']}
+    except FileNotFoundError:
+        if not auto:
+            raise CensusError('no-census', 'Run sublime-loop bb-census for this root and aliases first') from None
+    else:
+        key = environment_key(root, deps, aliases, version, classpath)
+        if not isinstance(data, dict):
+            raise CensusError('stale-census', 'Invalid census data; rerun sublime-loop bb-census')
+        if data.get('env_key') == key:
+            return classpath, key, {row['ns']: row for row in data['namespaces'] if row.get('ns')}
+        if not auto:
+            raise CensusError('stale-census', 'Census environment changed; rerun sublime-loop bb-census')
+
+    # Recover the classpath if the checked out project has lost the census cache.
+    path = cache / 'route-classpath.json'
+    inputs = digest(deps, aliases, BB_SCHEMA)
+    with suppress(FileNotFoundError, ValueError, TypeError):
+        saved_inputs, classpath = json.loads(path.read_text())
+        if saved_inputs == inputs and isinstance(classpath, str):
+            return classpath, environment_key(root, deps, aliases, version, classpath), {}
+    try:
+        classpath = read_classpath(root, aliases, None)
+    except CensusError as exc:
+        raise CensusError(exc.cause, f'Could not resolve classpath: {exc}') from exc
+    write_atomic(path, json.dumps([inputs, classpath]))
+    return classpath, environment_key(root, deps, aliases, version, classpath), {}
+
+
+# INTENT: LOOP-BB-SHRINK-043
+def verified_namespaces(root, cache, key, version):
+    try:
+        verified = json.loads(verified_path(root, key).read_text())
+        names = verified['namespaces']
+        verified_at = datetime.fromisoformat(verified['at'].replace('Z', '+00:00'))
+        if (verified['root'] != str(root.resolve()) or verified['env_key'] != key
+                or verified['bb_version'] != version or not isinstance(names, list)
+                or not names or not all(isinstance(ns, str) and ns for ns in names)
+                or verified_at.tzinfo is None):
+            raise ValueError('invalid verified record')
+    except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
+        raise CensusError('not-verified', 'No valid verified list for this project and environment. '
+                          'Run sublime-loop parity.') from None
+    dropped = set()
+    with suppress(FileNotFoundError), (cache / 'dropped.jsonl').open() as log:
+        for line in log:
+            event = json.loads(line)
+            if (event['env_key'] == key and
+                    datetime.fromisoformat(event['at'].replace('Z', '+00:00')) >= verified_at):
+                dropped.add(event['ns'])
+    return set(names), dropped
+
+
+def check_command(root, cache, aliases, names, *, require_pin=False, auto=False):
+    binary, version = pinned_bb(root, cache, require_pin=require_pin or auto)
+    deps = (root / 'deps.edn').read_bytes()
+    classpath, env_key, rows = checkout_classpath(root, cache, deps, aliases, version, auto)
+    verified, dropped = verified_namespaces(root, cache, env_key, version) if auto else ((), ())
     for name in names:
         ns = name.partition('/')[0]
         row = rows.get(ns)
-        if not row or not row['loads']:
-            reason = f"{row['cause']}: {row['detail']}" if row else 'absent from the census'
-            raise CensusError('not-a-candidate', f'{ns}: {reason}')
+        if auto:
+            if ns in dropped:
+                raise CensusError('dropped', f'{ns}: dropped after a babashka failure')
+            if ns in verified:
+                continue
+        elif row and row['loads']:
+            continue
+        reason = 'not verified' if auto else 'absent from the census'
+        if row and not row['loads']:
+            reason = f"{row['cause']}: {row['detail']}"
+        raise CensusError('not-verified' if auto else 'not-a-candidate', f'{ns}: {reason}')
+    config = cache / 'empty-bb.edn'
+    if not config.is_file() or config.read_text() != '{}\n':
+        write_atomic(config, '{}\n')
     return runner_command(binary, cache, classpath), version, env_key
 
 
@@ -456,6 +539,38 @@ def run_check(command, root, names, budget, output, *, new_session=True):
                                               'test-evidence', 'test-evidence-complete') if key in receipt}
 
 
+# INTENT: LOOP-BB-SHRINK-043
+def record_fallback(path, receipt, cause, detail):
+    if path:
+        event = {key: receipt[key] for key in ('root', 'checks', 'env_key')}
+        with suppress(OSError):
+            Path(path).write_text(json.dumps(dict(event, cause=cause, detail=detail)))
+
+
+def note_jvm(args, resolve_root):
+    try:
+        root = resolve_root(args.root, Path.cwd())
+        cache = root / '.dev-loop/bb'
+        if cache.is_symlink():
+            return 0
+        event = json.loads(Path(args.fallback_file).read_text())
+        receipt = json.load(sys.stdin) if args.receipt == '-' else json.loads(Path(args.receipt).read_text())
+        if (receipt.get('schema') == 'dev-loop.v1' and receipt.get('root') == event['root'] == str(root)
+                and receipt.get('checks') == event['checks'] and receipt.get('stage') == 'probe'
+                and receipt.get('status') == 'pass' and receipt.get('exit') == 0 and receipt.get('path')):
+            namespaces = sorted({name.partition('/')[0] for name in event['checks']})
+            row = dict(env_key=event['env_key'], reason='bb-fallback', at=datetime.now(timezone.utc).isoformat(),
+                       cause=event['cause'], detail=event['detail'])
+            rows = ''.join(json.dumps(dict(row, ns=ns)) + '\n' for ns in namespaces)
+            with (cache / 'dropped.jsonl').open('ab', buffering=0) as log:
+                log.write(rows.encode())
+            for ns in namespaces:
+                print(f'test-focus: dropped {ns} from babashka (bb-fallback)', file=sys.stderr)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError) as exc:
+        print(f'test-focus: could not record babashka fallback: {exc}', file=sys.stderr)
+    return 0
+
+
 def jvm_only_flag(args):
     for flag, supplied in (('--perf', args.perf), ('--repeat', args.repeat is not None),
                            ('--repair-stale', args.repair_stale), ('--fail-on-leak', args.fail_on_leak),
@@ -476,8 +591,9 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
                    failures=[], runtime='bb', authority=False, bb_version=None, env_key=None,
                    verification_complete=False, proof_pending=['final candidate required gates'])
     receipt['failures-omitted'] = 0
-    decision = cache = None
-    with tempfile.TemporaryFile() as output:
+    auto = args.runtime == 'auto'
+    decision = cache = output = None
+    with ExitStack() as resources:
         try:
             root = resolve_root(args.root, Path.cwd())
             receipt['root'] = str(root)
@@ -487,31 +603,50 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
                 raise CensusError('cache-path', 'The bb cache must be separate from JVM receipts')
             candidate_cache.mkdir(parents=True, exist_ok=True)
             cache = candidate_cache
-            if args.runtime != 'bb' or args.refresh or args.classpath_file is not None:
-                raise CensusError('usage', 'bb-check requires --runtime bb and accepts no census flags')
+            if args.runtime not in ('bb', 'auto') or args.refresh or args.classpath_file is not None:
+                raise CensusError('usage', 'bb-check requires --runtime bb or auto and accepts no census flags')
             if not names or not all(map(valid_target, names)):
                 raise CensusError('usage', 'bb-check requires valid namespace or namespace/var targets')
             aliases = default_aliases(root) if args.aliases is None else args.aliases
-            command, version, env_key = check_command(root, cache, aliases, names)
+            command, version, env_key = check_command(root, cache, aliases, names, require_pin=True, auto=auto)
+            output = resources.enter_context(tempfile.TemporaryFile())
             receipt.update(bb_version=version, env_key=env_key)
             decision = time.monotonic()
             receipt.update(run_check(command, root, names, args.timeout or 30, output))
-        except (CensusError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            if auto and (receipt['status'] == 'unknown' or receipt['counts']['error']):
+                detail = next((f['actual'] for f in receipt['failures'] if f['kind'] == 'error'), None)
+                cause = receipt.get('cause') or receipt.get('stage') or 'run'
+                raise CensusError(cause, detail or receipt.get('error') or 'babashka runtime error')
+        except Exception as exc:
+            if auto:
+                reason = str(exc) or type(exc).__name__
+                if decision is not None:
+                    reason = reason.splitlines()[0][:600]
+                    print(f'test-focus: JVM: babashka failed ({reason})', file=sys.stderr, flush=True)
+                    record_fallback(args.fallback_file, receipt, getattr(exc, 'cause', 'bb-check'), reason)
+                else:
+                    print(f'test-focus: JVM: {reason}', file=sys.stderr)
+                return 75
             receipt.update(stage='run' if decision else 'route', cause=getattr(exc, 'cause', 'bb-check'),
                            error=str(exc))
         wall = time.monotonic() - started
         receipt.update(wall_s=round(wall, 4), decision_s=round((decision or time.monotonic()) - started, 4))
-        print(f'test-focus: babashka {wall:.2f} s (not authoritative: the JVM decides merges)',
-              file=sys.stderr, flush=True)
         if cache:
             try:
                 receipt['path'] = str(cache / 'last-result.json')
                 write_atomic(cache / 'last-result.json', json.dumps(receipt, indent=2) + '\n')
             except OSError as exc:
+                if auto:
+                    print(f'test-focus: JVM: could not save babashka receipt: {exc}', file=sys.stderr)
+                    record_fallback(args.fallback_file, receipt, 'receipt', str(exc))
+                    return 75
                 receipt.pop('path')
                 receipt.update(status='unknown', stage='receipt', error=str(exc))
+        print(f'test-focus: babashka {wall:.2f} s (not authoritative: the JVM decides merges)',
+              file=sys.stderr, flush=True)
         print(json.dumps(receipt), flush=True)
-        output.seek(0)
-        shutil.copyfileobj(output, sys.stderr.buffer)
+        if output is not None:
+            output.seek(0)
+            shutil.copyfileobj(output, sys.stderr.buffer)
         sys.stderr.write(render_failures(receipt))
     return {'pass': 0, 'fail': 1, 'unknown': 2}[receipt['status']]

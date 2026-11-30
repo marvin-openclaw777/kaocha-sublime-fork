@@ -2,6 +2,7 @@
 
 Cites: new LOOP-BB-CENSUS-040 (P1). Later pieces add LOOP-BB-PIN (rule 4, lands with P2), LOOP-BB-AUTHORITY
 (rule 2, P2) and LOOP-BB-SHRINK (rule 5, P2/P4); numbers are assigned when they land.
+P2b cites LOOP-BB-PIN-042 and LOOP-BB-SHRINK-043.
 Order: `~/.local/state/watch-seat/orders/kao0-bb-first-loop.md`. Gene, verbatim: "go!  holy cow!!!"
 Pre-review (Fable, 2026-11-30): CHANGES, 12 findings, all folded in below; experiments on bb 1.12.209.
 
@@ -30,10 +31,11 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
    - `classpath`: the exact text;
    - `empty-bb.edn`;
    - `census.json`;
-   - `dropped.jsonl` (append-only, P2/P4; appending needs no runner lock).
+   - `dropped.jsonl` (append-only, P2/P4; appending needs no runner lock). The verified list is per user (decision 6).
 4. **Two keys.**
-   - `env_key`: sha256 over deps.edn bytes, the alias string, the bb version number, the classpath text, and
-     `BB_SCHEMA` (a constant bumped whenever the census or parity logic changes).
+   - `env_key`: sha256 over deps.edn bytes, the alias string, the bb version number, the classpath with in-root entries relative to R, and
+     `BB_SCHEMA` (a constant bumped whenever the census or parity logic changes). Absolute entries reached
+     through a symlink to R are relative to R as well.
      It gates **verified** and the **opt-in**.
    - `census_key`: `env_key` plus the sorted (path, sha256) of every `.clj`/`.cljc`/`.bb`/`.edn` file under every
      **directory** entry of the classpath, including `:local/root` directories outside R; jar entries are covered
@@ -143,7 +145,7 @@ Shared by P2a and P2b:
   - Exit **75** means "use the JVM": stdout is empty and the reason is on stderr.
   - Exit 2 is reserved for an explicit `--runtime bb` refusal.
   - In `auto`, any exception inside routing means exit 75 with the reason, never 2.
-  - bb's version comes from the pin directory name, and PATH bb's version is cached by realpath, mtime and size.
+  - The version of a resolved binary is cached by realpath, mtime and size, including for a binary in the pin directory.
   - Target for the whole decision: under 100 ms with the cache warm; report it in the PR.
 - **test-focus** calls `bb-check` immediately after argument parsing, **before** the `status` call, and only when
   the runtime is not `jvm`. Exit 75 continues into today's flow unchanged. No `status` and no `up` run on a bb
@@ -202,16 +204,14 @@ Shared by P2a and P2b:
 - **Pin:**
   - No `.bb-version`, or a bb that does not match it: `auto` gives exit 75 with the reason and the install line.
   - `--runtime bb` gives exit 2 with the install line.
-- **Fallback:** a load error, a death without a result, or a timeout in `auto` gives exit 75 with
-  `babashka failed (<reason>)`; test-focus then runs the JVM check in the same call and exits with its code.
-  - The namespace is appended to `dropped.jsonl` **only** when that JVM check loads and runs it, which is a real
-    disagreement (rule 5). A mid-edit syntax error that also fails on the JVM drops nothing.
+- **Fallback:** when a Babashka attempt falls back, `test-focus` runs the JVM check in the same call and exits
+  with its code. A passing same-call JVM check drops the whole selection under the fallback-drop contract below.
   - test-focus passes the decision on with `sublime-loop bb-note-jvm --root R --receipt <jvm receipt>` after the
     JVM check.
 - **Tests:**
   - every route branch, with verified, dropped and the pin written by the test;
-  - fallback with the JVM loading the namespace drops it;
-  - fallback with the JVM also failing to load drops nothing;
+  - fallback with a passing JVM check drops every namespace in the selection;
+  - fallback without a passing JVM check drops nothing;
   - exit 75 on a routing exception;
   - worktree key sharing.
 
@@ -356,6 +356,27 @@ babashka form of the JVM's `required-complete?` rule (`src/kaocha/plugin/run_rec
   - all-pass, unchanged.
 
   Each must fail before the change.
+
+## P2b fallback-drop contract (written after the third Codex rejection of #27, 2026-11-30)
+
+Rounds 1 to 3 each found a gap in working out WHICH namespaces in one selection caused a fallback: caught errors,
+JVM teardown errors, an earlier error lost behind a later crash. Most real checks name one namespace: all 13 of
+Code Director's babashka-eligible replay checks did. So the drop decision no longer tracks namespaces individually.
+
+- **The rule:** when an auto check falls back to the JVM for any reason (load failure, crash, timeout, caught runtime
+  error, incomplete selection), and that same-call JVM check passes overall, drop **every namespace in the
+  selection**, with reason `bb-fallback` and the fallback cause as a separate field. When the JVM check does not
+  pass, drop nothing.
+- **Why it is safe:** the list may shrink by itself and grows only through a passing parity run (rule 5). Dropping an
+  innocent namespace costs one later parity run, never a wrong answer. Missing a guilty namespace costs repeated
+  fallbacks.
+- **What it removes:** the runner's per-namespace runtime-error accumulation and the active-namespace file used for
+  drops. Keep the active file only if the timeout message needs it to name the stuck namespace.
+- **Tests:**
+  - an earlier runtime error, then a later crash, with the JVM passing: both namespaces dropped;
+  - the same with the JVM failing: no drop;
+  - a single-namespace error with the JVM passing: dropped;
+  - a plain assertion failure: no fallback, no drop.
 
 ## P4 parity and opt-in (LOOP-BB-PARITY-046)
 

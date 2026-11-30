@@ -3,12 +3,12 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import re
 import subprocess
 import sys
 import time
 
 import sublime_bb as bb
+from sublime_replay import jvm_command
 from sublime_shadow import cache_path, compare_receipts, drop, dropped_names
 
 # INTENT: LOOP-BB-PARITY-046
@@ -17,13 +17,7 @@ EVIDENCE_ERRORS = (bb.CensusError, OSError, ValueError, RuntimeError, KeyError, 
 
 def environment(root, aliases):
     deps = (root / 'deps.edn').read_bytes()
-    pin = (root / '.bb-version').read_text().strip() if (root / '.bb-version').is_file() else ''
-    if not re.fullmatch(r'\d+\.\d+\.\d+', pin):
-        raise bb.CensusError('no-pin', 'Set .bb-version to an exact Babashka version')
-    binary = bb.resolve_bb(pin)
-    version = bb.bb_version(binary)
-    if version != pin:
-        raise bb.CensusError('pin-mismatch', f'.bb-version requires {pin}; found {version}')
+    binary, version = bb.pinned_bb(root, cache_path(root), require_pin=True)
     classpath = bb.read_classpath(root, aliases, None)
     if deps != (root / 'deps.edn').read_bytes():
         raise RuntimeError('deps.edn changed while resolving the classpath')
@@ -32,32 +26,12 @@ def environment(root, aliases):
 
 def opt_in(root, aliases, mode):
     _, version, _, key = environment(root, aliases)
-    record = json.loads(bb.verified_path(root, key).read_text())
-    names = record['namespaces']
-    if (record['root'] != str(root) or record['env_key'] != key or record['bb_version'] != version
-            or not isinstance(names, list) or not names or not all(isinstance(ns, str) and ns for ns in names)):
-        raise RuntimeError('Invalid parity record for the current environment')
-    at = record['at']
-    if not isinstance(at, str) or datetime.fromisoformat(at.replace('Z', '+00:00')).tzinfo is None:
-        raise RuntimeError('Invalid timestamp in the parity record')
+    bb.verified_namespaces(root, cache_path(root), key, version)
     bb.write_atomic(root / '.bb-first', mode + '\n')
 
 
-def jvm_command(script, root, aliases, command, *args):
-    done = subprocess.run([str(script), '--root', str(root), '--aliases', aliases, command, *args],
-                          cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                          errors='replace')
-    try:
-        receipt = json.loads(done.stdout)
-        if isinstance(receipt, dict):
-            return receipt
-    except ValueError:
-        pass
-    return {'status': 'unknown', 'error': f'JVM {command} produced no valid receipt (exit {done.returncode})'}
-
-
-def catalog(root, aliases, cache, key):
-    bb.census(root, aliases, argparse.Namespace(refresh=False, classpath_file=None))
+def catalog(root, aliases, cache, key, pinned):
+    bb.census(root, aliases, argparse.Namespace(refresh=False, classpath_file=None), pinned=pinned)
     data = json.loads((cache / 'census.json').read_text())
     if data['env_key'] != key or not data['bb_pinned']:
         raise RuntimeError('Babashka environment changed during parity')
@@ -70,7 +44,7 @@ def namespace_evidence(script, root, aliases, command, ns):
     except EVIDENCE_ERRORS as exc:
         babashka = {'status': 'unknown', 'error': str(exc)}
     try:
-        jvm = jvm_command(script, root, aliases, 'check', '--test-evidence', ns)
+        jvm = jvm_command(script, root, aliases, None, 'check', '--test-evidence', ns)
         if jvm.get('checks') != [ns] or jvm.get('root') != str(root):
             jvm = {'status': 'unknown', 'error': jvm.get('error') or 'JVM check selection unavailable'}
         pair = compare_receipts(jvm, babashka, ns=ns)
@@ -87,15 +61,15 @@ def run_parity(args, script, root, aliases, result):
     at = datetime.now(timezone.utc).isoformat()
     binary, version, classpath, key = environment(root, aliases)
     result['env_key'] = key
-    ready = jvm_command(script, root, aliases, 'status')
+    ready = jvm_command(script, root, aliases, None, 'status')
     if ready['status'] != 'ready':
         if not args.yes_start_jvm:
             raise RuntimeError('No ready warm JVM; rerun parity with --yes-start-jvm to permit startup')
-        ready = jvm_command(script, root, aliases, 'up')
+        ready = jvm_command(script, root, aliases, None, 'up')
         if ready['status'] != 'ready':
             raise RuntimeError(ready.get('error') or 'Could not start a warm JVM')
     cache = cache_path(root)
-    data = catalog(root, aliases, cache, key)
+    data = catalog(root, aliases, cache, key, (binary, version))
     candidates = {row['ns'] for row in data['namespaces'] if row['loads'] and row['tests'] > 0}
     names = sorted(candidates - dropped_names(cache, key))
     if not names:
@@ -112,7 +86,7 @@ def run_parity(args, script, root, aliases, result):
         result['differed'].extend(pair['differed'])
     result['unverified'].sort()
     if (result['differed'] or not result['unverified']) and (
-            data['census_key'] != catalog(root, aliases, cache, key)['census_key']):
+            data['census_key'] != catalog(root, aliases, cache, key, (binary, version))['census_key']):
         result.update(compared=0, agreed=0, differed=[], unverified=names)
         raise RuntimeError('Census sources changed during parity; rerun parity')
     if result['differed']:

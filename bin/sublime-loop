@@ -1692,7 +1692,7 @@ class ReceiptArgumentParser(argparse.ArgumentParser):
 def parse(argv):
     parser = ReceiptArgumentParser(prog='sublime-loop')
     parser.description = ('Commands include up, status, check, down, list, reap, bb-census, '
-                          'bb-check, bb-shadow, stats, replay, parity and bb-opt-in.')
+                          'bb-check, bb-note-jvm, bb-shadow, stats, replay, parity and bb-opt-in.')
     parser.add_argument('--root', default='.', help='Clojure project root (has deps.edn)')
     parser.add_argument('--yes', action='store_true', help='reap: send signals to eligible JVMs')
     parser.add_argument('--aliases', default=None,
@@ -1719,7 +1719,9 @@ def parse(argv):
     parser.add_argument('--fail-on-leak', action='store_true',
                         help='check: a test that returns while its background work is still running '
                              'fails (default: reported, verdict unchanged)')
-    parser.add_argument('--runtime', choices=('bb',), help='bb-check: select babashka explicitly')
+    parser.add_argument('--runtime', choices=('auto', 'bb'), help='bb-check: route or require babashka')
+    parser.add_argument('--fallback-file', help=argparse.SUPPRESS)
+    parser.add_argument('--receipt', help='bb-note-jvm: JVM receipt path or - for stdin')
     parser.add_argument('--test-evidence', action='store_true', help='check: include per-test parity evidence')
     parser.add_argument('--jvm-receipt', help='bb-shadow: immutable JVM wrapper receipt')
     parser.add_argument('--refresh', action='store_true', help='bb-census: probe even on a cache hit')
@@ -1806,8 +1808,12 @@ def main(argv=None):
     if args.command == 'bb-shadow':
         from sublime_shadow import compare
         return compare(args, resolve_root, default_aliases, valid_target)
-    if args.runtime is not None:
-        raise RuntimeError('--runtime requires bb-check')
+    # INTENT: LOOP-BB-SHRINK-043
+    if args.command == 'bb-note-jvm':
+        from sublime_bb import note_jvm
+        return note_jvm(args, resolve_root)
+    if args.runtime is not None or args.fallback_file is not None or args.receipt is not None:
+        raise RuntimeError('bb routing options require bb-check or bb-note-jvm')
     if args.refresh or args.classpath_file is not None:
         raise RuntimeError('--refresh and --classpath-file require bb-census')
     if args.command in ('list', 'reap') or args.yes:
