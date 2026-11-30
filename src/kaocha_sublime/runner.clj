@@ -222,6 +222,47 @@
   (Files/move (.toPath ^java.io.File from) (.toPath ^java.io.File to)
               (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING])))
 
+;; INTENT: LOOP-RUN-LIMIT-034
+(defn- stop-overrun! [receipt]
+  (try
+    (let [{:keys [session]} @lifetime
+          generation (:generation identity-data)]
+      (when (own-session? session generation)
+        (let [dir (.getParentFile ^java.io.File session)
+              temp (io/file dir (str "exit-" generation ".tmp"))]
+          (spit temp (write-json (assoc receipt :generation generation :at (str (Instant/now)))))
+          (move-state! temp (io/file dir "exit.json")))))
+    (finally (.halt (Runtime/getRuntime) 124))))
+
+(defn- with-run-limit [running run]
+  (let [minutes (:max-check-minutes @lifetime 0)]
+    (if (zero? minutes)
+      (run)
+      (let [limit-ms (.toMillis TimeUnit/MINUTES minutes)
+            started (monotonic-ms)
+            done (promise)
+            expire! (fn []
+                      (let [targets (mapv str @running)
+                            display (if (seq targets) (str/join ", " targets) "all perf namespaces")]
+                        (stop-overrun!
+                         {:status "unknown" :stage "run-limit" :cause "timeout"
+                          :reason "run-limit" :exit 2 :running targets :max_check_minutes minutes
+                          :error (str "check exceeded " minutes " minute" (when (not= 1 minutes) "s")
+                                      ": stopped; runner restarted (running: " display ")")})))
+            finish! (fn []
+                      (locking done
+                        (when-not (realized? done)
+                          (deliver done (when (>= (- (monotonic-ms) started) limit-ms) (expire!))))))
+            timer (Thread. #(when (= ::pending (deref done limit-ms ::pending)) (finish!))
+                           "kaocha-sublime-run-limit")]
+        (.setDaemon timer true)
+        (.start timer)
+        (let [result (try (run) (finally (finish!)))]
+          (or @done result))))))
+
+(defn- max-check-minutes []
+  (Long/parseLong (System/getProperty "dev.loop.max-check-minutes" "15")))
+
 (defn- idle-minutes []
   (Long/parseLong (System/getProperty "dev.loop.idle-minutes" "15")))
 
@@ -252,7 +293,7 @@
         check-lock (io/file dir "check.lock")]
     (.createNewFile check-lock)
     (reset! lifetime {:session (io/file dir "session.json") :check-lock check-lock
-                      :last-activity (monotonic-ms)})
+                      :max-check-minutes (max-check-minutes) :last-activity (monotonic-ms)})
     (doto (Thread.
            (fn []
              (while true
@@ -744,6 +785,8 @@
                                  (if (.startsWith p root) (str (.relativize root p)) %)))))
             entries))))
 
+(declare run-check!)
+
 (defn check!
   "Reload the declared dependency closure of the requested namespaces, then run
   exactly those targets through the Sublime probe. A target is a namespace
@@ -761,8 +804,11 @@
   failure of the leaking test (default: tests.edn's
   :kaocha.plugin.leak-detection/fail-on-leak, else warn)."
   ([namespaces] (check! namespaces {}))
-  ([namespaces {:keys [reload perf timings] :or {reload true} :as opts}]
-   (with-check-activity (fn []
+  ([namespaces opts]
+   (let [running (volatile! namespaces)]
+     (with-check-activity #(with-run-limit running (fn [] (run-check! namespaces opts running)))))))
+
+(defn- run-check! [namespaces {:keys [reload perf timings] :or {reload true} :as opts} running]
      (let [requested (mapv symbol namespaces)
            slowest-n (if (integer? (:slowest opts)) (:slowest opts) slowest-default)
            base {:image-identity "unknown" :mode "development-probe"}
@@ -779,7 +825,7 @@
                         :requested requested
                         :files (into {} (map (fn [[f ns]] [ns f])) filemap)})
                      (catch Throwable t {:error t}))
-           requested (or (:requested scanned) requested)
+           requested (vreset! running (or (:requested scanned) requested))
            base (cond-> base (not reload) (assoc :reloaded false))]
        (if-let [t (:error scanned)]
          ;; A scan only reads files; nothing was loaded, so the JVM stays usable.
@@ -905,11 +951,11 @@
                      (:not-loaded-namespaces receipt)
                      (assoc :not-loaded-namespaces (:not-loaded-namespaces receipt))
                      timings (assoc :test-timings (or timed []))
-                     perf (assoc :perf-selected (mapv str selected) :perf-tests (or timed []))))))))))))))
+                     perf (assoc :perf-selected (mapv str selected) :perf-tests (or timed [])))))))))))
 
 (defn -main [& _]
   (let [server (nrepl/start-server :bind "127.0.0.1" :port 0)
-        receipt (assoc identity-data :port (:port server))
+        receipt (assoc identity-data :port (:port server) :max_check_minutes (max-check-minutes))
         dir (doto (io/file ".dev-loop") .mkdirs)
         target (io/file dir "session.json")
         temp (io/file dir "session.tmp")]

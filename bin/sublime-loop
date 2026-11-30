@@ -37,6 +37,7 @@ GENERATION_PROP = '-Ddev.loop.generation='
 ROOT_PROP = '-Ddev.loop.root='
 IDLE_PROP = '-Ddev.loop.idle-minutes='
 DEFAULT_IDLE_MINUTES = 15
+DEFAULT_MAX_CHECK_MINUTES = 15
 LIBRARY_ALIAS = ':kaocha-sublime/library'
 # What kaocha-sublime.runner needs beyond the library's own deps.edn (Clojure, Kaocha).
 # Pinned here, in a fingerprinted file, so a version change forces a JVM restart.
@@ -56,13 +57,15 @@ def library_sdeps(library=LIBRARY):
 
 
 # INTENT: LOOP-SOFTREF-036
-def runner_command(root, aliases, generation, library=LIBRARY, *, idle_minutes=DEFAULT_IDLE_MINUTES):
+def runner_command(root, aliases, generation, library=LIBRARY, *, idle_minutes=DEFAULT_IDLE_MINUTES,
+                   max_check_minutes=DEFAULT_MAX_CHECK_MINUTES):
     if not 0 <= idle_minutes < 2**63:
         raise ValueError('--idle-minutes must be within the nonnegative JVM long range')
     return ['clojure', '-Sdeps', library_sdeps(library), '-J-Xms64m', '-J-Xmx512m',
             '-J-XX:SoftRefLRUPolicyMSPerMB=0',
             '-J' + GENERATION_PROP + generation, '-J' + ROOT_PROP + str(root),
-            '-J' + IDLE_PROP + str(idle_minutes), '-M' + aliases + LIBRARY_ALIAS]
+            '-J' + IDLE_PROP + str(idle_minutes), '-J-Ddev.loop.max-check-minutes=' + str(max_check_minutes),
+            '-M' + aliases + LIBRARY_ALIAS]
 
 
 def default_aliases(root):
@@ -1213,7 +1216,8 @@ def read_transport(path, request_id):
 
 
 class Loop:
-    def __init__(self, root, aliases, env, explicit_aliases=False, *, idle_minutes=DEFAULT_IDLE_MINUTES):
+    def __init__(self, root, aliases, env, explicit_aliases=False, *, idle_minutes=DEFAULT_IDLE_MINUTES,
+                 max_check_minutes=None):
         self.load = load_per_core
         self.clock = time.monotonic
         self.sleep = time.sleep
@@ -1222,6 +1226,7 @@ class Loop:
         self.explicit_aliases = explicit_aliases
         self.env = env
         self.idle_minutes = idle_minutes
+        self.max_check_minutes = max_check_minutes
         self.run = root / '.dev-loop'
         self.session_path = self.run / 'session.json'
         self.taint = self.run / 'tainted'
@@ -1332,6 +1337,15 @@ class Loop:
         session = json.loads(self.session_path.read_text())
         self.jvm_commit = session.get('jvm_commit')
         verdict = classify(session, self.root)
+        previous = self.read_previous_exit(session)
+        if previous and previous.get('reason') == 'run-limit':
+            if verdict['owned']:
+                with suppress(ProcessLookupError):
+                    self.terminate(session['pid'])
+            self.session_path.replace(self.run / 'session.exited.json')
+            self.taint.unlink(missing_ok=True)
+            self.previous_exit = previous
+            return None, None
         if verdict['state'] == 'stale':
             archive = archive_session(self.run, self.session_path, session.get('pid'))
             if verdict['owned']:
@@ -1364,12 +1378,13 @@ class Loop:
                                str(session.get('aliases')) + ' -> ' + self.aliases +
                                '); run sublime-loop down then up')
 
-    def read_previous_exit(self):
+    def read_previous_exit(self, session=None):
         with suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
             previous = json.loads((self.run / 'exit.json').read_text())
-            retired = json.loads((self.run / 'session.exited.json').read_text())
+            if session is None:
+                session = json.loads((self.run / 'session.exited.json').read_text())
             generation = previous['generation']
-            if generation == retired['generation'] == str(uuid.UUID(generation)):
+            if generation == session['generation'] == str(uuid.UUID(generation)):
                 return previous
 
     def boot(self):
@@ -1385,7 +1400,11 @@ class Loop:
         env = dict(os.environ, DEV_LOOP_GENERATION=generation)
         env.update(self.env)
         jvm_commit = runner_version()['commit']
-        command = runner_command(self.root, self.aliases, generation, idle_minutes=self.idle_minutes)
+        max_minutes = self.max_check_minutes
+        if max_minutes is None:
+            max_minutes = (self.previous_exit or {}).get('max_check_minutes', DEFAULT_MAX_CHECK_MINUTES)
+        command = runner_command(self.root, self.aliases, generation, idle_minutes=self.idle_minutes,
+                                 max_check_minutes=max_minutes)
         if self.previous_exit:
             (self.run / 'exit.json').replace(self.run / f"exit-{self.previous_exit['generation']}.json")
         owner = session_owner()
@@ -1432,7 +1451,10 @@ class Loop:
                          "Every check resets the timer; a running check is never interrupted by it. "
                          "Change with --idle-minutes N." if self.idle_minutes else
                          "has no idle timer (--idle-minutes 0).")
-                print("This warm JVM " + timer, file=sys.stderr)
+                unit = "minute" if max_minutes == 1 else "minutes"
+                run_limit = (f"A single check is stopped after {max_minutes} {unit}." if max_minutes else
+                             "A single check has no run limit (--max-check-minutes 0).")
+                print(f"This warm JVM {timer} {run_limit}", file=sys.stderr)
                 return session, stale
             exit_code = process.poll()
             if exit_code is not None or remaining <= 0:
@@ -1504,8 +1526,19 @@ class Loop:
             options = options[:-1] + ' :fail-on-leak true}'
         # INTENT: LOOP-RUN-BUDGET-016
         budget = self.run_budget or run_budget(self.load()['per_core'])
-        receipt = self.evaluate(session, '(' + RUNNER_NS + '/check! ' + json.dumps(names) + ' ' + options + ')',
-                                budget=budget)
+        # INTENT: LOOP-RUN-LIMIT-034
+        limit_s = 60 * session.get('max_check_minutes', 0)
+        if limit_s and budget['source'] != 'explicit':
+            # The nREPL client's Java socket uses an int timeout in milliseconds.
+            budget = dict(budget, seconds=max(budget['seconds'], min(limit_s + 5, 2147483)))
+        try:
+            receipt = self.evaluate(session, '(' + RUNNER_NS + '/check! ' + json.dumps(names) + ' ' + options + ')',
+                                    budget=budget)
+        except NoReceipt:
+            receipt = self.read_previous_exit(session)
+            if not receipt or receipt.get('reason') != 'run-limit':
+                raise
+            return receipt, before, before, False
         after = fingerprint(self.root)
         # A focus refusal (a named test var does not exist, or no ^:perf var) comes after
         # a complete reload and runs nothing, so it leaves a clean image: terminal, untainted.
@@ -1601,7 +1634,7 @@ class Loop:
         nested_probe = terminal and last.get('status') == 'unknown' and last.get('stage') == 'nested-probe'
         complete = not nested_probe and len(outcomes) == n
         verdict = repeat_verdict(tally, statuses) if complete else 'incomplete'
-        if nested_probe:
+        if nested_probe or last.get('stage') == 'run-limit':
             base = last
         else:
             base = next((r for r in receipts if r.get('status') != 'pass'), last)
@@ -1618,8 +1651,8 @@ class Loop:
 
 
 # INTENT: LOOP-IDLE-USAGE-029
-def idle_minutes_arg(value):
-    message = '--idle-minutes must be a whole number in the nonnegative JVM long range'
+def minutes_arg(value, option='--idle-minutes'):
+    message = f'{option} must be a whole number in the nonnegative JVM long range'
     try:
         minutes = int(value)
     except ValueError:
@@ -1646,8 +1679,10 @@ def parse(argv):
                              'when deps.edn defines it); the library alias is always appended')
     parser.add_argument('--env', action='append', default=[], metavar='KEY=VALUE',
                         help='extra runner env; {state_dir} expands to <root>/.dev-loop')
-    parser.add_argument('--idle-minutes', type=idle_minutes_arg, default=DEFAULT_IDLE_MINUTES, metavar='N',
+    parser.add_argument('--idle-minutes', type=minutes_arg, default=DEFAULT_IDLE_MINUTES, metavar='N',
                         help='up: idle timeout for a new JVM (default 15, 0 disables)')
+    parser.add_argument('--max-check-minutes', type=lambda value: minutes_arg(value, '--max-check-minutes'),
+                        metavar='N', help='up: run limit for one check (default 15, 0 disables)')
     parser.add_argument('--timeout', type=positive_timeout, default=None, metavar='SECONDS',
                         help='check: explicit run receipt wait budget')
     parser.add_argument('--repeat', default='1', metavar='N',
@@ -1720,7 +1755,8 @@ def main(argv=None):
         if not sep or not key:
             raise RuntimeError('--env expects KEY=VALUE: ' + item)
         env[key] = value.replace('{state_dir}', str(root / '.dev-loop'))
-    loop = Loop(root, aliases, env, explicit, idle_minutes=args.idle_minutes)
+    loop = Loop(root, aliases, env, explicit, idle_minutes=args.idle_minutes,
+                max_check_minutes=args.max_check_minutes)
     loop.run.mkdir(exist_ok=True)
     start = time.monotonic()
     with (loop.run / 'lock').open('a') as lock:

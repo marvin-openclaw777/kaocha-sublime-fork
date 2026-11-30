@@ -38,7 +38,7 @@ set -euo pipefail
 # INTENT: LOOP-USAGE-015
 for arg in "$@"; do
   case "$arg" in --help|-h)
-    echo "Usage: test-focus [--root DIR] [--aliases :a:b] [--timeout SECONDS] [flags] NS|NS/VAR..."
+    echo "Usage: test-focus [--root DIR] [--aliases :a:b] [--timeout SECONDS] [--max-check-minutes N] [flags] NS|NS/VAR..."
     # This header, from line 2 to the `set` line, with the comment marker stripped. POSIX
     # awk, not a one-line sed block: BSD sed (macOS) rejects `{...;}` on one line, and under
     # `set -e` that would make --help exit non-zero instead of printing the usage.
@@ -50,7 +50,7 @@ LOOP="$(cd "$(dirname "$0")" && pwd)/sublime-loop"
 flags=(); checkflags=(); names=(); perf=0; has_root=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --root|--aliases|--env)
+    --root|--aliases|--env|--max-check-minutes)
       [ $# -ge 2 ] || { echo "test-focus: $1 needs a value" >&2; exit 2; }
       [ "$1" != --root ] || has_root=1
       flags+=("$1" "$2"); shift 2 ;;
@@ -132,11 +132,19 @@ case "$status" in
     [ "$has_root" -eq 1 ] || {
       echo "test-focus: --root DIR is required without a warm JVM (current directory: $PWD)" >&2; exit 2; }
     # INTENT: LOOP-IDLE-RESET-033
+    # INTENT: LOOP-RUN-LIMIT-034
     printf '%s' "$status" | python3 -c '
 import json, sys
 from datetime import datetime, timedelta
 try:
     previous = json.load(sys.stdin)["previous_exit"]
+    if previous["reason"] == "run-limit":
+        targets = ", ".join(previous["running"]) or "all perf namespaces"
+        minutes = previous["max_check_minutes"]
+        unit = "minute" if minutes == 1 else "minutes"
+        print(f"test-focus: COLD START: the warm JVM stopped a check that exceeded "
+              f"{minutes} {unit} (running: {targets}). Booting a new one.", file=sys.stderr)
+        sys.exit(0)
     if previous["reason"] != "idle-ttl":
         sys.exit(1)
     elapsed = previous["idle_s"]
@@ -167,7 +175,16 @@ check() {
 out="$(check)" && rc=0 || rc=$?
 case "$out" in
   *'"error": "no owned test process; run sublime-loop up'*)
-    cold "warm JVM exited before the check"; up
+    if [[ "$out" == *'"reason": "run-limit"'* ]]; then
+      printf '%s' "$out" | python3 -c '
+import json, sys
+previous = json.load(sys.stdin)["previous_exit"]
+print("test-focus: COLD START: " + previous["error"], file=sys.stderr)
+' || cold "warm JVM exited before the check"
+    else
+      cold "warm JVM exited before the check"
+    fi
+    up
     out="$(check)" && rc=0 || rc=$? ;;
   *'runner or dependencies changed'*)
     cold "dependencies, runner or aliases changed"
