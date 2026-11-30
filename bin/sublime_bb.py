@@ -1,4 +1,4 @@
-"""Babashka load census on a project's tools.deps classpath."""
+"""Babashka census and focused checks on the project's tools.deps classpath."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from zipfile import BadZipFile, ZipFile
 
@@ -288,3 +289,126 @@ def main(args, resolve_root, default_aliases):
     print(json.dumps(receipt))
     print(summary, file=sys.stderr)
     return 0 if receipt['status'] == 'ok' else 2
+
+
+# INTENT: LOOP-BB-AUTHORITY-039
+def check_version(binary, pin, cache):
+    if binary is None:
+        return bb_version(binary)
+    if pin and Path(binary) == Path.home() / '.local/share/kaocha-sublime/bb' / pin / 'bb':
+        return pin
+    path = Path(binary).resolve()
+    stat = path.stat()
+    key = [str(path), stat.st_mtime_ns, stat.st_size]
+    version_file = cache / 'bb-version.json'
+    with suppress(FileNotFoundError, ValueError, TypeError):
+        saved_key, version = json.loads(version_file.read_text())
+        if saved_key == key and isinstance(version, str):
+            return version
+    version = bb_version(binary)
+    write_atomic(version_file, json.dumps([key, version]))
+    return version
+
+
+def check_command(root, cache, aliases, names):
+    pin = (root / '.bb-version').read_text().strip() if (root / '.bb-version').is_file() else None
+    binary = resolve_bb(pin)
+    version = check_version(binary, pin, cache)
+    try:
+        data = json.loads((cache / 'census.json').read_text())
+        classpath = (cache / 'classpath').read_text()
+    except FileNotFoundError as exc:
+        raise CensusError('no-census', 'Run sublime-loop bb-census for this root and aliases first') from exc
+    env_key = digest((root / 'deps.edn').read_bytes(), aliases, version, classpath, BB_SCHEMA)
+    if data['env_key'] != env_key:
+        raise CensusError('stale-census', 'Census environment changed; rerun sublime-loop bb-census')
+    rows = {row['ns']: row for row in data['namespaces']}
+    for name in names:
+        ns = name.partition('/')[0]
+        row = rows.get(ns)
+        if not row or not row['loads']:
+            reason = f"{row['cause']}: {row['detail']}" if row else 'absent from the census'
+            raise CensusError('not-a-candidate', f'{ns}: {reason}')
+    library_bb = Path(__file__).resolve().parent.parent / 'bb'
+    command = [str(Path(binary).absolute()), '--config', str(cache / 'empty-bb.edn'),
+               '--classpath', os.pathsep.join((str(library_bb), classpath)), '-m', 'kaocha-sublime-bb.runner']
+    return command, version, env_key
+
+
+def run_check(command, root, names, budget, output):
+    with tempfile.TemporaryDirectory() as directory:
+        result = Path(directory) / 'result.json'
+        process = subprocess.Popen([*command, '--result-file', str(result), *names], cwd=root,
+                                   start_new_session=True, stdin=subprocess.DEVNULL,
+                                   stdout=output, stderr=subprocess.STDOUT)
+        try:
+            process.wait(timeout=budget)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            raise CensusError('timeout', f'babashka check exceeded {budget:g} seconds') from exc
+        if process.returncode or not result.is_file():
+            raise CensusError('crash', f'babashka exited without a result (exit {process.returncode})')
+        receipt = json.loads(result.read_text())
+        if not isinstance(receipt, dict) or receipt.get('status') not in ('pass', 'fail', 'unknown'):
+            raise CensusError('crash', 'babashka wrote an invalid result')
+        return {key: receipt[key] for key in ('status', 'stage', 'error', 'counts',
+                                              'failures', 'failures-omitted') if key in receipt}
+
+
+def check(args, resolve_root, default_aliases, valid_target, render_failures):
+    started = time.monotonic()
+    for flag, supplied in (('--perf', args.perf), ('--repeat', args.repeat is not None),
+                           ('--repair-stale', args.repair_stale), ('--fail-on-leak', args.fail_on_leak),
+                           ('--env', args.env)):
+        if supplied:
+            print(f'test-focus: JVM: {flag}', file=sys.stderr)
+            return 75
+    names = [name for arg in args.names for name in arg.split(',') if name]
+    receipt = dict(schema='dev-loop.v1', root=None, status='unknown', checks=names,
+                   counts={'tests': 0, 'assertions': 0, 'pass': 0, 'fail': 0, 'error': 0, 'pending': 0},
+                   failures=[], runtime='bb', authority=False, bb_version=None, env_key=None,
+                   verification_complete=False, proof_pending=['final candidate required gates'])
+    receipt['failures-omitted'] = 0
+    decision = cache = None
+    with tempfile.TemporaryFile() as output:
+        try:
+            root = resolve_root(args.root, Path.cwd())
+            receipt['root'] = str(root)
+            state = root / '.dev-loop'
+            candidate_cache = state / 'bb'
+            if candidate_cache.is_symlink():
+                raise CensusError('cache-path', 'The bb cache must be separate from JVM receipts')
+            candidate_cache.mkdir(parents=True, exist_ok=True)
+            cache = candidate_cache
+            if args.runtime != 'bb' or args.refresh or args.classpath_file is not None:
+                raise CensusError('usage', 'bb-check requires --runtime bb and accepts no census flags')
+            if not names or not all(map(valid_target, names)):
+                raise CensusError('usage', 'bb-check requires valid namespace or namespace/var targets')
+            aliases = default_aliases(root) if args.aliases is None else args.aliases
+            command, version, env_key = check_command(root, cache, aliases, names)
+            receipt.update(bb_version=version, env_key=env_key)
+            decision = time.monotonic()
+            receipt.update(run_check(command, root, names, args.timeout or 30, output))
+        except (CensusError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            receipt.update(stage='run' if decision else 'route', cause=getattr(exc, 'cause', 'bb-check'),
+                           error=str(exc))
+        wall = time.monotonic() - started
+        receipt.update(wall_s=round(wall, 4), decision_s=round((decision or time.monotonic()) - started, 4))
+        print(f'test-focus: babashka {wall:.2f} s (not authoritative: the JVM decides merges)',
+              file=sys.stderr, flush=True)
+        if cache:
+            try:
+                receipt['path'] = str(cache / 'last-result.json')
+                write_atomic(cache / 'last-result.json', json.dumps(receipt, indent=2) + '\n')
+            except OSError as exc:
+                receipt.pop('path')
+                receipt.update(status='unknown', stage='receipt', error=str(exc))
+        print(json.dumps(receipt), flush=True)
+        output.seek(0)
+        shutil.copyfileobj(output, sys.stderr.buffer)
+        sys.stderr.write(render_failures(receipt))
+    return {'pass': 0, 'fail': 1, 'unknown': 2}[receipt['status']]

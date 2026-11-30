@@ -1,0 +1,80 @@
+(ns kaocha-sublime-bb.runner
+  (:require [cheshire.core :as json]
+            [clojure.string :as str]
+            [clojure.test :as t]))
+
+;; INTENT: LOOP-BB-AUTHORITY-039
+(defn- selection [targets]
+  (reduce (fn [groups target]
+            (let [[n v] (str/split target #"/" 2)
+                  n (symbol n)
+                  tests (filter (comp :test meta) (vals (ns-interns n)))]
+              (if v
+                (if-let [test (some #(when (= v (str (:name (meta %)))) %) tests)]
+                  (update groups n (fnil conj []) test)
+                  (reduced {:error (str "no such test var: " target)}))
+                (update groups n (fnil into []) tests))))
+          {} targets))
+
+(defn- printed [x]
+  (binding [*print-length* 20 *print-level* 5]
+    (let [text (pr-str x)] (subs text 0 (min 600 (count text))))))
+
+(defn- failure [{:keys [type message expected actual line] :as event} test-var]
+  (let [{:keys [file ns name] :as m} (meta test-var)
+        line (or line (:line m))
+        root (str (System/getProperty "user.dir") java.io.File/separator)
+        file (when file (if (str/starts-with? file root) (subs file (count root)) file))]
+    {:kind (clojure.core/name type) :test (when name (str ns "/" name))
+     :file file :line line :at (when file (str file (when line (str ":" line))))
+     :message message :context (str/join " > " (reverse t/*testing-contexts*))
+     :expr (when (contains? event :expected) (printed expected))
+     :expected (when (contains? event :expected) (printed expected))
+     :actual (when (contains? event :actual)
+               (if (instance? Throwable actual) (str actual) (printed actual)))}))
+
+(defn- run-selection [groups]
+  (let [counts (atom {:tests 0 :assertions 0 :pass 0 :fail 0 :error 0 :pending 0})
+        failures (atom [])
+        before (volatile! 0)]
+    (letfn [(report [{:keys [type var] :as event}]
+              (case type
+                :begin-test-var (do (vreset! before (:assertions @counts))
+                                    (swap! counts update :tests inc))
+                :end-test-var (when (= @before (:assertions @counts))
+                                (report {:type :fail :test-var var
+                                         :message "Test ran without assertions. Did you forget an (is ...)?"}))
+                (:pass :fail :error)
+                (do (swap! counts #(-> % (update type inc) (update :assertions inc)))
+                    (when (and (not= type :pass) (< (count @failures) 10))
+                      (swap! failures conj (failure event (or (:test-var event) (first t/*testing-vars*))))))
+                nil))]
+      (binding [t/*report-counters* (ref t/*initial-report-counters*)]
+        (with-redefs [t/report report]
+          (doseq [vars (vals groups)]
+            (try (t/test-vars (distinct vars))
+                 (catch Throwable e
+                   (report {:type :error :actual e :message "Uncaught fixture exception"})))))))
+    (let [{:keys [tests fail error]} @counts
+          failed? (or (zero? tests) (pos? (+ fail error)))]
+      (cond-> {:status (if failed? "fail" "pass") :counts @counts :failures @failures
+               :failures-omitted (- (+ fail error) (count @failures))}
+        failed? (assoc :stage "run")
+        (zero? tests) (assoc :error "No tests ran")))))
+
+(defn- check [targets]
+  (let [load-error (try
+                     (doseq [n (distinct (map #(first (str/split % #"/" 2)) targets))]
+                       (require (symbol n)))
+                     nil
+                     (catch Throwable e (str e)))]
+    (if load-error
+      {:status "unknown" :stage "load" :error load-error}
+      (let [groups (selection targets)]
+        (if-let [error (:error groups)]
+          {:status "fail" :stage "focus" :error error}
+          (run-selection groups))))))
+
+(defn -main [_ result-file & targets]
+  (let [result (binding [*out* *err*] (check targets))]
+    (spit result-file (json/generate-string result))))

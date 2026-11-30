@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test-focus -- run named test namespaces or test vars in the warm JVM for this project root.
+# test-focus -- run named test namespaces or test vars for this project root.
 #
 #   test-focus --root . my.app.core-test my.app.db-test
 #   test-focus --root . my.app.core-test/adds-two my.app.db-test     # one var, plus a whole namespace
@@ -8,7 +8,8 @@
 #   test-focus --root . --perf                                    # every ^:perf test, load printed first
 #   test-focus --root . --perf my.app.render-test --slowest 10
 #
-# Thin wrapper over sublime-loop check. When no warm JVM is up, it is tainted, or its
+# With --runtime bb, run census candidates in babashka for non-authoritative feedback.
+# By default, use sublime-loop check. When no warm JVM is up, it is tainted, or its
 # dependencies/runner/aliases changed, it says so LOUDLY on stderr ("COLD START"), starts
 # or restarts the warm JVM, and then runs the check. Every cold start is visible: one per
 # session is the cost of doing business; more than one means the inner loop is being paid
@@ -38,7 +39,7 @@ set -euo pipefail
 # INTENT: LOOP-USAGE-015
 for arg in "$@"; do
   case "$arg" in --help|-h)
-    echo "Usage: test-focus [--root DIR] [--aliases :a:b] [--timeout SECONDS] [--max-check-minutes N] [flags] NS|NS/VAR..."
+    echo "Usage: test-focus [--root DIR] [--aliases :a:b] [--runtime bb|jvm] [--timeout SECONDS] [--max-check-minutes N] [flags] NS|NS/VAR..."
     # This header, from line 2 to the `set` line, with the comment marker stripped. POSIX
     # awk, not a one-line sed block: BSD sed (macOS) rejects `{...;}` on one line, and under
     # `set -e` that would make --help exit non-zero instead of printing the usage.
@@ -47,9 +48,14 @@ for arg in "$@"; do
   esac
 done
 LOOP="$(cd "$(dirname "$0")" && pwd)/sublime-loop"
-flags=(); checkflags=(); names=(); perf=0; has_root=0
+flags=(); checkflags=(); names=(); perf=0; has_root=0; runtime=jvm
 while [ $# -gt 0 ]; do
   case "$1" in
+    --runtime)
+      case "${2-}" in
+        bb|jvm) runtime="$2"; shift 2 ;;
+        *) echo "test-focus: --runtime must be bb or jvm" >&2; exit 2 ;;
+      esac ;;
     --root|--aliases|--env|--max-check-minutes)
       [ $# -ge 2 ] || { echo "test-focus: $1 needs a value" >&2; exit 2; }
       [ "$1" != --root ] || has_root=1
@@ -67,6 +73,12 @@ while [ $# -gt 0 ]; do
     *) names+=("$1"); shift ;;
   esac
 done
+# INTENT: LOOP-BB-AUTHORITY-039
+if [ "$runtime" = bb ]; then
+  rc=0
+  "$LOOP" ${flags[@]+"${flags[@]}"} ${checkflags[@]+"${checkflags[@]}"} --runtime bb bb-check ${names[@]+"${names[@]}"} || rc=$?
+  [ "$rc" -eq 75 ] || exit "$rc"
+fi
 if [ "$has_root" -eq 0 ]; then
   # The same durable record read by sublime-loop status; never infer another root.
   [ -f "$PWD/.dev-loop/session.json" ] || {
