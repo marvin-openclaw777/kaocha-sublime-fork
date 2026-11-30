@@ -388,7 +388,7 @@ def pinned_bb(root, cache):
     install = ('bash <(curl -fsSL https://raw.githubusercontent.com/babashka/babashka/master/install)'
                ' --version {pin} --dir ~/.local/share/kaocha-sublime/bb/{pin}')
     if not re.fullmatch(r'\d+\.\d+\.\d+', pin):
-        raise CensusError('bb-pin', 'Set an exact version in .bb-version and replace <pin> below:\n'
+        raise CensusError('no-pin', 'Set an exact version in .bb-version and replace <pin> below:\n'
                           + install.format(pin='<pin>'))
     failures = []
     for binary in dict.fromkeys(filter(None, (resolve_bb(pin), shutil.which('bb')))):
@@ -401,7 +401,8 @@ def pinned_bb(root, cache):
                 return binary, version
             failures.append(f'found babashka {version}')
     detail = '; '.join(failures) or 'no bb executable found'
-    raise CensusError('bb-pin', f'.bb-version requires babashka {pin}; {detail}\n' + install.format(pin=pin))
+    raise CensusError('pin-mismatch' if failures else 'no-bb',
+                      f'.bb-version requires babashka {pin}; {detail}\n' + install.format(pin=pin))
 
 
 def checkout_classpath(root, cache, deps, aliases, version, auto):
@@ -457,7 +458,7 @@ def verified_namespaces(cache, key, version):
     return set(verified['namespaces']), dropped
 
 
-def check_command(root, cache, aliases, names, auto):
+def check_command(root, cache, aliases, names, auto=False):
     binary, version = pinned_bb(root, cache)
     deps = (root / 'deps.edn').read_bytes()
     classpath, env_key, rows = checkout_classpath(root, cache, deps, aliases, version, auto)
@@ -485,18 +486,21 @@ def check_command(root, cache, aliases, names, auto):
     return command, version, env_key
 
 
-def run_check(command, root, names, budget, output, active_file):
+def run_check(command, root, names, budget, output, *, active_file=None, new_session=True):
     with tempfile.TemporaryDirectory() as directory:
         result = Path(directory) / 'result.json'
         active = ['--active-file', str(active_file)] if active_file else []
         process = subprocess.Popen([*command, '--result-file', str(result), *active, *names], cwd=root,
-                                   start_new_session=True, stdin=subprocess.DEVNULL,
+                                   start_new_session=new_session, stdin=subprocess.DEVNULL,
                                    stdout=output, stderr=subprocess.STDOUT)
         try:
             process.wait(timeout=budget)
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
             with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+                if new_session:
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
             process.wait()
             if isinstance(exc, KeyboardInterrupt):
                 raise
@@ -515,7 +519,7 @@ def run_check(command, root, names, budget, output, active_file):
                     line = failure.get('line')
                     failure.update(file=relative, at=relative if line is None else f'{relative}:{line}')
         return {key: receipt[key] for key in ('status', 'stage', 'cause', 'error', 'counts',
-                                              'failures', 'failures-omitted') if key in receipt}
+                                              'failures', 'failures-omitted', 'tests') if key in receipt}
 
 
 def note_jvm(args, resolve_root):
@@ -539,14 +543,20 @@ def note_jvm(args, resolve_root):
     return 0
 
 
-def check(args, resolve_root, default_aliases, valid_target, render_failures):
-    started = time.monotonic()
+def jvm_only_flag(args):
     for flag, supplied in (('--perf', args.perf), ('--repeat', args.repeat is not None),
                            ('--repair-stale', args.repair_stale), ('--fail-on-leak', args.fail_on_leak),
                            ('--env', args.env)):
         if supplied:
-            print(f'test-focus: JVM: {flag}', file=sys.stderr)
-            return 75
+            return flag
+    return None
+
+
+def check(args, resolve_root, default_aliases, valid_target, render_failures):
+    started = time.monotonic()
+    if flag := jvm_only_flag(args):
+        print(f'test-focus: JVM: {flag}', file=sys.stderr)
+        return 75
     names = [name for arg in args.names for name in arg.split(',') if name]
     receipt = dict(schema='dev-loop.v1', root=None, status='unknown', checks=names,
                    counts={'tests': 0, 'assertions': 0, 'pass': 0, 'fail': 0, 'error': 0, 'pending': 0},
@@ -575,7 +585,7 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
             output = resources.enter_context(tempfile.TemporaryFile())
             receipt.update(bb_version=version, env_key=env_key)
             decision = time.monotonic()
-            receipt.update(run_check(command, root, names, args.timeout or 30, output, active_file))
+            receipt.update(run_check(command, root, names, args.timeout or 30, output, active_file=active_file))
             if auto and (receipt['status'] == 'unknown' or receipt['counts']['error']):
                 detail = next((f['actual'] for f in receipt['failures'] if f['kind'] == 'error'), None)
                 raise CensusError('run', detail or receipt.get('error') or 'babashka runtime error')

@@ -32,6 +32,11 @@
      :actual (when (contains? event :actual)
                (if (instance? Throwable actual) (str actual) (printed actual)))}))
 
+;; INTENT: LOOP-BB-SHADOW-044
+(defn- test-id [v]
+  (let [{:keys [ns name]} (meta v)]
+    (str ns "/" name)))
+
 (defn- run-selection [groups active!]
   (let [selected (into #{} cat (vals groups))
         executed (atom #{})
@@ -68,15 +73,13 @@
     (active! (str/join "\n" @runtime-errors))
     (let [{:keys [tests fail error]} @counts
           empty-targets (keep (fn [[n vars]] (when (empty? vars) (str n))) groups)
-          unexecuted (map (fn [v]
-                            (let [{:keys [ns name]} (meta v)]
-                              (str ns "/" name)))
-                          (set/difference selected @executed))
+          unexecuted (map test-id (set/difference selected @executed))
           missing (seq (take 10 (sort (concat empty-targets unexecuted))))
           status (cond (pos? (+ fail error)) "fail"
                        (or missing (zero? tests)) "unknown"
                        :else "pass")]
       (cond-> {:status status :counts @counts :failures @failures
+               :tests (vec (sort (map test-id @executed)))
                :failures-omitted (- (+ fail error) (count @failures))}
         (not= status "pass") (assoc :stage "run")
         (zero? tests) (assoc :error "No tests ran")

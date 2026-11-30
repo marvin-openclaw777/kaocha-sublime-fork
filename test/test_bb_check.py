@@ -73,6 +73,7 @@ class BbCheckTests(unittest.TestCase):
         self.native_census()
         green, stderr = self.check('green-test')
         self.assertEqual(green['counts'], dict(tests=1, assertions=1, pending=0, fail=0, error=0, **{'pass': 1}))
+        self.assertEqual(green['tests'], ['green-test/works'])
         self.assertIn('load noise', stderr)
         red, stderr = self.check('demo-test/red,demo-test/error-test', code=1)
         self.assertEqual(red['counts'], dict(tests=2, assertions=2, pending=0, fail=1, error=1, **{'pass': 0}))
