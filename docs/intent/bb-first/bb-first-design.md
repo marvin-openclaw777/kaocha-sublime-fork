@@ -1,6 +1,6 @@
 # The babashka-first loop (design)
 
-Cites: new LOOP-BB-CENSUS-038 (P1). Later pieces add LOOP-BB-PIN (rule 4, lands with P2), LOOP-BB-AUTHORITY
+Cites: new LOOP-BB-CENSUS-040 (P1). Later pieces add LOOP-BB-PIN (rule 4, lands with P2), LOOP-BB-AUTHORITY
 (rule 2, P2) and LOOP-BB-SHRINK (rule 5, P2/P4); numbers are assigned when they land.
 Order: `~/.local/state/watch-seat/orders/kao0-bb-first-loop.md`. Gene, verbatim: "go!  holy cow!!!"
 Pre-review (Fable, 2026-11-30): CHANGES, 12 findings, all folded in below; experiments on bb 1.12.209.
@@ -37,7 +37,8 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
      It gates **verified** and the **opt-in**.
    - `census_key`: `env_key` plus the sorted (path, sha256) of every `.clj`/`.cljc`/`.bb`/`.edn` file under every
      **directory** entry of the classpath, including `:local/root` directories outside R; jar entries are covered
-     by the classpath text. It gates only the census cache.
+     by the classpath text in `env_key` and by content digests in `census_key` so rebuilding a jar
+     at the same path invalidates the census cache. It gates only the census cache.
    So editing a test file reruns the census, but verified stays valid, and `auto` keeps serving bb through an
    edit-check loop.
 5. **Pin (rule 4):** a committed one-line file `<root>/.bb-version` holding an exact version (`1.13.224`).
@@ -46,7 +47,7 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
    - **Refusal:** the install line is
      `bash <(curl -fsSL https://raw.githubusercontent.com/babashka/babashka/master/install) --version <pin> --dir ~/.local/share/kaocha-sublime/bb/<pin>`.
      The builder verifies that install line on Linux.
-   - P1 only records `bb_version` and `bb_pinned`; the refusal lands in P2 (LOOP-BB-PIN).
+   - P1 only records `bb_version` and `bb_pinned` and allows a version mismatch. Refusal lands in P2 (LOOP-BB-PIN).
 6. **Lists (rule 5)** — candidates, verified and dropped:
    - **candidates** = the namespaces that loaded in the census.
    - **verified** = written only by a passing parity run (P4) for the current `env_key`. Schema:
@@ -65,13 +66,14 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
 ## P1: `sublime-loop bb-census --root R [--aliases A] [--refresh] [--classpath-file F]`
 
 - **Namespaces:** every `.clj`/`.cljc`/`.bb` file under the classpath's directory entries inside R. The ns
-  symbol comes from the `ns` form via a small regex: the first `(ns <sym>` after comments. Do not reuse
+  symbol comes from the `ns` form via a small regex: the first top-level `(ns <sym>` after comments and discarded forms. Do not reuse
   `EdnReader` on Clojure source.
 - **Load probe:** one fresh bb per namespace, run in a bounded pool (half the CPUs, at least 1), with cwd R and
   stdin `/dev/null`. Its own stdout is captured, never mixed into the receipt. Each probe gets its own process
   group, killed after 30 s (cause `timeout`). It evaluates
   `(require '<ns>) (prn {:tests (count (filter (comp :test meta) (vals (ns-interns '<ns>))))})`
-  with a unique marker, so the test count is bb's own count. The probe never runs tests. For a namespace that
+  with a unique marker, so the test count is bb's own count. Requiring a namespace executes top-level forms.
+  The probe never calls test vars. For a namespace that
   fails to load, the test count is a static `(deftest`/`(defspec` regex estimate, labelled `tests_estimated`.
 - **First cause:** the first matching rule wins, and `detail` is the matched line plus `Location`.
   1. `jvm-only-library`: the failure's `Location` file is not under R (a jar or an outside dir); the library is
@@ -90,12 +92,12 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
   - One JSON receipt on stdout (additive, `"status": "ok"`): the counts, `cached: true|false`, the cache path.
   - On stderr: `bb census (bb 1.13.224, pinned): 36/68 namespaces load (52.9%), 304/686 tests (44.3%)`, then the
     top three causes with counts.
-  - A matching `census_key` prints the cached result in under 1 s.
+  - On Anvil with a warm tools.deps cache, a matching `census_key` prints the cached Marvin census in under 1 s.
 - **Refusals (typed, exit 2):** no bb found, `clojure -Spath` failing (stderr tail included), no deps.edn.
 - `--classpath-file F` is the seam: it uses F's text instead of `clojure -Spath`, so the native test needs only bb.
 - **Not in P1:** the pin refusal, routing, verified, dropped, opt-in, stats.
 
-## Tests (first; linked from LOOP-BB-CENSUS-038)
+## Tests (first; linked from LOOP-BB-CENSUS-040)
 
 - **Unit tests:**
   - classifier rules 1–7, on error texts captured from real bb 1.13.224 (keep the captured strings in the test,
