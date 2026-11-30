@@ -428,7 +428,7 @@ def run_check(command, root, names, budget, output):
                     relative = str(Path(os.path.realpath(file)).relative_to(resolved_root))
                     line = failure.get('line')
                     failure.update(file=relative, at=relative if line is None else f'{relative}:{line}')
-        return {key: receipt[key] for key in ('status', 'stage', 'error', 'counts',
+        return {key: receipt[key] for key in ('status', 'stage', 'cause', 'error', 'counts',
                                               'failures', 'failures-omitted', 'tests') if key in receipt}
 
 
