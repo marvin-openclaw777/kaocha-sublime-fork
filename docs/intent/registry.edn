@@ -455,4 +455,10 @@
    :misreadings ["A Clojure CLI -J argument acts as an overridable default."]
    :boundaries ["Warm runner startup" "Selected alias JVM options" "JAVA_OPTS supplied at launch"]
    :tests [:test_soft_reference_default_and_overrides]
-   :rationale "Anvil ks-d22: eager soft-reference clearing reduced metaspace use and median wall time over 600 checks."}]}
+   :rationale "Anvil ks-d22: eager soft-reference clearing reduced metaspace use and median wall time over 600 checks."}
+  {:id :LOOP-BB-STATS-041 :status :active
+   :ears "When a focused check completes, the loop shall append one per-user stats line naming its runtime, route reason, duration, verdict and warm JVM state, without changing check output or exit code. When asked for stats, it shall report runtime timings and share, JVM starts and GB-minutes avoided, disagreements, JVM route reasons and whether a JVM started in the selected session."
+   :misreadings ["Every bb check avoids a JVM start." "A focus retry counts as another check." "A stats failure changes the check verdict."]
+   :boundaries ["Multiple roots and time filters" "Concurrent appends" "A failed append followed by a successful process" "Cold, warm and failed JVM checks"]
+   :tests [:test_stats_fixture :test_stats_scope :test_concurrent_append :test_logging_failure_preserves_check :test_focus_cold_start_and_retry]
+   :rationale "Measure the loop's runtime and memory savings from real checks while preserving Kaocha verdicts."}]}
