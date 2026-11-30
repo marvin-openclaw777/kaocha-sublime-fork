@@ -11,8 +11,11 @@ BIN = Path(__file__).resolve().parents[1] / 'bin'
 REQUIRED_TOOLS = ('clojure', 'clj-nrepl-eval', 'jcmd')
 
 
-@unittest.skipUnless(all(map(shutil.which, REQUIRED_TOOLS)),
-                     'requires Clojure CLI, clj-nrepl-eval, and a JDK with jcmd')
+# Boots three real JVMs, so it never runs by default: the plain Python gate stays JVM-free on a
+# developer machine. Set KAOCHA_SUBLIME_NATIVE_CLOJURE=1 (Anvil) to run it.
+@unittest.skipUnless(os.environ.get('KAOCHA_SUBLIME_NATIVE_CLOJURE') == '1'
+                     and all(map(shutil.which, REQUIRED_TOOLS)),
+                     'set KAOCHA_SUBLIME_NATIVE_CLOJURE=1; requires Clojure CLI, clj-nrepl-eval, and jcmd')
 class WarmJvmFlagsTest(unittest.TestCase):
     # INTENT-TEST: LOOP-SOFTREF-038
     def test_soft_reference_default_and_overrides(self):

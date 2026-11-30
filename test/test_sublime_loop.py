@@ -20,6 +20,22 @@ import unittest
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 
 SCRIPT = Path(__file__).resolve().parent.parent / 'bin' / 'sublime-loop'
+sys.path.insert(0, str(SCRIPT.parent))
+
+
+def setUpModule():
+    state = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(state.cleanup)
+    previous = os.environ.get('KAOCHA_SUBLIME_STATE_DIR')
+    os.environ['KAOCHA_SUBLIME_STATE_DIR'] = state.name
+
+    def restore():
+        if previous is None:
+            os.environ.pop('KAOCHA_SUBLIME_STATE_DIR', None)
+        else:
+            os.environ['KAOCHA_SUBLIME_STATE_DIR'] = previous
+
+    unittest.addModuleCleanup(restore)
 
 
 def load_cli():
@@ -1994,6 +2010,7 @@ class ApprovedLoopContractsTest(Workspace):
             path = bin_dir / name
             path.write_text((SCRIPT.parent / name).read_text())
             path.chmod(0o755)
+        shutil.copy2(SCRIPT.with_name('sublime_stats.py'), bin_dir)
         # Any attempted client/JVM call fails loudly; real scripts only see a temp root.
         for name in ('clojure', 'clj-nrepl-eval', 'java'):
             path = bin_dir / name

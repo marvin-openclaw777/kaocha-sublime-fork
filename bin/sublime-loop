@@ -31,6 +31,8 @@ import time
 import threading
 import uuid
 
+import sublime_stats
+
 LIBRARY = Path(__file__).resolve().parent.parent
 RUNNER_NS = 'kaocha-sublime.runner'
 GENERATION_PROP = '-Ddev.loop.generation='
@@ -1240,6 +1242,8 @@ class Loop:
         self.run_budget = None
         self.jvm_commit = None
         self.previous_exit = None
+        self.stats_running = self.stats_started = False
+        self.stats_env_key = None
 
     # INTENT: LOOP-RUN-BUDGET-016
     def evaluate(self, session, expression, timeout=None, margin=3, budget=None):
@@ -1344,6 +1348,8 @@ class Loop:
         session = json.loads(self.session_path.read_text())
         self.jvm_commit = session.get('jvm_commit')
         verdict = classify(session, self.root)
+        self.stats_running = verdict['owned']
+        self.stats_env_key = session.get('environment')
         previous = self.read_previous_exit(session)
         if previous and previous.get('reason') == 'run-limit':
             if verdict['owned']:
@@ -1447,7 +1453,8 @@ class Loop:
                     raise RuntimeError('unexpected generation during startup')
                 # Record what this JVM was started with first: if the attest below goes
                 # unanswered under load, the record still describes it for the next probe.
-                session['environment'] = environment_fingerprint(self.root, self.aliases)
+                self.stats_started = True
+                session['environment'] = self.stats_env_key = environment_fingerprint(self.root, self.aliases)
                 session['aliases'] = self.aliases
                 session['jvm_commit'] = jvm_commit
                 session['owner'] = owner
@@ -1737,7 +1744,7 @@ def check_options(args):
     return out
 
 
-def publish_receipt(loop, receipt, start, queue_s, *, update_latest=True):
+def publish_receipt(loop, receipt, start, queue_s, command, names, *, update_latest=True):
     receipt['runner'] = runner_version(loop.jvm_commit)
     receipt.update(schema='dev-loop.v1', root=str(loop.root), wall_s=round(time.monotonic() - start, 4),
                    queue_s=round(queue_s, 4))
@@ -1750,10 +1757,14 @@ def publish_receipt(loop, receipt, start, queue_s, *, update_latest=True):
         latest.write_text(payload)
         latest.replace(loop.run / 'last-result.json')
     print(json.dumps(receipt))
+    sublime_stats.record_receipt(loop, command, names, receipt)
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ['stats'] or (argv[:1] == ['--root'] and argv[2:3] == ['stats']):
+        index = 0 if argv[0] == 'stats' else 2
+        return sublime_stats.stats_command(argv[:index] + argv[index + 1:], resolve_root, git_toplevel)
     args = parse(argv)
     # INTENT: LOOP-BB-CENSUS-040
     if args.command == 'bb-census':
@@ -1784,6 +1795,7 @@ def main(argv=None):
                 max_check_minutes=args.max_check_minutes)
     loop.run.mkdir(exist_ok=True)
     start = time.monotonic()
+    names = [n for arg in args.names for n in arg.split(',') if n]
     with (loop.run / 'lock').open('a') as lock:
         while True:
             try:
@@ -1795,11 +1807,10 @@ def main(argv=None):
                 if waited >= LOCK_WAIT_S:
                     receipt = {'status': 'unknown', 'stage': 'lock',
                                'error': f'runner busy for {LOCK_WAIT_S} seconds; existing owner retains the lock'}
-                    publish_receipt(loop, receipt, start, waited, update_latest=False)
+                    publish_receipt(loop, receipt, start, waited, args.command, names, update_latest=False)
                     return 2
                 time.sleep(.05)
         queue_s = time.monotonic() - start
-        names = [n for arg in args.names for n in arg.split(',') if n]
         load = loop.load() if args.command == 'check' else None
         if load is not None:
             loop.run_budget = run_budget(load['per_core'], args.timeout)
@@ -1838,7 +1849,7 @@ def main(argv=None):
                 receipt['run_budget']['per_core_end'] = end_load['per_core']
             receipt.update(load_1m=load['load_1m'], cpus=load['cpus'], per_core=load['per_core'],
                            load_1m_end=end_load['load_1m'])
-        publish_receipt(loop, receipt, start, queue_s)
+        publish_receipt(loop, receipt, start, queue_s, args.command, names)
         if args.command == 'check':
             sys.stderr.write(render_check(receipt))
         if receipt['status'] in ('unknown', 'unverified'):
