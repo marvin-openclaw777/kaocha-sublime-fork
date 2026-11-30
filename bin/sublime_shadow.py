@@ -71,13 +71,16 @@ def drop(cache, names, env_key, reason):
 
 
 def outcome(receipt):
-    counts = receipt.get('counts') or {}
+    counts = receipt.get('counts')
+    if not isinstance(counts, dict):
+        counts = {}
     parts = [counts.get(key) for key in ('pass', 'fail', 'error')]
     assertions = sum(parts) if all(type(part) is int for part in parts) else counts.get('assertions')
     verdict = receipt.get('status')
     if verdict not in ('pass', 'fail') or counts.get('error'):
         verdict = 'error'
-    return dict(verdict=verdict, assertions=assertions, counts=counts, wall_s=receipt.get('wall_s'))
+    return dict(verdict=verdict, assertions=assertions, counts=counts, wall_s=receipt.get('wall_s'),
+                **{key: receipt[key] for key in ('stage', 'cause') if key in receipt})
 
 
 def has_test_evidence(receipt, result):
@@ -92,10 +95,23 @@ def membership(receipt):
         timings = receipt.get('test-timings', receipt.get('slowest'))
         count = (receipt.get('counts') or {}).get('tests')
         if isinstance(timings, list) and len(timings) == count:
-            tests = [entry.get('test') for entry in timings]
+            tests = [entry.get('test') if isinstance(entry, dict) else None for entry in timings]
     if isinstance(tests, list) and all(isinstance(test, str) for test in tests):
         return set(tests)
     return None
+
+
+def compare_receipts(jvm, bb):
+    jvm_result, bb_result = outcome(jvm), outcome(bb)
+    pair = dict(jvm=jvm_result, bb=bb_result, agree=None, skip_reason='incomplete-evidence')
+    if has_test_evidence(jvm, jvm_result) and has_test_evidence(bb, bb_result):
+        jvm_tests, bb_tests = membership(jvm), membership(bb)
+        pair.update(skip_reason=None,
+                    agree=(jvm_result['verdict'] == bb_result['verdict']
+                           and jvm_result['assertions'] == bb_result['assertions']
+                           and jvm_result['counts']['tests'] == bb_result['counts']['tests']
+                           and (jvm_tests is None or bb_tests is None or jvm_tests == bb_tests)))
+    return pair
 
 
 def compare(args, resolve_root, default_aliases, valid_target):
@@ -140,18 +156,8 @@ def compare(args, resolve_root, default_aliases, valid_target):
             return 0
         bb = dict(status='unknown', cause=reason)
     bb['wall_s'] = round(time.monotonic() - started, 4)
-    row['bb'] = outcome(bb)
-    if 'cause' in bb:
-        row['bb']['cause'] = bb['cause']
-    jvm_result, bb_result = row['jvm'], row['bb']
-    if has_test_evidence(jvm, jvm_result) and has_test_evidence(bb, bb_result):
-        jvm_tests, bb_tests = membership(jvm), membership(bb)
-        row['agree'] = (jvm_result['verdict'] == bb_result['verdict']
-                        and jvm_result['assertions'] == bb_result['assertions']
-                        and jvm_result['counts']['tests'] == bb_result['counts']['tests']
-                        and (jvm_tests is None or bb_tests is None or jvm_tests == bb_tests))
-    else:
-        row['skip_reason'] = 'incomplete-evidence'
+    row.update(compare_receipts(jvm, bb))
+    if row['agree'] is None:
         print('bb-shadow: incomplete test evidence', file=sys.stderr)
     cause = bb.get('cause')
     if row['agree'] is False or cause in ('timeout', 'crash'):

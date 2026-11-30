@@ -34,6 +34,7 @@ import uuid
 import sublime_stats
 
 LIBRARY = Path(__file__).resolve().parent.parent
+REPLAY_CHECK = os.environ.pop('KAOCHA_SUBLIME_REPLAY_CHECK', None) == '1'
 RUNNER_NS = 'kaocha-sublime.runner'
 GENERATION_PROP = '-Ddev.loop.generation='
 ROOT_PROP = '-Ddev.loop.root='
@@ -1604,8 +1605,8 @@ class Loop:
             raise RuntimeError('runner or dependencies changed; run sublime-loop down then up')
         self.require_aliases(session)
         if repeat == 1:
-            receipt, before, _, _ = self.run_once(session, names, True, perf, slowest, False, repair_stale,
-                                                  fail_on_leak)
+            receipt, before, _, _ = self.run_once(session, names, True, perf, slowest, REPLAY_CHECK,
+                                                  repair_stale, fail_on_leak)
         else:
             receipt, before = self.repeat(session, names, repeat, perf, slowest, repair_stale, fail_on_leak)
         receipt.update(source=before, generation=session['generation'],
@@ -1688,7 +1689,8 @@ class ReceiptArgumentParser(argparse.ArgumentParser):
 
 def parse(argv):
     parser = ReceiptArgumentParser(prog='sublime-loop')
-    parser.description = 'Commands include up, status, check, down, list, reap, bb-census, bb-check and bb-shadow.'
+    parser.description = ('Commands include up, status, check, down, list, reap, bb-census, '
+                          'bb-check, bb-shadow, stats and replay.')
     parser.add_argument('--root', default='.', help='Clojure project root (has deps.edn)')
     parser.add_argument('--yes', action='store_true', help='reap: send signals to eligible JVMs')
     parser.add_argument('--aliases', default=None,
@@ -1757,7 +1759,7 @@ def publish_receipt(loop, receipt, start, queue_s, command, names, *, update_lat
     receipt['wrapper_receipt'] = str(receipt_path)
     payload = json.dumps(receipt, indent=2) + '\n'
     receipt_path.write_text(payload)
-    if update_latest:
+    if update_latest and not REPLAY_CHECK:
         latest = loop.run / 'last-result.tmp'
         latest.write_text(payload)
         latest.replace(loop.run / 'last-result.json')
@@ -1770,6 +1772,12 @@ def main(argv=None):
     if argv[:1] == ['stats'] or (argv[:1] == ['--root'] and argv[2:3] == ['stats']):
         index = 0 if argv[0] == 'stats' else 2
         return sublime_stats.stats_command(argv[:index] + argv[index + 1:], resolve_root, git_toplevel)
+    # INTENT: LOOP-BB-REPLAY-045
+    if argv[:1] == ['replay'] or (argv[:1] == ['--root'] and argv[2:3] == ['replay']):
+        from sublime_replay import replay_command
+        index = 0 if argv[0] == 'replay' else 2
+        return replay_command(argv[:index] + argv[index + 1:], Path(__file__).resolve(),
+                              resolve_root, git_toplevel, default_aliases, valid_target)
     args = parse(argv)
     if args.jvm_receipt is not None and args.command != 'bb-shadow':
         raise RuntimeError('--jvm-receipt requires bb-shadow')
