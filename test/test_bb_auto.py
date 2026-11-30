@@ -126,6 +126,10 @@ esac
         self.assert_jvm(self.route('alpha/passes', 'jvm-only'), 'jvm-only: java-class')
         self.assert_jvm(self.route('alpha/passes', 'beta'), 'beta: not verified')
         self.assert_jvm(self.route('--perf'), '--perf')
+        latest = self.cache / 'last-result.json'
+        latest.mkdir()
+        self.assert_jvm(self.route('alpha/passes'), 'could not save babashka receipt')
+        latest.rmdir()
         self.jvm_receipt(['alpha/passes'], ['alpha'])
         plain = self.invoke(self.focus, '--root', '.', 'alpha/passes')
         self.assertEqual(plain.stdout, (self.root / 'jvm.json').read_text())
@@ -223,3 +227,12 @@ esac
         self.assertEqual(json.loads(result.stdout)['runtime'], 'bb')
         self.assertFalse((self.cache / 'dropped.jsonl').exists())
         self.assertNotIn(' status', (self.root / 'calls').read_text())
+
+        (self.root / 'test/empty.clj').write_text('(ns empty)')
+        self.verify('alpha', 'empty')
+        names = ['alpha/passes', 'empty']
+        self.jvm_receipt(names, ['alpha'], status='unknown', code=2)
+        result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', *names)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('No tests ran for: empty', result.stderr)
+        self.assertFalse((self.cache / 'dropped.jsonl').exists())

@@ -599,15 +599,18 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
                            error=str(exc))
         wall = time.monotonic() - started
         receipt.update(wall_s=round(wall, 4), decision_s=round((decision or time.monotonic()) - started, 4))
-        print(f'test-focus: babashka {wall:.2f} s (not authoritative: the JVM decides merges)',
-              file=sys.stderr, flush=True)
         if cache:
             try:
                 receipt['path'] = str(cache / 'last-result.json')
                 write_atomic(cache / 'last-result.json', json.dumps(receipt, indent=2) + '\n')
             except OSError as exc:
+                if auto:
+                    print(f'test-focus: JVM: could not save babashka receipt: {exc}', file=sys.stderr)
+                    return 75
                 receipt.pop('path')
                 receipt.update(status='unknown', stage='receipt', error=str(exc))
+        print(f'test-focus: babashka {wall:.2f} s (not authoritative: the JVM decides merges)',
+              file=sys.stderr, flush=True)
         print(json.dumps(receipt), flush=True)
         if output is not None:
             output.seek(0)
