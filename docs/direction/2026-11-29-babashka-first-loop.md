@@ -70,15 +70,15 @@ and hooks exist only on the JVM path.
 
 ## The pieces
 
-| Piece | What |
-|---|---|
-| Census | Per repository: which namespaces and tests load, and the first cause for each that does not |
-| Router | `test-focus --runtime auto\|bb\|jvm\|shadow`; the first line names the runtime and why |
-| Lazy JVM | No warm JVM until a check needs one |
-| Parity | Both runtimes on every listed test; any difference in membership, verdict or assertion count fails |
-| Shadow mode | The JVM answers as today; babashka runs the same check in the background and the comparison is logged. Real testing with no risk. |
-| Replay | Past real checks run through the router, to measure on a real workload |
-| Stats | Checks served by each runtime, JVM starts avoided, memory not held, disagreements |
+| Piece | What | Pull request |
+|---|---|---|
+| Census | Per repository: which namespaces and tests load, and the first cause for each that does not | merged: #19, with a fix in #24 |
+| Router | `test-focus --runtime auto\|bb\|jvm\|shadow`; the first line names the runtime and why | in review: #23 (running a check in babashka); auto routing next |
+| Lazy JVM | No warm JVM until a check needs one | not started |
+| Parity | Both runtimes on every listed test; any difference in membership, verdict or assertion count fails | not started |
+| Shadow mode | The JVM answers as today; babashka runs the same check in the background and the comparison is logged. Real testing with no risk. | built, opens after #23 |
+| Replay | Past real checks run through the router, to measure on a real workload | built, opens after #23 |
+| Stats | Checks served by each runtime, JVM starts avoided, memory not held, disagreements | merged: #22 |
 
 Already merged or landing with this: warm JVMs stop after 15 idle minutes (any use resets the timer;
 a running check is never interrupted); one check is stopped after 15 minutes; the soft-reference
