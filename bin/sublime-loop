@@ -42,6 +42,7 @@ IDLE_PROP = '-Ddev.loop.idle-minutes='
 # INTENT: LOOP-RECYCLE-METASPACE-048
 RECYCLE_PROP = '-Ddev.loop.recycle-metaspace-mib='
 DEFAULT_RECYCLE_METASPACE_MIB = 300
+RECYCLE_RETIRE_TIMEOUT_S = 10
 DEFAULT_IDLE_MINUTES = 15
 DEFAULT_MAX_CHECK_MINUTES = 15
 LIBRARY_ALIAS = ':kaocha-sublime/library'
@@ -1284,19 +1285,21 @@ class Loop:
                 json.dumps(str(response_path)) + ')) (into-array java.nio.file.CopyOption '
                 '[java.nio.file.StandardCopyOption/ATOMIC_MOVE])) '
                 '(println "DEV_LOOP_RESULT_SAVED"))')
+        timeout_error = None
         try:
             run = (lambda command, **kwargs: run_with_progress(command, budget, **kwargs)) if budget else subprocess.run
             result = run(['clj-nrepl-eval', '--port', str(session['port']),
                                      '--timeout', str(math.ceil(timeout * 1000)), code], cwd=self.root,
                                     text=True, capture_output=True, timeout=timeout + margin)
             detail = (result.stderr or result.stdout)[-1600:]
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            timeout_error = exc
             detail = 'clj-nrepl-eval timed out after ' + str(timeout + margin) + 's'
         if response_path.exists():
             return read_transport(response_path, request_id)
         error = NoReceipt('nREPL returned no terminal receipt: ' + detail, response_path, request_id)
         error.run_budget = budget
-        raise error
+        raise error from timeout_error
 
     def attest(self, session, spawned=False):
         """Ask the runner who it is. Under load a probe can time out while the runner is
@@ -1573,10 +1576,15 @@ class Loop:
             if receipt.get('recycle_due') is True:
                 # The transport reply (including every run in a repeat) arrived while we
                 # held the CLI lock. The runner may now retire before the next check.
+                # INTENT: LOOP-RECYCLE-METASPACE-048
                 try:
-                    self.evaluate(session, '(' + RUNNER_NS + '/recycle-after-check!)')
+                    self.evaluate(session, '(' + RUNNER_NS + '/recycle-after-check!)',
+                                  timeout=RECYCLE_RETIRE_TIMEOUT_S, margin=0)
                 except Exception as exc:
-                    if (self.read_previous_exit(session) or {}).get('reason') != 'recycle-metaspace':
+                    if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                        print(f'sublime-loop: metaspace retirement request timed out after '
+                              f'{RECYCLE_RETIRE_TIMEOUT_S}s', file=sys.stderr)
+                    elif (self.read_previous_exit(session) or {}).get('reason') != 'recycle-metaspace':
                         print(f'sublime-loop: could not confirm metaspace retirement: {exc}',
                               file=sys.stderr)
             return receipt

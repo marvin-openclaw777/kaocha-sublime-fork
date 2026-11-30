@@ -103,6 +103,84 @@ class Workspace(unittest.TestCase):
                               capture_output=True, text=True, check=True).stdout
 
 
+@unittest.skipUnless(os.environ.get('KAOCHA_SUBLIME_NATIVE_CLOJURE') == '1'
+                     and all(shutil.which(tool) for tool in ('clojure', 'clj-nrepl-eval')),
+                     'requires opt-in native Clojure CLI and clj-nrepl-eval')
+class NativeRecycleTest(unittest.TestCase):
+    # INTENT-TEST: LOOP-RECYCLE-METASPACE-048
+    def test_native_metaspace_recycle_lifecycle(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='ks-metaspace-'))).resolve()
+        root = directory / 'project'
+        (root / 'test').mkdir(parents=True)
+        (root / 'deps.edn').write_text('{:aliases {:test {:extra-paths ["test"]}}}')
+        (root / 'tests.edn').write_text('#kaocha/v1 {:tests [{:id :unit :test-paths ["test"]}]}')
+        (root / 'test/sample_test.clj').write_text(
+            '(ns sample-test (:require [clojure.test :refer [deftest is]]))\n'
+            '(deftest works (is (= 1 1)))\n')
+        env = dict(os.environ, KAOCHA_SUBLIME_STATE_DIR=str(directory / 'stats'))
+        run_dir = root / '.dev-loop'
+        started = []
+
+        def run(program, *args):
+            return subprocess.run([SCRIPT.with_name(program), '--root', str(root), *args],
+                                  cwd=root, env=env, capture_output=True, text=True, timeout=540)
+
+        def passing(result):
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            receipt = json.loads(result.stdout)
+            self.assertEqual('pass', receipt['status'], receipt)
+            self.assertEqual(1, receipt['counts']['assertions'], receipt)
+            return receipt
+
+        try:
+            up = run('warm-jvm', '--recycle-metaspace-mib', '1')
+            self.assertEqual(0, up.returncode, up.stdout + up.stderr)
+            old = json.loads(up.stdout)
+            started.append(old)
+            self.assertEqual('ready', old['status'], old)
+
+            start = time.monotonic()
+            result = run('test-focus', 'sample-test')
+            elapsed = time.monotonic() - start
+            first = passing(result)
+            self.assertEqual(old['generation'], first['generation'])
+            self.assertIs(first['recycle_due'], True)
+            self.assertLess(elapsed, 10, result.stderr)
+
+            deadline = time.monotonic() + 5
+            while True:
+                facts = cli.probe_process(old['pid'])
+                if not facts['exists'] or facts['zombie']:
+                    break
+                self.assertLess(time.monotonic(), deadline, facts)
+                time.sleep(.05)
+
+            previous = json.loads((run_dir / 'exit.json').read_text())
+            retired = json.loads((run_dir / 'session.exited.json').read_text())
+            self.assertEqual('recycle-metaspace', previous['reason'])
+            self.assertEqual(old['generation'], previous['generation'])
+            self.assertEqual((old['generation'], old['pid']), (retired['generation'], retired['pid']))
+            self.assertEqual(1, previous['check_count'])
+            self.assertEqual(first['metaspace_mib'], previous['metaspace_mib'])
+
+            # Let the replacement stay warm so the third check can use the same generation.
+            second = passing(run('test-focus', '--recycle-metaspace-mib', '0', 'sample-test'))
+            self.assertNotEqual(old['generation'], second['generation'])
+            self.assertEqual(previous, second['previous_exit'])
+            third = passing(run('test-focus', 'sample-test'))
+            self.assertEqual(second['generation'], third['generation'])
+            self.assertNotIn('previous_exit', third)
+        finally:
+            for name in ('session.json', 'session.exited.json'):
+                path = run_dir / name
+                if path.exists():
+                    started.append(json.loads(path.read_text()))
+            loop = cli.Loop(root, ':test', {})
+            for session in started:
+                if cli.classify(session, root, listeners=lambda _: ())['owned']:
+                    loop.terminate(session['pid'])
+
+
 class ClassifyTest(Workspace):
     def test_dead_pid_is_stale(self):
         verdict = cli.classify(record(self.root, 4242), self.root,
@@ -300,7 +378,8 @@ class RunnerLifetimeTest(Workspace):
                 self.assertEqual(signals[-1], receipt.get('recycle_due', False))
                 if signals[-1]:
                     self.assertEqual(302, receipt['metaspace_mib'])
-                    evaluate.assert_called_once_with(session, '(' + cli.RUNNER_NS + '/recycle-after-check!)')
+                    evaluate.assert_called_once_with(
+                        session, '(' + cli.RUNNER_NS + '/recycle-after-check!)', timeout=10, margin=0)
                 else:
                     evaluate.assert_not_called()
                     self.assertNotIn('metaspace_mib', receipt)
@@ -316,6 +395,28 @@ class RunnerLifetimeTest(Workspace):
                     mock.patch.object(loop, 'check', return_value=receipt), \
                     mock.patch.object(loop, 'evaluate', side_effect=error), redirect_stderr(io.StringIO()):
                 self.assertEqual(receipt, loop.command('check', ['a.core-test']))
+
+    # INTENT-TEST: LOOP-RECYCLE-METASPACE-048
+    def test_recycle_timeout_warns_once_and_keeps_receipt(self):
+        loop = cli.Loop(self.root, ':test', {})
+        session = record(self.root, 123)
+        receipt = {'status': 'pass', 'recycle_due': True}
+        for exit_recorded in (False, True):
+            with self.subTest(exit_recorded=exit_recorded):
+                if exit_recorded:
+                    (self.run_dir / 'exit.json').write_text(json.dumps(
+                        {'generation': GEN, 'reason': 'recycle-metaspace'}))
+                with mock.patch.object(loop, 'load_session', return_value=(session, None)), \
+                        mock.patch.object(loop, 'check', return_value=receipt), \
+                        mock.patch.object(cli.subprocess, 'run',
+                                          side_effect=subprocess.TimeoutExpired('eval', 10)) as client, \
+                        redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(receipt, loop.command('check', ['a.core-test']))
+                self.assertEqual(10, client.call_args.kwargs['timeout'])
+                command = client.call_args.args[0]
+                self.assertEqual('10000', command[command.index('--timeout') + 1])
+                self.assertEqual(1, len(stderr.getvalue().splitlines()))
+                self.assertIn('timed out after 10s', stderr.getvalue())
 
     # INTENT-TEST: LOOP-RECYCLE-REPLY-049
     def test_recycle_notice_updates_only_current_clean_session(self):
