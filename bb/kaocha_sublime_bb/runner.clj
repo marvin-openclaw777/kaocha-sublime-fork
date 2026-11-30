@@ -36,11 +36,15 @@
 (defn- run-selection [groups]
   (let [counts (atom {:tests 0 :assertions 0 :pass 0 :fail 0 :error 0 :pending 0})
         failures (atom [])
+        members (atom [])
         before (volatile! 0)]
     (letfn [(report [{:keys [type var] :as event}]
               (case type
                 :begin-test-var (do (vreset! before (:assertions @counts))
-                                    (swap! counts update :tests inc))
+                                    (swap! counts update :tests inc)
+                                    ;; INTENT: LOOP-BB-SHADOW-044
+                                    (let [{:keys [ns name]} (meta var)]
+                                      (swap! members conj (str ns "/" name))))
                 :end-test-var (when (= @before (:assertions @counts))
                                 (report {:type :fail :test-var var
                                          :message "Test ran without assertions. Did you forget an (is ...)?"}))
@@ -57,7 +61,7 @@
                    (report {:type :error :actual e :message "Uncaught fixture exception"})))))))
     (let [{:keys [tests fail error]} @counts
           failed? (or (zero? tests) (pos? (+ fail error)))]
-      (cond-> {:status (if failed? "fail" "pass") :counts @counts :failures @failures
+      (cond-> {:status (if failed? "fail" "pass") :counts @counts :failures @failures :tests @members
                :failures-omitted (- (+ fail error) (count @failures))}
         failed? (assoc :stage "run")
         (zero? tests) (assoc :error "No tests ran")))))

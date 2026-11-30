@@ -1,0 +1,151 @@
+"""Detached, non-authoritative comparisons of focused JVM and Babashka checks."""
+from contextlib import suppress
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+from sublime_bb import CensusError, check_command, jvm_only_flag, run_check
+from sublime_stats import append_check, jvm_row
+
+# INTENT: LOOP-BB-SHADOW-044
+HARD_LIMIT = 120
+RESULT_LIMIT = 115
+
+
+def cache_path(root):
+    cache = root / '.dev-loop/bb'
+    if cache.is_symlink():
+        raise CensusError('cache-path', 'The bb cache must be separate from JVM receipts')
+    cache.mkdir(parents=True, exist_ok=True)
+    return cache
+
+
+def supervise(command, output, budget):
+    process = subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
+                               stdout=output, stderr=subprocess.STDOUT)
+    try:
+        return process.wait(timeout=budget)
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        # Keep the group leader unreaped if it times out. Also clean up any ordinary
+        # descendants still holding the dedicated log open after an early exit.
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def launch(loop, receipt_path, argv):
+    root = Path(receipt_path).parent.parent
+    with (cache_path(root) / 'shadow.log').open('ab', buffering=0) as output:
+        os.nice(10)
+        code = supervise([loop, '--jvm-receipt', receipt_path, *argv], output, HARD_LIMIT)
+        if code is None:
+            output.write(b'bb-shadow: process group exceeded 120 seconds\n')
+        elif code:
+            output.write(f'bb-shadow: exited {code}\n'.encode())
+
+
+def dropped_names(cache, env_key):
+    dropped = set()
+    with suppress(FileNotFoundError), (cache / 'dropped.jsonl').open() as log:
+        for line in log:
+            with suppress(ValueError, TypeError, KeyError):
+                event = json.loads(line)
+                if event['env_key'] == env_key:
+                    dropped.add(event['ns'])
+    return dropped
+
+
+def drop(cache, names, env_key):
+    at = datetime.now(timezone.utc).isoformat()
+    with (cache / 'dropped.jsonl').open('ab', buffering=0) as log:
+        for ns in sorted(names):
+            log.write((json.dumps(dict(ns=ns, reason='shadow-disagree', at=at, env_key=env_key))
+                       + '\n').encode())
+
+
+def outcome(receipt):
+    counts = receipt.get('counts') or {}
+    parts = [counts.get(key) for key in ('pass', 'fail', 'error')]
+    assertions = sum(parts) if all(type(part) is int for part in parts) else counts.get('assertions')
+    verdict = receipt.get('status')
+    if verdict not in ('pass', 'fail') or counts.get('error'):
+        verdict = 'error'
+    return dict(verdict=verdict, assertions=assertions, counts=counts, wall_s=receipt.get('wall_s'))
+
+
+def membership(receipt):
+    tests = receipt.get('tests')
+    if tests is None:
+        timings = receipt.get('test-timings', receipt.get('slowest'))
+        count = (receipt.get('counts') or {}).get('tests')
+        if isinstance(timings, list) and len(timings) == count:
+            tests = [entry.get('test') for entry in timings]
+    if isinstance(tests, list) and all(isinstance(test, str) for test in tests):
+        return set(tests)
+    return None
+
+
+def compare(args, resolve_root, default_aliases, valid_target):
+    started = time.monotonic()
+    root = resolve_root(args.root, Path.cwd())
+    if not args.jvm_receipt:
+        raise CensusError('usage', 'bb-shadow requires --jvm-receipt')
+    jvm = json.loads(Path(args.jvm_receipt).read_text())
+    if jvm.get('root') != str(root) or jvm.get('authority') is False:
+        raise CensusError('jvm-receipt', 'bb-shadow requires a JVM receipt for this root')
+    names = [name for arg in args.names for name in arg.split(',') if name]
+    namespaces = {name.partition('/')[0] for name in names}
+    row = jvm_row(jvm, names, None, None, None)
+    row.update(runtime='shadow', jvm=outcome(jvm), bb=None, agree=None, skip_reason=None)
+    attempted = False
+    try:
+        if flag := jvm_only_flag(args):
+            raise CensusError('jvm-only:' + flag, flag)
+        if not names or not all(map(valid_target, names)):
+            raise CensusError('invalid-targets', 'Expected namespace or namespace/var targets')
+        cache = cache_path(root)
+        aliases = default_aliases(root) if args.aliases is None else args.aliases
+        command, version, env_key = check_command(root, cache, aliases, names, require_pin=True)
+        row.update(bb_version=version, env_key=env_key)
+        if namespaces & dropped_names(cache, env_key):
+            raise CensusError('dropped', 'Selection includes a namespace dropped in this environment')
+        attempted = True
+        remaining = RESULT_LIMIT - (time.monotonic() - started)
+        budget = min(args.timeout or RESULT_LIMIT, remaining)
+        # The launcher owns this session; direct invocations give the runner its own group.
+        bb = run_check(command, root, names, budget, sys.stdout,
+                       new_session=os.getsid(0) != os.getpid())
+    except (CensusError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        reason = getattr(exc, 'cause', 'bb-shadow')
+        print(f'bb-shadow: {reason}: {exc}', file=sys.stderr)
+        if not attempted:
+            row['skip_reason'] = reason
+            append_check(row)
+            return 0
+        bb = dict(status='unknown', cause=reason)
+    bb['wall_s'] = round(time.monotonic() - started, 4)
+    row['bb'] = outcome(bb)
+    if 'cause' in bb:
+        row['bb']['cause'] = bb['cause']
+    jvm_tests, bb_tests = membership(jvm), membership(bb)
+    row['agree'] = (all(row['jvm'][key] == row['bb'][key] for key in ('verdict', 'assertions'))
+                    and (jvm_tests is None or bb_tests is None or jvm_tests == bb_tests))
+    if not row['agree']:
+        print('bb-shadow: DISAGREE for ' + ', '.join(sorted(namespaces)), file=sys.stderr)
+        try:
+            drop(cache, namespaces, env_key)
+        except OSError as exc:
+            print(f'bb-shadow: could not record drop: {exc}', file=sys.stderr)
+    append_check(row)
+    return 0
+
+
+if __name__ == '__main__':
+    launch(sys.argv[1], sys.argv[3], sys.argv[2:])

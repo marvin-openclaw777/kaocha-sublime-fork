@@ -39,7 +39,7 @@ set -euo pipefail
 # INTENT: LOOP-USAGE-015
 for arg in "$@"; do
   case "$arg" in --help|-h)
-    echo "Usage: test-focus [--root DIR] [--aliases :a:b] [--runtime bb|jvm] [--timeout SECONDS] [--max-check-minutes N] [flags] NS|NS/VAR..."
+    echo "Usage: test-focus [--root DIR] [--aliases :a:b] [--runtime bb|jvm|shadow] [--timeout SECONDS] [--max-check-minutes N] [flags] NS|NS/VAR..."
     # This header, from line 2 to the `set` line, with the comment marker stripped. POSIX
     # awk, not a one-line sed block: BSD sed (macOS) rejects `{...;}` on one line, and under
     # `set -e` that would make --help exit non-zero instead of printing the usage.
@@ -48,13 +48,13 @@ for arg in "$@"; do
   esac
 done
 LOOP="$(cd "$(dirname "$0")" && pwd)/sublime-loop"
-flags=(); checkflags=(); names=(); perf=0; has_root=0; runtime=jvm
+flags=(); checkflags=(); names=(); perf=0; has_root=0; runtime=
 while [ $# -gt 0 ]; do
   case "$1" in
     --runtime)
       case "${2-}" in
-        bb|jvm) runtime="$2"; shift 2 ;;
-        *) echo "test-focus: --runtime must be bb or jvm" >&2; exit 2 ;;
+        bb|jvm|shadow) runtime="$2"; shift 2 ;;
+        *) echo "test-focus: --runtime must be bb, jvm or shadow" >&2; exit 2 ;;
       esac ;;
     --root|--aliases|--env|--max-check-minutes)
       [ $# -ge 2 ] || { echo "test-focus: $1 needs a value" >&2; exit 2; }
@@ -216,8 +216,9 @@ esac
 # receipt goes in on stdin (an argument can exceed the kernel's single-argument limit), any
 # shape of JSON is tolerated, and the whole pipeline is allowed to fail (`|| true`) so that
 # `set -e` cannot skip the receipt, the stderr block and the check's own exit code below.
-printf '%s' "$out" | python3 -c '
-import json, sys
+shadow_receipt="$(printf '%s' "$out" | python3 -c '
+import json, os, sys
+from pathlib import Path
 try:
     receipt = json.loads(sys.stdin.read())
 except ValueError:
@@ -227,8 +228,27 @@ runner = runner if isinstance(runner, dict) else {}
 if runner.get("drift"):
     print("test-focus: warm JVM started at %s; scripts are at %s. Run sublime-loop down then up to restart on the current code." %
           (runner.get("jvm_commit"), runner.get("commit")), file=sys.stderr)
-' || true
+# INTENT: LOOP-BB-SHADOW-044
+if isinstance(receipt, dict) and receipt.get("wrapper_receipt"):
+    mode = sys.argv[1]
+    if not mode:
+        try:
+            path = Path(receipt["root"]) / ".bb-first"
+            if path.is_file():
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as config:
+                    mode = config.read(32).strip().decode("ascii")
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    if mode == "shadow":
+        print(receipt["wrapper_receipt"])
+' "$runtime")" || true
 record_stats "$out"
 printf '%s\n' "$out"
 cat "$block" >&2
+if [ -n "$shadow_receipt" ]; then
+  python3 "${LOOP%/*}/sublime_shadow.py" "$LOOP" --jvm-receipt "$shadow_receipt" \
+    ${flags[@]+"${flags[@]}"} ${checkflags[@]+"${checkflags[@]}"} bb-shadow ${names[@]+"${names[@]}"} \
+    </dev/null >/dev/null 2>&1 &
+fi
 exit "$rc"
