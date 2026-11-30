@@ -357,10 +357,10 @@ def main(args, resolve_root, default_aliases):
 
 
 # INTENT: LOOP-BB-AUTHORITY-039
-def check_version(binary, pin, cache):
+def check_version(binary, pin, cache, *, verify_installed=False):
     if binary is None:
         return bb_version(binary)
-    if pin and Path(binary) == Path.home() / '.local/share/kaocha-sublime/bb' / pin / 'bb':
+    if not verify_installed and pin and Path(binary) == Path.home() / '.local/share/kaocha-sublime/bb' / pin / 'bb':
         return pin
     path = Path(binary).resolve()
     stat = path.stat()
@@ -375,10 +375,14 @@ def check_version(binary, pin, cache):
     return version
 
 
-def check_command(root, cache, aliases, names):
+def check_command(root, cache, aliases, names, *, require_pin=False):
     pin = (root / '.bb-version').read_text().strip() if (root / '.bb-version').is_file() else None
+    if require_pin and not pin:
+        raise CensusError('no-pin', 'Shadow requires .bb-version')
     binary = resolve_bb(pin)
-    version = check_version(binary, pin, cache)
+    version = check_version(binary, pin, cache, verify_installed=require_pin)
+    if require_pin and pin != version:
+        raise CensusError('pin-mismatch', f'.bb-version requires {pin}; found {version}')
     try:
         data = json.loads((cache / 'census.json').read_text())
         classpath = (cache / 'classpath').read_text()
@@ -400,17 +404,20 @@ def check_command(root, cache, aliases, names):
     return command, version, env_key
 
 
-def run_check(command, root, names, budget, output):
+def run_check(command, root, names, budget, output, *, new_session=True):
     with tempfile.TemporaryDirectory() as directory:
         result = Path(directory) / 'result.json'
         process = subprocess.Popen([*command, '--result-file', str(result), *names], cwd=root,
-                                   start_new_session=True, stdin=subprocess.DEVNULL,
+                                   start_new_session=new_session, stdin=subprocess.DEVNULL,
                                    stdout=output, stderr=subprocess.STDOUT)
         try:
             process.wait(timeout=budget)
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
             with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+                if new_session:
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
             process.wait()
             if isinstance(exc, KeyboardInterrupt):
                 raise
@@ -429,17 +436,23 @@ def run_check(command, root, names, budget, output):
                     line = failure.get('line')
                     failure.update(file=relative, at=relative if line is None else f'{relative}:{line}')
         return {key: receipt[key] for key in ('status', 'stage', 'cause', 'error', 'counts',
-                                              'failures', 'failures-omitted') if key in receipt}
+                                              'failures', 'failures-omitted', 'tests') if key in receipt}
 
 
-def check(args, resolve_root, default_aliases, valid_target, render_failures):
-    started = time.monotonic()
+def jvm_only_flag(args):
     for flag, supplied in (('--perf', args.perf), ('--repeat', args.repeat is not None),
                            ('--repair-stale', args.repair_stale), ('--fail-on-leak', args.fail_on_leak),
                            ('--env', args.env)):
         if supplied:
-            print(f'test-focus: JVM: {flag}', file=sys.stderr)
-            return 75
+            return flag
+    return None
+
+
+def check(args, resolve_root, default_aliases, valid_target, render_failures):
+    started = time.monotonic()
+    if flag := jvm_only_flag(args):
+        print(f'test-focus: JVM: {flag}', file=sys.stderr)
+        return 75
     names = [name for arg in args.names for name in arg.split(',') if name]
     receipt = dict(schema='dev-loop.v1', root=None, status='unknown', checks=names,
                    counts={'tests': 0, 'assertions': 0, 'pass': 0, 'fail': 0, 'error': 0, 'pending': 0},

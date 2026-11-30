@@ -220,7 +220,7 @@ P1 census → P2a runner → P2b auto → **P5 stats** (moved up: shadow writes 
 → P4 parity and opt-in → P6 pilot → P7 docs. The mayor's addition: `~/bbfirst/ORDER-shadow-replay.md`.
 Gene, verbatim: "how do we get some real testing done with it?  Or simulated testing?"
 
-## S1: shadow (sketch; full spec when P5 is in review)
+## S1: shadow (LOOP-BB-SHADOW-044)
 
 - `--runtime shadow`, or `.bb-first` holding `shadow`. The JVM check runs exactly as today, and the caller gets its
   output, exit code and timing.
@@ -235,7 +235,16 @@ Gene, verbatim: "how do we get some real testing done with it?  Or simulated tes
   membership where both report it.
   - It appends one stats line with `runtime: shadow`: both verdicts, both counts, both durations, and
     `agree: true|false`.
-  - A DISAGREE appends the namespaces to dropped and is counted loudly in `stats`.
+  - A disagreement appends one drop per selected namespace for the current environment. The shadow record links
+    to the immutable JVM wrapper receipt. Stats count the pair as one check in the share and count matching
+    comparisons as eligible. Skips leave eligibility unchanged.
+  - Complete membership can come from the JVM timing list when it names every test. Different test totals also
+    establish different membership when the full names are unavailable. Assertion comparison uses the sum of pass,
+    fail and error. Agreement requires evidence of executed tests and valid assertion counts on both sides.
+    A Babashka runner crash or timeout records a skip and drops the selected namespaces with the specific
+    reason `shadow-crash` or `shadow-timeout`. These skips are excluded from the disagreement count.
+  - The detached process group includes the Babashka runner and its ordinary descendants. The supervisor
+    gives the runner a shorter deadline so a timeout can be recorded before the 120-second group limit.
 - **Tests:**
   - golden: stdout, stderr and exit code with shadow on equal those with shadow off, using a mocked JVM;
   - a bb that sleeps or crashes does not delay test-focus's return beyond a fixed bound (e.g. 200 ms);

@@ -473,4 +473,10 @@
    :misreadings ["An explicit babashka pass can authorize a merge."]
    :boundaries ["Explicit bb selection" "JVM-only flags" "Runner failures" "Separate receipt paths"]
    :tests [:test_native_bb_receipts_and_banner :test_native_bb_focus_and_fixtures :test_native_bb_runner_failures :test_bb_jvm_routing :test_bb_candidate_and_timeout_refusals]
-   :rationale "docs/intent/bb-first/bb-first-design.md: only JVM receipts can provide merge authority."}]}
+   :rationale "docs/intent/bb-first/bb-first-design.md: only JVM receipts can provide merge authority."}
+  {:id :LOOP-BB-SHADOW-044 :status :active
+   :ears "In shadow mode the caller shall receive the JVM check's output, exit code and timing unchanged; the same check shall run afterwards in babashka in a detached, low-priority, time-limited process whose comparison of verdicts and assertion counts is appended to the stats log, and a disagreement shall drop the namespaces from the babashka list."
+   :misreadings ["A shadow comparison can provide a merge verdict." "A skipped or disagreeing comparison can count as a check Babashka could have served."]
+   :boundaries ["Explicit or project opt-in" "Unchanged stdout, stderr and exit status" "Slow or crashing Babashka" "Candidate, drop and pin checks" "JVM-only options" "Complete membership when available" "Stats count a JVM/shadow pair once"]
+   :tests [:test_shadow_preserves_jvm_output :test_shadow_does_not_wait_for_bb :test_shadow_drops_disagreements :test_shadow_skip_reasons :test_shadow_stats_count_each_check_once :test_shadow_deadline_kills_group]
+   :rationale "docs/intent/bb-first/bb-first-design.md: measure Babashka parity on real checks while the JVM continues to answer callers."}]}
