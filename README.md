@@ -18,7 +18,9 @@ flight. After an idle exit, `sublime-loop --root DIR status` shows `previous_exi
 until the next boot archives it. With an explicit root, `test-focus` reports why
 the JVM stopped when it cold-starts.
 
-See the [reload memory observations](docs/observations/2026-11-29-reload-growth-is-clojure-classcache.md).
+The warm runner sets `-XX:SoftRefLRUPolicyMSPerMB=0` so the JVM clears soft
+references in Clojure's class cache eagerly and limits metaspace growth across
+reloads, as described in the [reload memory observations](docs/observations/2026-11-29-reload-growth-is-clojure-classcache.md).
 
 Experimental plugins for **Kaocha 1.91.1392**, Clojure 1.12, Java 17+:
 atomic run receipts, conservative affected namespace selection, and an agent reporter

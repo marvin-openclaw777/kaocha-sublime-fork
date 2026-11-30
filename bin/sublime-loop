@@ -55,10 +55,12 @@ def library_sdeps(library=LIBRARY):
             json.dumps(str(library)) + '} ' + deps + '} :main-opts ["-m" "' + RUNNER_NS + '"]}}}')
 
 
+# INTENT: LOOP-SOFTREF-036
 def runner_command(root, aliases, generation, library=LIBRARY, *, idle_minutes=DEFAULT_IDLE_MINUTES):
     if not 0 <= idle_minutes < 2**63:
         raise ValueError('--idle-minutes must be within the nonnegative JVM long range')
     return ['clojure', '-Sdeps', library_sdeps(library), '-J-Xms64m', '-J-Xmx512m',
+            '-J-XX:SoftRefLRUPolicyMSPerMB=0',
             '-J' + GENERATION_PROP + generation, '-J' + ROOT_PROP + str(root),
             '-J' + IDLE_PROP + str(idle_minutes), '-M' + aliases + LIBRARY_ALIAS]
 

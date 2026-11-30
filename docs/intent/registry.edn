@@ -430,4 +430,10 @@
    :boundaries ["15 minutes by default" "Check crosses the idle deadline" "Check races retirement" "Inventory and reap while a check holds the lock"]
    :tests [:watchdog-waits-for-the-check :idle-period-restarts-at-check-entry-and-exit :retirement-refuses-the-next-check :idle-default-is-fifteen-minutes :runner-check-lock-is-visible-to-inventory :test_idle_minutes_reaches_the_runner
            :test_focus_names_idle_retirement :test_list_names_idle_time_and_remaining_minutes :test_inventory_shows_a_long_check_and_keeps_it_out_of_reap :test_runner_exits_between_status_and_check]
-   :rationale "Warm JVMs occupy memory between checks. Retire them automatically and explain the next cold start."}]}
+   :rationale "Warm JVMs occupy memory between checks. Retire them automatically and explain the next cold start."}
+  {:id :LOOP-SOFTREF-036 :status :active
+   :ears "When the loop starts a warm runner JVM, it shall pass -XX:SoftRefLRUPolicyMSPerMB=0, so soft references held by the Clojure class cache are cleared at each collection instead of accumulating across reloads."
+   :misreadings ["This fixes a leak in Kaocha. The retained classes come from Clojure's class cache." "The flag changes test verdicts. The 200 measured checks had identical verdicts."]
+   :boundaries ["Warm runner startup" "The cold test gate keeps its existing JVM options" "The Java launch parser still identifies the warm runner"]
+   :tests [:test_warm_launch_passes_soft_reference_flag_once :test_native_ps_columns_match_runner_parser]
+   :rationale "docs/observations/2026-11-29-reload-growth-is-clojure-classcache.md: sampled metaspace peak over 200 reloads fell from 1,217 MiB to 299 MiB with identical verdicts and assertion counts."}]}
