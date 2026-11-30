@@ -1,0 +1,222 @@
+"""Executable examples for the bb census contract."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+SCRIPT = Path(__file__).resolve().parent.parent / 'bin' / 'sublime-loop'
+SPEC = importlib.util.spec_from_file_location('sublime_bb', SCRIPT.with_name('sublime_bb.py'))
+bb = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(bb)
+
+
+# INTENT-TEST: LOOP-BB-CENSUS-038
+class CensusTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / 'project'
+        self.root.mkdir()
+        (self.root / 'deps.edn').write_text('{:paths ["src"] :aliases {:test {:extra-paths ["test"]}}}')
+        self.pathfile = self.base / 'classpath'
+        self.pathfile.write_text('test:src\n')
+
+    def write(self, relative, text):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def call(self, *args, classpath=True, env=None):
+        options = ['--classpath-file', self.pathfile] if classpath else []
+        return subprocess.run([SCRIPT, 'bb-census', '--root', self.root, *options, *args],
+                              env=env, cwd=self.base, text=True, capture_output=True, timeout=45)
+
+    def test_first_causes(self):
+        # Message and Location lines captured from bb 1.13.224. Project path normalized.
+        prefix = '----- Error --------------------------------------------------------------------\n'
+        examples = [
+            ('Unable to resolve symbol: definterface', 'fixture/in_jar.clj:1:21', 'jvm-only-library'),
+            ('Unable to resolve symbol: definterface', 'failure.clj:1:1', 'class-defining-form'),
+            ('defrecord/deftype currently only support protocol implementations, found: java.io.Closeable',
+             'failure.clj:1:1', 'class-defining-form'),
+            ('No matching clause: ["java.lang.Exception" #{}]', 'NO_SOURCE_PATH:1:1', 'class-defining-form'),
+            ('Unable to resolve classname: java.awt.image.BufferedImage', 'failure.clj:1:1', 'java-class'),
+            ('Could not locate next/jdbc.bb, next/jdbc.clj or next/jdbc.cljc on classpath.',
+             'failure.clj:1:1', 'missing-namespace'),
+            ('Unable to resolve symbol: unknown-macro', 'failure.clj:1:1', 'unresolved-symbol'),
+            ('boom', 'failure.clj:1:1', 'other'),
+        ]
+        for message, location, expected in examples:
+            with self.subTest(message=message, location=location):
+                err = f'{prefix}Message:  {message}\nLocation: {location}\n\n----- Context ---\n'
+                origin = lambda file: 'fixture.jar' if file == 'fixture/in_jar.clj' else None
+                cause, detail = bb.first_cause(err, origin)
+                self.assertEqual(expected, cause)
+                self.assertIn(message, detail)
+                self.assertIn(location, detail)
+                if cause == 'jvm-only-library':
+                    self.assertIn('fixture.jar', detail)
+        self.assertEqual(('timeout', 'Load exceeded 30 seconds'), bb.first_cause('', lambda _: None, True))
+
+    def test_namespace_reader(self):
+        source = '; (ns wrong)\n"literal; (ns also.wrong)"\n(ns ^:private ^{:doc "hi }"}\n real.name-test)'
+        self.assertEqual('real.name-test', bb.namespace(source))
+        self.assertIsNone(bb.namespace('; (ns commented.out)\n(+ 2 3)'))
+        self.assertEqual('example.+', bb.namespace('(ns, example.+)'))
+
+    def test_cache_keys(self):
+        args = [b'{:paths ["test"]}', ':test', '1.13.224', 'test:src', 1]
+        env_key = bb.digest(*args)
+        for i, changed in enumerate([b'{}', ':dev', '1.13.219', 'src:test', 2]):
+            self.assertNotEqual(env_key, bb.digest(*args[:i], changed, *args[i + 1:]))
+        source = self.write('src/core.clj', '(ns core)')
+        outside = self.base / 'external'
+        outside.mkdir()
+        extra = outside / 'local.bb'
+        extra.write_text('(ns local)')
+        cache = self.root / '.dev-loop/bb'
+        cache.mkdir(parents=True)
+        (cache / 'empty-bb.edn').write_text('{}')
+        paths = bb.source_paths([self.root, outside], cache)
+        census = bb.census_key(env_key, paths)
+        self.assertNotIn(cache / 'empty-bb.edn', paths)
+        self.assertEqual(census, bb.census_key(env_key, list(reversed(paths))))
+        self.assertNotEqual(census, bb.census_key('different-env', paths))
+        os.utime(source)
+        self.assertEqual(census, bb.census_key(env_key, paths))
+        for changed_path in [source, extra]:
+            changed_path.write_text('(ns changed)')
+            new_key = bb.census_key(env_key, paths)
+            self.assertNotEqual(census, new_key)
+            self.assertEqual(env_key, bb.digest(*args))
+            census = new_key
+        self.assertNotEqual(census, bb.census_key(env_key, [source]))
+
+    def test_resolve_bb(self):
+        installed = self.base / '.local/share/kaocha-sublime/bb/1.13.224/bb'
+        installed.parent.mkdir(parents=True)
+        installed.touch(mode=0o755)
+        with patch.object(bb.Path, 'home', return_value=self.base), \
+             patch.object(bb.shutil, 'which', return_value='/path/bb'):
+            self.assertEqual('/path/bb', bb.resolve_bb(None))
+            self.assertEqual(str(installed), bb.resolve_bb('1.13.224'))
+            self.assertEqual('/path/bb', bb.resolve_bb('1.13.219'))
+        self.assertEqual('1.13.224', bb.parse_version('babashka v1.13.224\n'))
+
+    def test_receipt_and_summary(self):
+        rows = [
+            dict(loads=True, tests=2, cause=None),
+            dict(loads=False, tests=3, cause='other'),
+            dict(loads=False, tests=0, cause='other'),
+            dict(loads=False, tests=0, cause='java-class'),
+            dict(loads=False, tests=0, cause='missing-namespace'),
+            dict(loads=False, tests=0, cause='unresolved-symbol'),
+        ]
+        receipt, summary = bb.report(self.root, self.pathfile, dict(
+            bb_version='1.13.224', bb_pinned=True, namespaces=rows), False)
+        self.assertEqual('dev-loop.v1', receipt['schema'])
+        self.assertEqual('ok', receipt['status'])
+        self.assertEqual(str(self.pathfile), receipt['cache_path'])
+        self.assertEqual((1, 6, 2, 5), tuple(receipt[key] for key in
+                         ('namespaces_loadable', 'namespaces_total', 'tests_loadable', 'tests_total')))
+        self.assertEqual({'other': 2, 'java-class': 1, 'missing-namespace': 1}, receipt['top_causes'])
+        self.assertEqual('bb census (bb 1.13.224, pinned): 1/6 namespaces load (16.7%), 2/5 tests (40.0%)',
+                         summary.splitlines()[0])
+
+    @unittest.skipUnless(shutil.which('bb'), 'bb is required')
+    def test_native_census(self):
+        self.write('bb.edn', 'invalid configuration')
+        self.write('.bb-version', '0.0.0\n')
+        self.write('test/fixtures/good_test.clj', '''(ns ^:private fixtures.good-test
+          (:require [clojure.test :refer [deftest]]))
+          (deftest a (throw (Exception. "tests must never run")))
+          (deftest b)
+          (comment (deftest not-interned))
+        ''')
+        self.write('src/fixtures/java.clj', '(ns fixtures.java (:import java.awt.image.BufferedImage))')
+        self.write('src/fixtures/jdbc.clj', '(ns fixtures.jdbc (:require [next.jdbc]))')
+        self.write('src/fixtures/interface.clj', '(ns fixtures.interface) (definterface Thing)')
+        self.write('src/fixtures/jar.clj', '(ns fixtures.jar (:require [fixture.in-jar]))')
+        self.write('src/fixtures/prints.clj', '(ns fixtures.prints) (print "noise")')
+        jar = self.root / 'fixture.jar'
+        with zipfile.ZipFile(jar, 'w') as archive:
+            archive.writestr('fixture/in_jar.clj', '(ns fixture.in-jar) (definterface Thing)')
+        self.pathfile.write_text(f'test:src:{jar}\n')
+        done = self.call()
+        self.assertEqual(0, done.returncode, done.stderr + done.stdout)
+        receipt = json.loads(done.stdout)
+        self.assertFalse(receipt['cached'])
+        self.assertFalse(receipt['bb_pinned'])
+        self.assertNotIn('noise', done.stdout)
+        cache = Path(receipt['cache_path'])
+        self.assertEqual(self.pathfile.read_text().rstrip('\n'), (cache.parent / 'classpath').read_text())
+        self.assertEqual('{}', (cache.parent / 'empty-bb.edn').read_text().strip())
+        by_ns = {row['ns']: row for row in json.loads(cache.read_text())['namespaces']}
+        self.assertEqual(6, len(by_ns))
+        self.assertEqual(2, by_ns['fixtures.good-test']['tests'])
+        self.assertFalse(by_ns['fixtures.good-test']['tests_estimated'])
+        self.assertEqual('test', by_ns['fixtures.good-test']['kind'])
+        self.assertEqual('source', by_ns['fixtures.prints']['kind'])
+        self.assertTrue(by_ns['fixtures.prints']['loads'])
+        for suffix, cause in [('java', 'java-class'), ('jdbc', 'missing-namespace'),
+                              ('interface', 'class-defining-form'), ('jar', 'jvm-only-library')]:
+            row = by_ns['fixtures.' + suffix]
+            self.assertFalse(row['loads'])
+            self.assertTrue(row['tests_estimated'])
+            self.assertEqual(cause, row['cause'], row)
+        self.assertIn('fixture.jar', by_ns['fixtures.jar']['detail'])
+        self.assertTrue(json.loads(self.call().stdout)['cached'])
+
+    def test_cache_hit(self):
+        # This stand-in makes the number of probe processes observable.
+        self.write('src/core.clj', '(ns core)')
+        fake = self.write('bin/bb', '''#!/bin/sh
+if [ "$1" = --version ]; then
+  echo "babashka v1.13.224"
+else
+  echo probed >> probe-log
+  expr=
+  for arg in "$@"; do expr=$arg; done
+  printf '%s 0\\n' "$(printf '%s' "$expr" | sed -n 's/.*"\\(census-[a-f0-9]*\\)".*/\\1/p')"
+fi
+''')
+        fake.chmod(0o755)
+        env = dict(os.environ, PATH=f'{fake.parent}:{os.environ["PATH"]}')
+        for flags, cached in [((), False), ((), True), (('--refresh',), False), ((), True)]:
+            done = self.call(*flags, env=env)
+            self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+            receipt = json.loads(done.stdout)
+            self.assertTrue(receipt['namespaces_loadable'])
+            self.assertEqual(cached, receipt['cached'])
+        self.assertEqual(['probed', 'probed'], (self.root / 'probe-log').read_text().splitlines())
+
+    def test_typed_refusals(self):
+        with patch.object(bb.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(bb.CensusError, 'bb'):
+                bb.bb_version(bb.resolve_bb(None))
+        with patch.object(bb.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 1, '', 'the tools.deps error')):
+            with self.assertRaisesRegex(bb.CensusError, 'the tools.deps error'):
+                bb.read_classpath(self.root, ':test', None)
+        (self.root / 'deps.edn').unlink()
+        done = self.call()
+        self.assertEqual(2, done.returncode)
+        receipt = json.loads(done.stdout)
+        self.assertEqual('no-deps-edn', receipt['cause'])
+
+    @unittest.skipUnless(os.environ.get('KAOCHA_SUBLIME_NATIVE_CLOJURE') == '1'
+                         and shutil.which('clojure') and shutil.which('bb'), 'Anvil native integration')
+    def test_native_spath(self):
+        self.write('test/core_test.clj', '(ns core-test (:require [clojure.test :refer [deftest]])) (deftest a)')
+        done = self.call(classpath=False)
+        self.assertEqual(0, done.returncode, done.stderr + done.stdout)
+        receipt = json.loads(done.stdout)
+        self.assertEqual((1, 1), (receipt['namespaces_loadable'], receipt['tests_loadable']))
