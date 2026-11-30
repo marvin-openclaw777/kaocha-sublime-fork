@@ -303,25 +303,34 @@
             (some-> (.getUsage pool) .getUsed)))
         (ManagementFactory/getMemoryPoolMXBeans)))
 
+;; INTENT: LOOP-RECYCLE-REPLY-049
+(defn- with-recycle-decision [reply count-check?]
+  (let [{:keys [recycle-metaspace-mib check-count]} @lifetime]
+    (if (pos? (or recycle-metaspace-mib 0))
+      (let [used (used-metaspace-bytes)
+            completed (if count-check? (inc check-count) check-count)
+            due (when (recycle-metaspace? used recycle-metaspace-mib)
+                  (quot used bytes-per-mib))]
+        (swap! lifetime assoc :check-count completed :recycle-due-mib due)
+        (cond-> reply due (assoc :recycle_due true :metaspace_mib due)))
+      reply)))
+
 (defn recycle-after-check!
-  "Called by the lock-owning launcher after it receives the entire check reply."
+  "Called by the lock-owning launcher after the final reply signals retirement."
   ([] (recycle-after-check! (:shutdown! @lifetime)))
   ([shutdown!]
-   (locking runner-lock
-     (let [{:keys [session check-count recycle-metaspace-mib max-check-minutes exiting?]} @lifetime
-           generation (:generation identity-data)]
-       (when (and (not exiting?) (pos? (or recycle-metaspace-mib 0))
-                  (own-session? session generation))
-         (let [used (used-metaspace-bytes)
-               completed (inc check-count)]
-           (swap! lifetime assoc :check-count completed)
-           (when (recycle-metaspace? used recycle-metaspace-mib)
-             (swap! lifetime assoc :exiting? true)
-             (retire! (.getParentFile ^java.io.File session) generation
-                      {:reason :recycle-metaspace :metaspace_mib (quot used bytes-per-mib)
-                       :check_count completed :recycle_metaspace_mib recycle-metaspace-mib
-                       :max_check_minutes (or max-check-minutes 15)}
-                      shutdown!))))))))
+   (let [generation (:generation identity-data)]
+     (when-let [[dir exit]
+                (locking runner-lock
+                  (let [{:keys [session check-count recycle-metaspace-mib max-check-minutes
+                                exiting? recycle-due-mib]} @lifetime]
+                    (when (and recycle-due-mib (not exiting?) (own-session? session generation))
+                      (swap! lifetime assoc :exiting? true)
+                      [(.getParentFile ^java.io.File session)
+                       {:reason :recycle-metaspace :metaspace_mib recycle-due-mib
+                        :check_count check-count :recycle_metaspace_mib recycle-metaspace-mib
+                        :max_check_minutes (or max-check-minutes 15)}])))]
+       (retire! dir generation exit shutdown!)))))
 
 (defn- wait-for-watchdog-sample! [] (Thread/sleep 30000))
 
@@ -858,7 +867,9 @@
   ([namespaces] (check! namespaces {}))
   ([namespaces opts]
    (let [running (volatile! namespaces)]
-     (with-check-activity #(with-run-limit running (fn [] (run-check! namespaces opts running)))))))
+     (with-check-activity
+       #(with-recycle-decision (with-run-limit running (fn [] (run-check! namespaces opts running)))
+          (:count-check opts true))))))
 
 (defn- run-check! [namespaces {:keys [reload perf timings] :or {reload true} :as opts} running]
      (let [requested (mapv symbol namespaces)

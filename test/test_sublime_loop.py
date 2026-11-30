@@ -264,31 +264,90 @@ class RunnerLifetimeTest(Workspace):
             ['up', '--recycle-metaspace-mib', str(2**63 - 1)]).recycle_metaspace_mib)
 
     # INTENT-TEST: LOOP-RECYCLE-METASPACE-048
+    # INTENT-TEST: LOOP-RECYCLE-REPLY-049
     def test_recycle_receipt_is_on_first_check_and_sampling_follows_reply(self):
         loop = cli.Loop(self.root, ':test', {})
         previous = {'reason': 'recycle-metaspace', 'metaspace_mib': 312, 'check_count': 140}
-        session = record(self.root, 123)
-        session.update(previous_exit=previous, recycle_metaspace_mib=300)
+        session = dict(record(self.root, 123), previous_exit=previous, recycle_metaspace_mib=300)
         self.write_session(session)
-        calls = []
-
-        def finish_check(*args):
-            calls.append('reply')
-            return {'status': 'pass', 'counts': {'assertions': 2}}
-
-        def sample(*args):
-            calls.append('sample')
-            self.assertEqual('(' + cli.RUNNER_NS + '/recycle-after-check!)', args[1])
-
-        def load_session():
-            return json.loads(loop.session_path.read_text()), None
-
-        with mock.patch.object(loop, 'load_session', side_effect=load_session), \
-                mock.patch.object(loop, 'check', side_effect=finish_check), \
-                mock.patch.object(loop, 'evaluate', side_effect=sample):
+        with mock.patch.object(loop, 'load_session',
+                               side_effect=lambda: (json.loads(loop.session_path.read_text()), None)), \
+                mock.patch.object(loop, 'check', side_effect=lambda *args: {'status': 'pass'}), \
+                mock.patch.object(loop, 'evaluate') as evaluate:
             self.assertEqual(previous, loop.command('check', ['a.core-test'])['previous_exit'])
             self.assertNotIn('previous_exit', loop.command('check', ['a.core-test']))
-        self.assertEqual(['reply', 'sample', 'reply', 'sample'], calls)
+        evaluate.assert_not_called()
+
+    # INTENT-TEST: LOOP-RECYCLE-REPLY-049
+    def test_recycle_requires_a_signal_from_the_final_reply(self):
+        loop = cli.Loop(self.root, ':test', {})
+        session = dict(record(self.root, 123), recycle_metaspace_mib=300,
+                       environment=cli.environment_fingerprint(self.root, ':test'))
+        for signals in [(True, False), (False, True), (False, False)]:
+            with self.subTest(signals=signals):
+                runs = [
+                    (dict(status=status, stage='probe', counts={'assertions': 2},
+                          **{'test-timings': []}, **({'recycle_due': True, 'metaspace_mib': 302}
+                                                    if signal else {})), 'same', 'same', True)
+                    for status, signal in zip(('fail', 'pass'), signals)
+                ]
+                with mock.patch.object(loop, 'load_session', return_value=(session, None)), \
+                        mock.patch.object(loop, 'run_once', side_effect=runs) as run, \
+                        mock.patch.object(loop, 'evaluate') as evaluate:
+                    receipt = loop.command('check', ['a.core-test'], {'repeat': 2})
+                self.assertEqual(2, run.call_count)
+                self.assertEqual(2, receipt['repeat']['runs'])
+                self.assertEqual(signals[-1], receipt.get('recycle_due', False))
+                if signals[-1]:
+                    self.assertEqual(302, receipt['metaspace_mib'])
+                    evaluate.assert_called_once_with(session, '(' + cli.RUNNER_NS + '/recycle-after-check!)')
+                else:
+                    evaluate.assert_not_called()
+                    self.assertNotIn('metaspace_mib', receipt)
+
+    # INTENT-TEST: LOOP-RECYCLE-REPLY-049
+    def test_recycle_transport_failure_keeps_receipt(self):
+        loop = cli.Loop(self.root, ':test', {})
+        session = dict(record(self.root, 123), recycle_metaspace_mib=300)
+        receipt = {'status': 'pass', 'counts': {'assertions': 2}, 'recycle_due': True, 'metaspace_mib': 302}
+        for error in (cli.Unverified('identity unavailable', {}), subprocess.TimeoutExpired('eval', 1)):
+            with self.subTest(error=error), \
+                    mock.patch.object(loop, 'load_session', return_value=(session, None)), \
+                    mock.patch.object(loop, 'check', return_value=receipt), \
+                    mock.patch.object(loop, 'evaluate', side_effect=error), redirect_stderr(io.StringIO()):
+                self.assertEqual(receipt, loop.command('check', ['a.core-test']))
+
+    # INTENT-TEST: LOOP-RECYCLE-REPLY-049
+    def test_recycle_notice_updates_only_current_clean_session(self):
+        loop = cli.Loop(self.root, ':test', {})
+        previous = {'reason': 'recycle-metaspace', 'metaspace_mib': 312, 'check_count': 140}
+        session = dict(record(self.root, 123), previous_exit=previous)
+        for action in ('pass', 'fail', 'taint', 'move', 'replace'):
+            with self.subTest(action=action):
+                loop.taint.unlink(missing_ok=True)
+                self.write_session(session)
+                updated = dict(session, runner_update='keep')
+                if action == 'replace':
+                    updated['generation'] = 'different-generation'
+
+                def finish_check(*args):
+                    self.write_session(updated)
+                    if action == 'taint':
+                        loop.taint.touch()
+                    if action == 'move':
+                        loop.session_path.replace(loop.run / 'session.exited.json')
+                    return {'status': 'fail' if action == 'fail' else 'pass'}
+
+                with mock.patch.object(loop, 'load_session', return_value=(session, None)), \
+                        mock.patch.object(loop, 'check', side_effect=finish_check):
+                    receipt = loop.command('check', ['a.core-test'])
+                self.assertEqual(previous, receipt['previous_exit'])
+                if action == 'move':
+                    self.assertFalse(loop.session_path.exists())
+                else:
+                    if action == 'pass':
+                        del updated['previous_exit']
+                    self.assertEqual(updated, json.loads(loop.session_path.read_text()))
 
     # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
     # INTENT-TEST: LOOP-IDLE-USAGE-029

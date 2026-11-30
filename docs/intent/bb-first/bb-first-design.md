@@ -223,6 +223,11 @@ before the JVM lifecycle commands. The first JVM-routed check uses the existing 
 usual idle timer and check limit, and can recycle at its Metaspace threshold
 after a JVM check reply (LOOP-RECYCLE-METASPACE-048).
 
+The runner samples used Metaspace inside the check and adds a recycle signal to the reply
+when the threshold is reached. For repeats the launcher uses the final run's sample and
+waits for all runs before requesting retirement. A check below the threshold requires no
+retirement request (LOOP-RECYCLE-REPLY-049).
+
 A stats session is the period of recorded checks selected by `--since`, or the entire available log by
 default. Per root, the summary shows the first recorded start with its time, selected namespaces and route
 reason, or says that no check started a JVM when every row has `jvm_started: false`. A Babashka check with

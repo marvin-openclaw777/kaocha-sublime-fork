@@ -47,9 +47,10 @@ the JVM stopped when it cold-starts.
 
 ## Metaspace recycling
 
-After a focused check's JVM reply, the warm runner measures used Metaspace. It
-retires at 300 MiB by default. A repeat finishes all its runs before the
-measurement. The next `test-focus --root DIR` reports the measured MiB and check
+The warm runner measures used Metaspace inside the focused check. At 300 MiB
+by default, the reply signals retirement. A repeat finishes all its runs, and the
+launcher uses the final run's measurement to decide whether to retire the JVM.
+The next `test-focus --root DIR` reports the measured MiB and check
 count in its COLD START message and under `previous_exit` in the JSON receipt.
 
 Use `--recycle-metaspace-mib N` with `sublime-loop up`, `warm-jvm` or the

@@ -1523,6 +1523,25 @@ class Loop:
                 group_may_be_running = True
         raise BootTimeout(log_path, seconds, start_load, end_load, group_may_be_running, session_error)
 
+    # INTENT: LOOP-RECYCLE-REPLY-049
+    def report_previous_recycle(self, session, receipt):
+        previous = session.get('previous_exit')
+        if not previous:
+            return
+        receipt['previous_exit'] = previous
+        if receipt.get('status') != 'pass' or self.taint.exists():
+            return
+        # The CLI lock also excludes watchdog retirement while updating the live record.
+        with suppress(OSError, ValueError):
+            current = json.loads(self.session_path.read_text())
+            if (isinstance(current, dict) and current.get('generation') == session['generation']
+                    and current.get('previous_exit') == previous
+                    and not self.read_previous_exit(current)):
+                del current['previous_exit']
+                tmp = self.run / 'session.json.tmp'
+                tmp.write_text(json.dumps(current))
+                tmp.replace(self.session_path)
+
     def command(self, command, names, options=None):
         if command == 'up':
             session, stale = self.boot()
@@ -1550,25 +1569,21 @@ class Loop:
             return dict(session, status='tainted' if self.taint.exists() else 'ready')
         if command == 'check':
             receipt = self.check(session, names, **(options or {}))
-            if previous := session.get('previous_exit'):
-                receipt['previous_exit'] = previous
-                if receipt.get('stage') != 'run-limit':
-                    tmp = self.run / 'session.json.tmp'
-                    tmp.write_text(json.dumps({k: v for k, v in session.items() if k != 'previous_exit'}))
-                    tmp.replace(self.session_path)
-            if session.get('recycle_metaspace_mib') and receipt.get('stage') != 'run-limit':
+            self.report_previous_recycle(session, receipt)
+            if receipt.get('recycle_due') is True:
                 # The transport reply (including every run in a repeat) arrived while we
                 # held the CLI lock. The runner may now retire before the next check.
                 try:
                     self.evaluate(session, '(' + RUNNER_NS + '/recycle-after-check!)')
-                except (OSError, ValueError, RuntimeError) as exc:
+                except Exception as exc:
                     if (self.read_previous_exit(session) or {}).get('reason') != 'recycle-metaspace':
-                        print(f'sublime-loop: could not confirm metaspace recycle decision: {exc}',
+                        print(f'sublime-loop: could not confirm metaspace retirement: {exc}',
                               file=sys.stderr)
             return receipt
         raise RuntimeError('use up, status, check or down')
 
-    def run_once(self, session, names, reload, perf, slowest, timings, repair_stale=False, fail_on_leak=False, test_evidence=False):
+    def run_once(self, session, names, reload, perf, slowest, timings, repair_stale=False,
+                 fail_on_leak=False, test_evidence=False, count_check=True):
         """One runner check!: taint while in flight, untaint on a terminal result."""
         before = fingerprint(self.root)
         self.taint.write_text('check in flight; terminal result not yet received\n')
@@ -1576,6 +1591,8 @@ class Loop:
             'true' if reload else 'false', 'true' if perf else 'false', slowest, 'true' if timings else 'false')
         if test_evidence:
             options = options[:-1] + ' :test-evidence true}'
+        if not count_check:
+            options = options[:-1] + ' :count-check false}'
         if repair_stale:
             # INTENT: LOOP-STALE-REPAIR-012
             options = options[:-1] + ' :repair-stale true}'
@@ -1671,7 +1688,7 @@ class Loop:
             # edit that landed while the previous run was in flight.
             reload = index == 0 or fingerprint(self.root) != loaded
             receipt, before, after, terminal = self.run_once(session, names, reload, perf, slowest, True,
-                                                             repair_stale, fail_on_leak)
+                                                             repair_stale, fail_on_leak, False, index == 0)
             if first is None:
                 first = before
             if reload:
@@ -1697,6 +1714,11 @@ class Loop:
         else:
             base = next((r for r in receipts if r.get('status') != 'pass'), last)
         receipt = dict(base)
+        # The verdict may come from an earlier failure. Retirement uses the final sample.
+        for key in ('recycle_due', 'metaspace_mib'):
+            receipt.pop(key, None)
+            if key in last:
+                receipt[key] = last[key]
         if complete:
             receipt['status'] = 'stale' if changed else ('pass' if verdict == 'stable-pass' else 'fail')
         receipt['repeat'] = {

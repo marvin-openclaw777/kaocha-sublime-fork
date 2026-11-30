@@ -880,6 +880,20 @@
     (is (true? (runner/recycle-metaspace? (inc threshold) 300)))
     (is (false? (runner/recycle-metaspace? Long/MAX_VALUE Long/MAX_VALUE)))))
 
+;; INTENT-TEST: LOOP-RECYCLE-REPLY-049
+(deftest metaspace-recycle-without-pool
+  (let [activity (atom {:recycle-metaspace-mib 300 :check-count 0})
+        reply {:status "pass" :counts {:assertions 1}}
+        samples (atom 0)]
+    (with-redefs-fn {#'runner/lifetime activity
+                     #'runner/run-check! (constantly reply)
+                     #'runner/used-metaspace-bytes #(do (swap! samples inc) nil)}
+      (fn []
+        (is (= reply (runner/check! ["a-test"])))
+        (is (= 1 @samples))
+        (is (= 1 (:check-count @activity)))
+        (is (nil? (#'runner/recycle-after-check! #(throw (AssertionError. "unexpected shutdown")))))))))
+
 ;; INTENT-TEST: LOOP-RECYCLE-METASPACE-048
 (deftest metaspace-retirement-publishes-exit
   (let [dir (.toFile (java.nio.file.Files/createTempDirectory
@@ -892,8 +906,15 @@
     (try
       (with-redefs-fn {#'runner/lifetime activity
                        #'runner/identity-data {:generation "ours"}
+                       #'runner/run-check! (constantly {:status "pass"})
                        #'runner/used-metaspace-bytes (constantly (* 312 1024 1024))}
         (fn []
+          (is (= {:status "pass" :recycle_due true :metaspace_mib 312}
+                 (runner/check! ["a-test"])))
+          (is (= {:status "pass" :recycle_due true :metaspace_mib 312}
+                 (runner/check! ["a-test"] {:count-check false})))
+          (is (.exists session))
+          (is (zero? @shutdowns))
           (#'runner/recycle-after-check! #(swap! shutdowns inc))
           (is (= 1 @shutdowns))
           (is (not (.exists session)))

@@ -515,4 +515,10 @@
    :misreadings ["Recycling fixes Clojure class retention." "Recycling can kill a check or repeat in flight." "Zero recycles after every check."]
    :boundaries ["Threshold equality" "Unavailable Metaspace pool" "Completed replies and repeats" "Retired generation ownership" "Explicit threshold override" "Older runners" "Additive receipts"]
    :tests [:metaspace-recycle-threshold :metaspace-retirement-publishes-exit :test_recycle_option_reaches_runner :test_recycle_option_validation :test_focus_names_metaspace_retirement :test_recycle_receipt_is_on_first_check_and_sampling_follows_reply :test_ps_shows_metaspace_recycle_setting]
-   :rationale "Bound used metaspace between checks even when a busy JVM never reaches its idle timeout."}]}
+   :rationale "Bound used metaspace between checks even when a busy JVM never reaches its idle timeout."}
+  {:id :LOOP-RECYCLE-REPLY-049 :status :active
+   :ears "When a focused JVM check completes, the runner shall decide whether to recycle within the check and signal retirement in the reply only when the threshold is reached. The launcher shall request retirement only after the final reply signals it and shall preserve the completed receipt if retirement transport fails. When a passing check on the current, untainted generation reports a previous recycle, the launcher shall clear that recycle notice from the current session."
+   :misreadings ["Below-threshold checks need a second nREPL request." "A repeat can retire between runs." "A failed receipt consumes the previous recycle notice."]
+   :boundaries ["Absent Metaspace pool" "Older replies without a recycle signal" "Failed or tainted checks" "Moved or replaced session" "Transport timeouts"]
+   :tests [:metaspace-recycle-without-pool :test_recycle_requires_a_signal_from_the_final_reply :test_recycle_transport_failure_keeps_receipt :test_recycle_notice_updates_only_current_clean_session]
+   :rationale "Keep steady-state overhead inside the JVM and preserve both the completed check and session ownership across retirement."}]}
