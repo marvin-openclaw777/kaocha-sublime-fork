@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -40,11 +41,11 @@ class BbCheckTests(unittest.TestCase):
         return subprocess.run([str(tool), *args], cwd=self.root, env=env,
                               text=True, capture_output=True, timeout=15)
 
-    def native_census(self):
+    def native_census(self, *entries):
         output = subprocess.check_output(['bb', '--version'], text=True)
         (self.root / '.bb-version').write_text(output.strip().split(' v')[1] + '\n')
         classpath = self.root / 'classpath.txt'
-        classpath.write_text(str(self.root))
+        classpath.write_text(os.pathsep.join(map(str, entries or (self.root,))))
         done = self.run_tool(BIN / 'sublime-loop', 'bb-census', '--classpath-file', str(classpath))
         self.assertEqual(done.returncode, 0, done.stderr)
 
@@ -84,6 +85,17 @@ class BbCheckTests(unittest.TestCase):
         self.assertEqual(failure['actual'], '(not (= 1 2))')
         self.assertEqual(failure['context'], 'context')
         self.assertIn('expected: (= 1 2)', stderr)
+
+        with self.subTest(root='symlink'):
+            aliases = tempfile.TemporaryDirectory()
+            self.addCleanup(aliases.cleanup)
+            alias = Path(aliases.name) / 'project'
+            alias.symlink_to(self.root, target_is_directory=True)
+            # Load through the alias while retaining a canonical entry for discovery.
+            self.native_census(alias, self.root.resolve())
+            red, _ = self.check('demo-test/red', code=1, options=('--root', str(alias)))
+            self.assertEqual(red['failures'][0]['at'], 'demo_test.clj:7')
+            self.assertEqual(red['failures'][0]['file'], 'demo_test.clj')
 
     @unittest.skipUnless(shutil.which('bb'), 'requires bb')
     def test_native_bb_focus_and_fixtures(self):

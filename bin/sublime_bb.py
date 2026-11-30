@@ -97,11 +97,7 @@ def digest(*parts):
 def environment_key(root, deps, aliases, version, classpath):
     normalized = []
     for entry in classpath.split(os.pathsep):
-        path = Path(os.path.abspath(root / entry))
-        if not path.is_relative_to(root):
-            real = Path(os.path.realpath(path))
-            if real.is_relative_to(root):
-                path = real
+        path = project_visible(root, Path(os.path.abspath(root / entry)))
         normalized.append(str(path.relative_to(root) if path.is_relative_to(root) else path))
     return digest(deps, aliases, version, os.pathsep.join(normalized), BB_SCHEMA)
 
@@ -280,6 +276,14 @@ def report(root, cache_path, data, cached, links_skipped=0):
     summary.extend(f'  {cause}: {count}' for cause, count in causes.items())
     return receipt, '\n'.join(summary)
 
+def project_visible(root, entry):
+    """An absolute classpath entry that reaches the project through a link, named under `root`."""
+    # INTENT: LOOP-BB-CENSUS-040
+    if entry.is_relative_to(root):
+        return entry
+    real = Path(os.path.realpath(entry))
+    return root / real.relative_to(root) if real.is_relative_to(root) else entry
+
 def census(root, aliases, args):
     pin = None
     with suppress(FileNotFoundError):
@@ -287,7 +291,8 @@ def census(root, aliases, args):
     binary = resolve_bb(pin)
     version = bb_version(binary)
     classpath = read_classpath(root, aliases, args.classpath_file)
-    entries = list(dict.fromkeys(root / entry for entry in classpath.split(os.pathsep) if entry))
+    entries = list(dict.fromkeys(project_visible(root, root / entry)
+                                 for entry in classpath.split(os.pathsep) if entry))
     directories, jars, errors = [], [], []
     for entry in entries:
         try:
@@ -501,6 +506,14 @@ def run_check(command, root, names, budget, output, active_file):
         receipt = json.loads(result.read_text())
         if not isinstance(receipt, dict) or receipt.get('status') not in ('pass', 'fail', 'unknown'):
             raise CensusError('crash', 'babashka wrote an invalid result')
+        resolved_root = Path(os.path.realpath(root))
+        for failure in receipt.get('failures', ()):
+            file = failure.get('file')
+            if file and os.path.isabs(file):
+                with suppress(ValueError):
+                    relative = str(Path(os.path.realpath(file)).relative_to(resolved_root))
+                    line = failure.get('line')
+                    failure.update(file=relative, at=relative if line is None else f'{relative}:{line}')
         return {key: receipt[key] for key in ('status', 'stage', 'error', 'counts',
                                               'failures', 'failures-omitted') if key in receipt}
 

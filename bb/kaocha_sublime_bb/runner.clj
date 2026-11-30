@@ -22,9 +22,7 @@
 
 (defn- failure [{:keys [type message expected actual line] :as event} test-var]
   (let [{:keys [file ns name] :as m} (meta test-var)
-        line (or line (:line m))
-        root (str (System/getProperty "user.dir") java.io.File/separator)
-        file (when file (if (str/starts-with? file root) (subs file (count root)) file))]
+        line (or line (:line m))]
     {:kind (clojure.core/name type) :test (when name (str ns "/" name))
      :file file :line line :at (when file (str file (when line (str ":" line))))
      :message message :context (str/join " > " (reverse t/*testing-contexts*))
