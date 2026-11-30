@@ -53,9 +53,9 @@ class CensusTest(unittest.TestCase):
         path.write_text(text)
         return path
 
-    def call(self, *args, classpath=True, env=None):
+    def call(self, *args, classpath=True, env=None, root=None):
         options = ['--classpath-file', self.pathfile] if classpath else []
-        return subprocess.run([SCRIPT, 'bb-census', '--root', self.root, *options, *args],
+        return subprocess.run([SCRIPT, 'bb-census', '--root', root if root is not None else self.root, *options, *args],
                               env=env, cwd=self.base, text=True, capture_output=True, timeout=45)
 
     def test_first_causes(self):
@@ -214,7 +214,7 @@ class CensusTest(unittest.TestCase):
         alias = self.base / 'alias'
         alias.symlink_to(self.root, target_is_directory=True)
         self.pathfile.write_text(str(alias / 'src'))
-        done = self.call()
+        done = self.call(root=alias)
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
         receipt = json.loads(done.stdout)
         self.assertEqual(('ok', 1), (receipt['status'], receipt['namespaces_loadable']))
@@ -267,11 +267,47 @@ class CensusTest(unittest.TestCase):
         self.assertFalse((self.root / '.dev-loop/bb/census.json').exists())
 
     @unittest.skipUnless(shutil.which('bb'), 'bb is required')
+    def test_dangling_source_links(self):
+        self.write('src/core.clj', '(ns core)')
+        directory = self.root / 'src/missing-dir'
+        file = self.root / 'src/missing_file.clj'
+        directory.symlink_to('../shared', target_is_directory=True)
+        file.symlink_to('../shared.clj')
+        expected = ['dangling-link: src/missing-dir', 'dangling-link: src/missing_file.clj']
+
+        for cached in (False, True):
+            done = self.call()
+            self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+            receipt = json.loads(done.stdout)
+            self.assertEqual(('ok', 1, 1, cached), tuple(receipt[key] for key in
+                             ('status', 'namespaces_loadable', 'namespaces_total', 'cached')))
+            self.assertEqual(expected, receipt['detail'].splitlines())
+            self.assertEqual(expected, [line.strip() for line in done.stderr.splitlines()
+                                        if line.strip().startswith('dangling-link:')])
+
+        file.unlink()
+        done = self.call()
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        receipt = json.loads(done.stdout)
+        self.assertTrue(receipt['cached'])
+        self.assertEqual(expected[0], receipt['detail'])
+
+    @unittest.skipUnless(shutil.which('bb'), 'bb is required')
+    def test_dangling_classpath_entry(self):
+        self.write('src/core.clj', '(ns core)')
+        (self.root / 'test').symlink_to('absent', target_is_directory=True)
+        done = self.call()
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        receipt = json.loads(done.stdout)
+        self.assertEqual(('ok', 1, 'dangling-link: test'),
+                         (receipt['status'], receipt['namespaces_loadable'], receipt['detail']))
+
+    @unittest.skipUnless(shutil.which('bb'), 'bb is required')
     def test_source_stat_failure(self):
         src = self.root / 'src'
         src.mkdir()
         broken = src / 'broken.clj'
-        broken.symlink_to(src / 'missing')
+        broken.symlink_to(broken.name)
         self.assert_source_unreadable(broken)
         self.assertFalse((self.root / '.dev-loop/bb/census.json').exists())
 
