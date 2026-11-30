@@ -174,6 +174,9 @@ class ReplayTest(unittest.TestCase):
         bb = self.receipt(tests=['x.ok-test/bar'])
         self.assertFalse(self.replay.comparison(jvm, bb)['agree'])
         self.assertTrue(self.replay.comparison(jvm, self.receipt())['agree'])
+        different_count = self.receipt()
+        different_count['counts']['tests'] = 2
+        self.assertFalse(self.replay.comparison(jvm, different_count)['agree'])
 
     def test_incomplete_comparisons_are_not_eligible(self):
         for jvm, bb in (
