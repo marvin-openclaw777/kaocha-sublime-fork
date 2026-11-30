@@ -1605,8 +1605,8 @@ class Loop:
             raise RuntimeError('runner or dependencies changed; run sublime-loop down then up')
         self.require_aliases(session)
         if repeat == 1:
-            receipt, before, _, _ = self.run_once(session, names, True, perf, slowest, False, repair_stale,
-                                                  fail_on_leak)
+            receipt, before, _, _ = self.run_once(session, names, True, perf, slowest, REPLAY_CHECK,
+                                                  repair_stale, fail_on_leak)
         else:
             receipt, before = self.repeat(session, names, repeat, perf, slowest, repair_stale, fail_on_leak)
         receipt.update(source=before, generation=session['generation'],

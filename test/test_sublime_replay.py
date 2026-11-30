@@ -17,7 +17,7 @@ class ReplayTest(unittest.TestCase):
         import sublime_replay
 
         self.replay = sublime_replay
-        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ, KAOCHA_SUBLIME_STATE_DIR=str(self.home / 'stats')))
         self.root = self.home / 'project'
         self.root.mkdir()
