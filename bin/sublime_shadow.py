@@ -98,8 +98,9 @@ def compare(args, resolve_root, default_aliases, valid_target):
     if not args.jvm_receipt:
         raise CensusError('usage', 'bb-shadow requires --jvm-receipt')
     jvm = json.loads(Path(args.jvm_receipt).read_text())
-    if jvm.get('root') != str(root) or jvm.get('authority') is False:
-        raise CensusError('jvm-receipt', 'bb-shadow requires a JVM receipt for this root')
+    if (jvm.get('root') != str(root) or jvm.get('authority') is False
+            or jvm.get('status') not in ('pass', 'fail', 'unknown', 'unverified')):
+        raise CensusError('jvm-receipt', 'bb-shadow requires a JVM check receipt for this root')
     names = [name for arg in args.names for name in arg.split(',') if name]
     namespaces = {name.partition('/')[0] for name in names}
     row = jvm_row(jvm, names, None, None, None)
@@ -110,6 +111,8 @@ def compare(args, resolve_root, default_aliases, valid_target):
             raise CensusError('jvm-only:' + flag, flag)
         if not names or not all(map(valid_target, names)):
             raise CensusError('invalid-targets', 'Expected namespace or namespace/var targets')
+        if isinstance(jvm.get('checks'), list) and set(jvm['checks']) != set(names):
+            raise CensusError('jvm-selection', 'The JVM receipt is for a different selection')
         cache = cache_path(root)
         aliases = default_aliases(root) if args.aliases is None else args.aliases
         command, version, env_key = check_command(root, cache, aliases, names, require_pin=True)
@@ -134,9 +137,10 @@ def compare(args, resolve_root, default_aliases, valid_target):
     row['bb'] = outcome(bb)
     if 'cause' in bb:
         row['bb']['cause'] = bb['cause']
-    jvm_tests, bb_tests = membership(jvm), membership(bb)
+    membership_evidence = [(membership(jvm), membership(bb)),
+                           (row['jvm']['counts'].get('tests'), row['bb']['counts'].get('tests'))]
     row['agree'] = (all(row['jvm'][key] == row['bb'][key] for key in ('verdict', 'assertions'))
-                    and (jvm_tests is None or bb_tests is None or jvm_tests == bb_tests))
+                    and all(a is None or b is None or a == b for a, b in membership_evidence))
     if not row['agree']:
         print('bb-shadow: DISAGREE for ' + ', '.join(sorted(namespaces)), file=sys.stderr)
         try:

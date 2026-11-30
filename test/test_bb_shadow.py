@@ -68,7 +68,9 @@ else:
     if os.environ.get('TEST_BB_CRASH'):
         sys.exit(17)
     result = Path(sys.argv[sys.argv.index('--result-file') + 1])
-    result.write_text(json.dumps({{'status': 'pass', 'counts': {COUNTS!r},
+    counts = {COUNTS!r}
+    counts.update(json.loads(os.environ.get('TEST_BB_COUNTS', '{{}}')))
+    result.write_text(json.dumps({{'status': 'pass', 'counts': counts,
                                   'tests': [os.environ.get('TEST_BB_MEMBER', '{TARGET}/works')]}}))
     print('Babashka diagnostics', file=sys.stderr)
 ''')
@@ -157,6 +159,19 @@ else:
         self.assertIn('at', drop)
         self.assertEqual(json.loads(self.receipt.read_text()), self.jvm)
         self.assertIn('Babashka diagnostics', (self.cache / 'shadow.log').read_text())
+
+        drop_path = self.cache / 'dropped.jsonl'
+        del self.env['TEST_BB_MEMBER']
+        self.jvm.pop('slowest')
+        self.write_receipt()
+        for index, counts in enumerate(({'tests': 2}, {'pass': 1, 'assertions': 1}), 2):
+            with self.subTest(counts=counts):
+                drop_path.unlink(missing_ok=True)
+                self.env['TEST_BB_COUNTS'] = json.dumps(counts)
+                done = self.focus('--runtime', 'shadow')
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIs(self.shadow_rows(index)[-1]['agree'], False)
+                self.assertEqual(json.loads(drop_path.read_text())['ns'], TARGET)
 
     def test_shadow_skip_reasons(self):
         cases = [
