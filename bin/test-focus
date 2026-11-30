@@ -216,7 +216,7 @@ esac
 # receipt goes in on stdin (an argument can exceed the kernel's single-argument limit), any
 # shape of JSON is tolerated, and the whole pipeline is allowed to fail (`|| true`) so that
 # `set -e` cannot skip the receipt, the stderr block and the check's own exit code below.
-shadow_receipt="$(printf '%s' "$out" | python3 -c '
+shadow_job="$(printf '%s' "$out" | python3 -c '
 import json, os, sys
 from pathlib import Path
 try:
@@ -240,14 +240,14 @@ if isinstance(receipt, dict) and receipt.get("wrapper_receipt"):
                     mode = config.read(32).strip().decode("ascii")
         except (OSError, ValueError, KeyError, TypeError):
             pass
-    if mode == "shadow":
-        print(receipt["wrapper_receipt"])
+    if mode == "shadow" and isinstance(receipt.get("root"), str):
+        print(json.dumps([receipt["root"], receipt["wrapper_receipt"]]))
 ' "$runtime")" || true
 record_stats "$out"
 printf '%s\n' "$out"
 cat "$block" >&2
-if [ -n "$shadow_receipt" ]; then
-  python3 "${LOOP%/*}/sublime_shadow.py" "$LOOP" --jvm-receipt "$shadow_receipt" \
+if [ -n "$shadow_job" ]; then
+  python3 "${LOOP%/*}/sublime_shadow.py" "$LOOP" "$shadow_job" \
     ${flags[@]+"${flags[@]}"} ${checkflags[@]+"${checkflags[@]}"} bb-shadow ${names[@]+"${names[@]}"} \
     </dev/null >/dev/null 2>&1 &
 fi

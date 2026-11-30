@@ -240,7 +240,9 @@ Gene, verbatim: "how do we get some real testing done with it?  Or simulated tes
     comparisons as eligible. Skips leave eligibility unchanged.
   - Complete membership can come from the JVM timing list when it names every test. Different test totals also
     establish different membership when the full names are unavailable. Assertion comparison uses the sum of pass,
-    fail and error. A missing count is recorded as unknown.
+    fail and error. Agreement requires evidence of executed tests and valid assertion counts on both sides.
+    A Babashka runner crash or timeout records a skip and drops the selected namespaces with the specific
+    reason `shadow-crash` or `shadow-timeout`. These skips are excluded from the disagreement count.
   - The detached process group includes the Babashka runner and its ordinary descendants. The supervisor
     gives the runner a shorter deadline so a timeout can be recorded before the 120-second group limit.
 - **Tests:**

@@ -120,7 +120,15 @@ else:
                 off = self.focus('--runtime', 'jvm')
                 on = self.focus('--runtime', 'shadow')
                 self.assertEqual((code, off.stdout, off.stderr), (on.returncode, on.stdout, on.stderr))
-                self.shadow_rows(code + 1)
+                row = self.shadow_rows(code + 1)[-1]
+                (self.cache / 'dropped.jsonl').unlink(missing_ok=True)
+                if status == 'unknown':
+                    self.assertIsNone(row['agree'])
+                    self.assertEqual(row['skip_reason'], 'incomplete-evidence')
+        implicit = self.focus()
+        explicit = self.focus('--runtime', 'jvm')
+        self.assertEqual((implicit.returncode, implicit.stdout, implicit.stderr),
+                         (explicit.returncode, explicit.stdout, explicit.stderr))
         (self.root / '.bb-first').write_text('shadow\n')
         alias = self.root / 'root-alias'
         alias.symlink_to(self.root, target_is_directory=True)
@@ -129,12 +137,20 @@ else:
         self.assertEqual((off.returncode, off.stdout, off.stderr), (on.returncode, on.stdout, on.stderr))
         self.shadow_rows(4)
 
+        archive = self.root / 'custom' / 'receipts'
+        archive.mkdir(parents=True)
+        self.receipt = archive / 'result-mock.json'
+        self.jvm['wrapper_receipt'] = self.env['TEST_JVM_RECEIPT'] = str(self.receipt)
+        self.write_receipt()
+        self.assertEqual(self.focus('--runtime', 'shadow').returncode, 2)
+        self.assertEqual(self.shadow_rows(5)[-1]['skip_reason'], 'incomplete-evidence')
+        self.assertFalse((archive.parent / '.dev-loop').exists())
+
     def test_shadow_does_not_wait_for_bb(self):
+        drop_path = self.cache / 'dropped.jsonl'
         for index, behavior in enumerate(('TEST_BB_SLEEP', 'TEST_BB_CRASH'), 1):
             with self.subTest(behavior=behavior):
-                dropped = self.cache / 'dropped.jsonl'
-                if dropped.exists():
-                    dropped.unlink()
+                drop_path.unlink(missing_ok=True)
                 env = dict(self.env, **{behavior: '1'})
                 with subprocess.Popen([self.bin / 'test-focus', '--root', self.root,
                                        '--runtime', 'shadow', '--timeout', '0.8', TARGET],
@@ -144,8 +160,23 @@ else:
                     self.assertEqual(process.communicate(timeout=0.2), ('', 'JVM diagnostics\n'))
                     self.assertEqual(process.returncode, 0)
                 row = self.shadow_rows(index)[-1]
-                self.assertFalse(row['agree'])
+                self.assertIsNone(row['agree'])
                 self.assertEqual(row['bb']['verdict'], 'error')
+                self.assertEqual(row['skip_reason'], 'incomplete-evidence')
+                reason = 'shadow-timeout' if index == 1 else 'shadow-crash'
+                self.assertEqual(json.loads(drop_path.read_text())['reason'], reason)
+
+        drop_path.unlink(missing_ok=True)
+        self.jvm.update(status='unknown', counts=None)
+        self.write_receipt()
+        self.env['TEST_BB_CRASH'] = '1'
+        done = self.focus('--runtime', 'shadow')
+        self.assertEqual(done.returncode, 2)
+        row = self.shadow_rows(3)[-1]
+        self.assertEqual((row['jvm']['verdict'], row['bb']['cause']), ('error', 'crash'))
+        self.assertIsNone(row['agree'])
+        self.assertEqual(row['skip_reason'], 'incomplete-evidence')
+        self.assertEqual(json.loads(drop_path.read_text())['reason'], 'shadow-crash')
 
     def test_shadow_drops_disagreements(self):
         self.env['TEST_BB_MEMBER'] = TARGET + '/different'
@@ -177,7 +208,8 @@ else:
 
     def test_shadow_skip_reasons(self):
         cases = [
-            ('jvm-only:--repeat', ('--repeat', '2'), TARGET),
+            ('jvm-only:--repeat', ('--aliases', ':test', '--timeout', '2', '--slowest', '2',
+                                   '--max-check-minutes', '8', '--repeat', '2'), TARGET),
             ('not-a-candidate', (), 'other-test'),
             ('pin-mismatch', (), TARGET),
             ('no-pin', (), TARGET),
@@ -234,8 +266,10 @@ else:
                 'subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]]); '
                 'time.sleep(30)')
         descendant = 'import sys, time; time.sleep(0.5); open(sys.argv[1], "w").close()'
-        with tempfile.TemporaryFile() as output:
-            self.assertIsNone(supervise([sys.executable, '-c', code, descendant, str(child)],
-                                        output, 0.25))
-        time.sleep(0.55)
-        self.assertFalse(child.exists())
+        spawn, _, _ = code.partition('; time.sleep(30)')
+        for leader, expected in ((code, None), (spawn, 0)):
+            with self.subTest(leader=leader), tempfile.TemporaryFile() as output:
+                self.assertEqual(supervise([sys.executable, '-c', leader, descendant, str(child)],
+                                           output, 0.25), expected)
+                time.sleep(0.55)
+                self.assertFalse(child.exists())

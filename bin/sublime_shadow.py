@@ -40,15 +40,15 @@ def supervise(command, output, budget):
         process.wait()
 
 
-def launch(loop, receipt_path, argv):
-    root = Path(receipt_path).parent.parent
-    with (cache_path(root) / 'shadow.log').open('ab', buffering=0) as output:
-        os.nice(10)
-        code = supervise([loop, '--jvm-receipt', receipt_path, *argv], output, HARD_LIMIT)
-        if code is None:
-            output.write(b'bb-shadow: process group exceeded 120 seconds\n')
-        elif code:
-            output.write(f'bb-shadow: exited {code}\n'.encode())
+def launch(loop, job, argv):
+    root, receipt_path = json.loads(job)
+    os.setsid()
+    os.nice(10)
+    with (cache_path(Path(root)) / 'shadow.log').open('ab', buffering=0) as output:
+        code = supervise([loop, '--jvm-receipt', receipt_path, *argv, '--root', root], output, HARD_LIMIT)
+        if code != 0:
+            detail = 'process group exceeded 120 seconds' if code is None else f'exited {code}'
+            output.write(f'bb-shadow: {detail}\n'.encode())
 
 
 def dropped_names(cache, env_key):
@@ -62,11 +62,11 @@ def dropped_names(cache, env_key):
     return dropped
 
 
-def drop(cache, names, env_key):
+def drop(cache, names, env_key, reason):
     at = datetime.now(timezone.utc).isoformat()
     with (cache / 'dropped.jsonl').open('ab', buffering=0) as log:
         for ns in sorted(names):
-            log.write((json.dumps(dict(ns=ns, reason='shadow-disagree', at=at, env_key=env_key))
+            log.write((json.dumps(dict(ns=ns, reason=reason, at=at, env_key=env_key))
                        + '\n').encode())
 
 
@@ -78,6 +78,12 @@ def outcome(receipt):
     if verdict not in ('pass', 'fail') or counts.get('error'):
         verdict = 'error'
     return dict(verdict=verdict, assertions=assertions, counts=counts, wall_s=receipt.get('wall_s'))
+
+
+def has_test_evidence(receipt, result):
+    tests, assertions = result['counts'].get('tests'), result['assertions']
+    return (receipt.get('status') in ('pass', 'fail') and type(tests) is int and tests > 0
+            and type(assertions) is int and assertions >= 0)
 
 
 def membership(receipt):
@@ -137,14 +143,22 @@ def compare(args, resolve_root, default_aliases, valid_target):
     row['bb'] = outcome(bb)
     if 'cause' in bb:
         row['bb']['cause'] = bb['cause']
-    membership_evidence = [(membership(jvm), membership(bb)),
-                           (row['jvm']['counts'].get('tests'), row['bb']['counts'].get('tests'))]
-    row['agree'] = (all(row['jvm'][key] == row['bb'][key] for key in ('verdict', 'assertions'))
-                    and all(a is None or b is None or a == b for a, b in membership_evidence))
-    if not row['agree']:
-        print('bb-shadow: DISAGREE for ' + ', '.join(sorted(namespaces)), file=sys.stderr)
+    jvm_result, bb_result = row['jvm'], row['bb']
+    if has_test_evidence(jvm, jvm_result) and has_test_evidence(bb, bb_result):
+        jvm_tests, bb_tests = membership(jvm), membership(bb)
+        row['agree'] = (jvm_result['verdict'] == bb_result['verdict']
+                        and jvm_result['assertions'] == bb_result['assertions']
+                        and jvm_result['counts']['tests'] == bb_result['counts']['tests']
+                        and (jvm_tests is None or bb_tests is None or jvm_tests == bb_tests))
+    else:
+        row['skip_reason'] = 'incomplete-evidence'
+        print('bb-shadow: incomplete test evidence', file=sys.stderr)
+    cause = bb.get('cause')
+    if row['agree'] is False or cause in ('timeout', 'crash'):
+        reason = 'shadow-disagree' if row['agree'] is False else 'shadow-' + cause
+        print(f'bb-shadow: {reason} for ' + ', '.join(sorted(namespaces)), file=sys.stderr)
         try:
-            drop(cache, namespaces, env_key)
+            drop(cache, namespaces, env_key, reason)
         except OSError as exc:
             print(f'bb-shadow: could not record drop: {exc}', file=sys.stderr)
     append_check(row)
@@ -152,4 +166,4 @@ def compare(args, resolve_root, default_aliases, valid_target):
 
 
 if __name__ == '__main__':
-    launch(sys.argv[1], sys.argv[3], sys.argv[2:])
+    launch(sys.argv[1], sys.argv[2], sys.argv[3:])
