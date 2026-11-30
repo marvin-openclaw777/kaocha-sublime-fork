@@ -18,7 +18,7 @@ class BbShadowTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         self.bin = self.root / 'bin'
         shutil.copytree(BIN, self.bin, ignore=shutil.ignore_patterns('__pycache__'))
         self.loop = self.bin / 'sublime-loop'
@@ -122,7 +122,9 @@ else:
                 self.assertEqual((code, off.stdout, off.stderr), (on.returncode, on.stdout, on.stderr))
                 self.shadow_rows(code + 1)
         (self.root / '.bb-first').write_text('shadow\n')
-        on = self.focus()
+        alias = self.root / 'root-alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        on = self.focus('--root', str(alias))
         off = self.focus('--runtime', 'jvm')
         self.assertEqual((off.returncode, off.stdout, off.stderr), (on.returncode, on.stdout, on.stderr))
         self.shadow_rows(4)
