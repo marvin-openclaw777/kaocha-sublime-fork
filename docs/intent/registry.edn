@@ -467,4 +467,10 @@
    :misreadings ["A loadable namespace has passed its tests." "The project's bb.edn or the warm runner library contributes to the census classpath."]
    :boundaries ["Cold and cached census" "External directory and jar dependencies" "A load failure and a timed-out probe" "An optional version pin" "Runner scripts launched with Python 3.10" "Symlinked source paths, shared classpath roots and directory cycles" "An absolute classpath entry that names the project through a link" "Unreadable source paths refuse the census and prevent cache reuse"]
    :tests [:test_bin_sources_avoid_python_311_only_apis :test_first_causes :test_namespace_reader :test_cache_keys :test_resolve_bb :test_receipt_and_summary :test_cache_hit :test_native_census :test_native_spath :test_typed_refusals :test_symlinked_source_directory :test_symlinked_classpath_roots :test_absolute_entry_through_a_link_to_the_project :test_symlink_cycle :test_unreadable_source_directory :test_unreadable_external_source :test_source_stat_failure]
-   :rationale "docs/intent/bb-first/bb-first-design.md: measure what the project's JVM classpath can load in babashka before routing any test checks."}]}
+   :rationale "docs/intent/bb-first/bb-first-design.md: measure what the project's JVM classpath can load in babashka before routing any test checks."}
+  {:id :LOOP-BB-AUTHORITY-039 :status :active
+   :ears "When a check is served by babashka, the loop shall say so on the first line of its output and mark its receipt runtime bb and authority false; it shall never write a babashka result where a JVM receipt is read (last-result.json), and a babashka pass shall never stand for a JVM pass."
+   :misreadings ["An explicit babashka pass can authorize a merge."]
+   :boundaries ["Explicit bb selection" "JVM-only flags" "Runner failures" "Separate receipt paths"]
+   :tests [:test_native_bb_receipts_and_banner :test_native_bb_focus_and_fixtures :test_native_bb_runner_failures :test_bb_jvm_routing :test_bb_candidate_and_timeout_refusals]
+   :rationale "docs/intent/bb-first/bb-first-design.md: only JVM receipts can provide merge authority."}]}

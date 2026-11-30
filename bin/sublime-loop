@@ -1688,7 +1688,7 @@ class ReceiptArgumentParser(argparse.ArgumentParser):
 
 def parse(argv):
     parser = ReceiptArgumentParser(prog='sublime-loop')
-    parser.description = 'Commands include up, status, check, down, list, reap and bb-census.'
+    parser.description = 'Commands include up, status, check, down, list, reap, bb-census and bb-check.'
     parser.add_argument('--root', default='.', help='Clojure project root (has deps.edn)')
     parser.add_argument('--yes', action='store_true', help='reap: send signals to eligible JVMs')
     parser.add_argument('--aliases', default=None,
@@ -1702,7 +1702,7 @@ def parse(argv):
                         metavar='N', help='up: run limit for one check (default 15, 0 disables)')
     parser.add_argument('--timeout', type=positive_timeout, default=None, metavar='SECONDS',
                         help='check: explicit run receipt wait budget')
-    parser.add_argument('--repeat', default='1', metavar='N',
+    parser.add_argument('--repeat', metavar='N',
                         help='check: run the selection N times (1-%d) and tally each test' % REPEAT_MAX)
     parser.add_argument('--perf', action='store_true',
                         help='check: run only ^:perf test vars (of the named namespaces, else of all '
@@ -1715,6 +1715,7 @@ def parse(argv):
     parser.add_argument('--fail-on-leak', action='store_true',
                         help='check: a test that returns while its background work is still running '
                              'fails (default: reported, verdict unchanged)')
+    parser.add_argument('--runtime', choices=('bb',), help='bb-check: select babashka explicitly')
     parser.add_argument('--refresh', action='store_true', help='bb-census: probe even on a cache hit')
     parser.add_argument('--classpath-file', help='bb-census: read classpath text from this file')
     parser.add_argument('command', nargs='?', default='status')
@@ -1723,13 +1724,16 @@ def parse(argv):
     if any(arg in ('--help', '-h') for arg in argv):
         parser.print_help()
         parser.exit(0)
+    # Python 3.10's parse_args cannot resume collecting names after command options.
+    if argv[:1] == ['bb-check'] or any(arg == '--runtime' or arg.startswith('--runtime=') for arg in argv):
+        return parser.parse_intermixed_args(argv)
     return parser.parse_args(argv)
 
 
 def check_options(args):
     """The check options from the command line; a malformed number is a loop error."""
     out = {}
-    for key, text in (('repeat', args.repeat), ('slowest', args.slowest)):
+    for key, text in (('repeat', args.repeat if args.repeat is not None else '1'), ('slowest', args.slowest)):
         if not re.fullmatch(r'[0-9]{1,3}', str(text)):
             raise RuntimeError('--%s must be a whole number' % key)
         out[key] = int(text)
@@ -1769,6 +1773,12 @@ def main(argv=None):
     if args.command == 'bb-census':
         from sublime_bb import main as bb_census
         return bb_census(args, resolve_root, default_aliases)
+    # INTENT: LOOP-BB-AUTHORITY-039
+    if args.command == 'bb-check':
+        from sublime_bb import check as bb_check
+        return bb_check(args, resolve_root, default_aliases, valid_target, render_failures)
+    if args.runtime is not None:
+        raise RuntimeError('--runtime requires bb-check')
     if args.refresh or args.classpath_file is not None:
         raise RuntimeError('--refresh and --classpath-file require bb-census')
     if args.command in ('list', 'reap') or args.yes:

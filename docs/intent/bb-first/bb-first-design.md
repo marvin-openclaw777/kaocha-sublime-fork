@@ -133,6 +133,157 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
 - `clojure -Spath` runs a short JVM only when `.cpcache` is stale. Measure the census wall time on Anvil for
   marvin-voice-remote, and put it in the PR.
 
+## P2: the router (split into P2a and P2b per the pre-review; Fable: CHANGES, 14 findings, all folded in)
+
+Shared by P2a and P2b:
+- **One process:** `sublime-loop bb-check --root R [--aliases A] --runtime auto|bb NAMES...` both routes and runs.
+  - Exit 0 or 1 is the bb verdict, with the receipt on stdout.
+  - Exit **75** means "use the JVM": stdout is empty and the reason is on stderr.
+  - Exit 2 is reserved for an explicit `--runtime bb` refusal.
+  - In `auto`, any exception inside routing means exit 75 with the reason, never 2.
+  - bb's version comes from the pin directory name, and PATH bb's version is cached by realpath, mtime and size.
+  - Target for the whole decision: under 100 ms with the cache warm; report it in the PR.
+- **test-focus** calls `bb-check` immediately after argument parsing, **before** the `status` call, and only when
+  the runtime is not `jvm`. Exit 75 continues into today's flow unchanged. No `status` and no `up` run on a bb
+  route, so no JVM is started.
+  - With no `.bb-first` and no `--runtime`, test-focus never calls `bb-check`: zero cost, byte-identical behaviour.
+- **First stderr line** whenever `bb-check` ran:
+  - `test-focus: babashka 0.17 s (not authoritative: the JVM decides merges)`, or
+  - `test-focus: JVM: <reason>`, including `JVM: babashka failed (<reason>)`.
+  (LOOP-BB-AUTHORITY.)
+- **The runner** (`bb/kaocha_sublime_bb/runner.clj`, outside `src/`), launched as
+  `bb --config <cache>/empty-bb.edn --classpath <lib>/bb:<classpath> -m kaocha-sublime-bb.runner --result-file F NAMES...`
+  from R, with test stdout redirected to stderr.
+  - It writes its result **only to F**. A missing F means a crash, which also covers `System/exit` inside a test
+    and tests that print a marker.
+  - It catches load errors and reports `stage: load` with the error.
+  - It groups vars by namespace, with one `test-vars` call per namespace, so `:once` fixtures run once.
+  - An unresolved var gives `status: fail, stage: focus, error: "no such test var: X"`. Zero tests run is never a
+    pass.
+  - A test var with no assertions fails with Kaocha's message (runner.clj:291).
+- **Receipt keys** match the JVM check receipt:
+  - `schema`, `root`, `status` (pass|fail|unknown), `stage` when not pass;
+  - `counts {tests, assertions, pass, fail, error, pending: 0}`;
+  - `failures[]`, each with `kind` (fail|error), `test` (ns/var), `at`, `file` (from the var's meta, relative to R),
+    `line`, `message`, `context`, `expr`, `expected`, `actual`;
+  - `failures-omitted`, `checks`, `wall_s`, `verification_complete: false`, `proof_pending`;
+  - plus `runtime: "bb"`, `authority: false`, `bb_version`, `env_key`.
+  - `render_failures` prints the block unchanged.
+  - The receipt goes to `.dev-loop/bb/last-result.json`, **never** `.dev-loop/last-result.json`.
+- **JVM-only flags:** `--perf`, `--repeat`, `--repair-stale`, `--fail-on-leak` and `--env` route to the JVM, with
+  the flag as the reason.
+
+### P2a: the runner, the receipt, and explicit `--runtime bb` (LOOP-BB-AUTHORITY)
+
+- `--runtime bb` serves any candidate namespace, refuses a non-candidate (exit 2, with the census cause), and
+  never falls back or drops. A load error, crash or timeout is `status: unknown`, exit 2.
+- **Tests:**
+  - receipt shape against the JVM receipt keys;
+  - the banner is the first stderr line;
+  - an unresolved var fails;
+  - a zero-assertion test fails;
+  - `:once` runs once over two vars of one namespace;
+  - a crash (no result file) gives unknown;
+  - load-error reporting;
+  - `last-result.json` is untouched;
+  - with no `.bb-first`, test-focus never calls `bb-check`.
+  - Native (bb only): a passing and a failing namespace through the real runner, checking counts,
+    expected/actual and file:line.
+
+### P2b: `auto`, the pin refusal, and fallback (LOOP-BB-PIN, LOOP-BB-SHRINK)
+
+- **`auto`** serves verified minus dropped for the current `env_key`, all or nothing: one JVM target sends the
+  whole check to the JVM, and the reason names the first target and its census cause. Verified lives in
+  `~/.local/state/kaocha-sublime/bb/verified/<env_key>.json` (per user, not per checkout), so a new worktree of
+  the same project and environment is verified too.
+  - **Change to decision 4:** `env_key` hashes the classpath with entries inside R made relative to R, so worktrees
+    share the key.
+- **Pin:**
+  - No `.bb-version`, or a bb that does not match it: `auto` gives exit 75 with the reason and the install line.
+  - `--runtime bb` gives exit 2 with the install line.
+- **Fallback:** a load error, a death without a result, or a timeout in `auto` gives exit 75 with
+  `babashka failed (<reason>)`; test-focus then runs the JVM check in the same call and exits with its code.
+  - The namespace is appended to `dropped.jsonl` **only** when that JVM check loads and runs it, which is a real
+    disagreement (rule 5). A mid-edit syntax error that also fails on the JVM drops nothing.
+  - test-focus passes the decision on with `sublime-loop bb-note-jvm --root R --receipt <jvm receipt>` after the
+    JVM check.
+- **Tests:**
+  - every route branch, with verified, dropped and the pin written by the test;
+  - fallback with the JVM loading the namespace drops it;
+  - fallback with the JVM also failing to load drops nothing;
+  - exit 75 on a routing exception;
+  - worktree key sharing.
+
+## Sequence (updated 2026-11-30 for the shadow-and-replay order)
+
+P1 census → P2a runner → P2b auto → **P5 stats** (moved up: shadow writes to its log) → **S1 shadow** → **S2 replay** → P3 lazy JVM
+→ P4 parity and opt-in → P6 pilot → P7 docs. The mayor's addition: `~/bbfirst/ORDER-shadow-replay.md`.
+Gene, verbatim: "how do we get some real testing done with it?  Or simulated testing?"
+
+## S1: shadow (sketch; full spec when P5 is in review)
+
+- `--runtime shadow`, or `.bb-first` holding `shadow`. The JVM check runs exactly as today, and the caller gets its
+  output, exit code and timing.
+- **After** test-focus has printed the JVM receipt, it spawns a detached `sublime-loop bb-shadow --root R
+  --jvm-receipt <path> NAMES...`:
+  - in its own session or process group, with `nice 10` and a hard time limit;
+  - stdout and stderr go to `.dev-loop/bb/shadow.log`, never the terminal;
+  - test-focus does not wait for it, and its exit code never reaches the caller.
+- **List:** shadow compares candidates minus dropped. Shadow is a comparison and is never authoritative, so it does
+  not need verified. A skip records why (the namespace did not load, a flag, no pin, a pin mismatch).
+- **Compare** the whole selection: verdict (pass/fail/error) and assertion count (pass + fail + error), with test
+  membership where both report it.
+  - It appends one stats line with `runtime: shadow`: both verdicts, both counts, both durations, and
+    `agree: true|false`.
+  - A DISAGREE appends the namespaces to dropped and is counted loudly in `stats`.
+- **Tests:**
+  - golden: stdout, stderr and exit code with shadow on equal those with shadow off, using a mocked JVM;
+  - a bb that sleeps or crashes does not delay test-focus's return beyond a fixed bound (e.g. 200 ms);
+  - a disagreement is logged and the namespace is dropped.
+
+## S2: replay (sketch)
+
+- `sublime-loop replay --root R --from FILE`. FILE is the mayor's TSV (Anvil `~/handoffs/test-focus-replay-2026-11-29.tsv`).
+  - Format: a header `timestamp<TAB>cwd<TAB>namespaces`, then one past check per line. The timestamp and cwd may
+    be empty (20 of 209). The targets are space-separated.
+  - Replay keeps the lines whose cwd basename equals R's basename (or every line with `--all-lines`), and reports
+    the skipped and unattributed counts.
+  - Real mix: 152 of 209 lines are code-directory-cluster, 22 social-media-writer, and 1 marvin-voice-remote, so
+    the first replay target is code-directory-cluster.
+  - A second input: the test commands in tonight's Anvil builder logs, converted by forge@anvil to the same TSV.
+- For each line it runs the route decision and, when it is bb-eligible, both runtimes (the JVM via the normal warm
+  check), in shadow fashion, appending stats lines tagged `replay: true`.
+- It then prints the stats summary for the replay alone.
+- It is safe on Anvil only: it starts a warm JVM. It refuses to run without `--yes-start-jvm` when no warm JVM is up.
+- **Test:** a fixture list (invented) gives the expected served, eligible, skipped and disagree counts, with both
+  runtimes mocked.
+
+## P5: stats (spec)
+
+- **Log:** `~/.local/state/kaocha-sublime/stats.jsonl`, one per user, append-only, one JSON line per check, written
+  with one `os.write` of the complete line on an `O_APPEND` fd (atomic for lines under PIPE_BUF; keep lines under
+  4 KB) and no lock. That makes it safe across repos, worktrees and the bb path, and test-focus never waits on it.
+  - **Fields:** `at` (ISO UTC), `root`, `repo` (basename of the git toplevel), `runtime` (bb|jvm|shadow),
+    `route_reason`, `targets`, `status`, `counts`, `wall_s`, `jvm_running` (a warm JVM for this root was up before
+    the check), `jvm_started` (this check booted one), `bb_version`, `env_key`, and for shadow `{jvm, bb, agree}`.
+  - **Writers:** `sublime-loop check` (the JVM path, including `jvm_started` when `up` booted it in the same
+    test-focus call), `bb-check`, and later `bb-shadow` and `replay` (tagged `replay: true`).
+  - A logging failure never changes a check's output or exit code. The failure is counted in the next successful
+    line as `log_errors`.
+- **`sublime-loop stats [--root R | --all] [--since 24h] [--json]`** prints:
+  - checks by runtime, with the median and p90 wall time for each;
+  - the share served by bb, and the share bb **could** have served (shadow, and replay-eligible);
+  - JVM starts avoided: bb-served checks in sessions where no JVM was running, counted once per idle window
+    (15 min);
+  - **gigabyte-minutes of JVM not held:** for each avoided start, 1 GB × the minutes until the next JVM check for
+    that root, or until the idle timer would have stopped it (15 min), whichever comes first. The 1 GB figure is a
+    named constant with its source (the Part A measurement), printed in the output;
+  - disagreements (shadow), with the namespaces;
+  - the top 5 route reasons for JVM-routed checks (which cause to fix first);
+  - "no JVM started this session" per root when true.
+- **Tests:** a fixture log, then exact numbers for every line above; append from two processes at once gives
+  whole lines; a logging failure leaves the check's exit code alone.
+
 ## P1 source traversal contract (written after the third Codex rejection of #19, 2026-11-30)
 
 The stop rule fired on #19. The design held in every round; each rejection was a new edge case in how source
@@ -161,3 +312,30 @@ unreadable directories). This contract ends that class.
   first project-visible path in classpath order, and the key lists each path as found. Regression test: classpath
   `/external:/project/src`, where `/project/src` is a symlink to `/external`, in both orders; namespaces are found and
   `status` is `ok` in both.
+
+## P2a completeness contract (written after the third Codex rejection of #23, 2026-11-30)
+
+Rounds 2 and 3 each found a way for a selected test to not run while the check reports a pass: first an empty
+namespace, then a fixture that never calls its callback. This contract closes the whole class, and it is the
+babashka form of the JVM's `required-complete?` rule (`src/kaocha/plugin/run_receipt.clj`).
+
+- **Selected set:** before running, the runner computes the exact set of selected test vars, from the targets: every
+  test var of a namespace target, or the named var of an `ns/var` target. A target that selects none is recorded as
+  an empty target.
+- **Executed set:** a var counts as executed only when clojure.test reports `:begin-test-var` for it. Use a `report`
+  binding that wraps the default reporter, not the assertion counts.
+- **Verdict:**
+  1. any failure or error gives `fail` or `error`, as today;
+  2. otherwise, if any target is empty or `selected − executed` is non-empty, the verdict is `unknown` with exit 2,
+     `stage: "run"`, `cause: "selected-tests-not-executed"`, and the first 10 unexecuted vars or empty targets named;
+  3. otherwise `pass`.
+- A missing var keeps its existing `fail at focus`.
+- **One check replaces the round-2 guard:** the per-target empty check becomes case "empty target" of this same rule.
+  The zero-assertion guard stays as it is.
+- **Tests:**
+  - a `:once` fixture that omits its callback, alone and mixed with a passing namespace;
+  - the same for an `:each` fixture;
+  - an empty namespace mixed with a passing one;
+  - all-pass, unchanged.
+
+  Each must fail before the change.
