@@ -931,3 +931,29 @@
           (is (= 7 (#'runner/with-check-activity try-lock)))
           (is (zero? (try-lock)))))
       (finally (.delete file)))))
+
+;; INTENT-TEST: LOOP-RUN-LIMIT-034
+(deftest run-limit-stops-only-overrunning-checks
+  (let [clock (atom 0)
+        activity (atom {:max-check-minutes 15})
+        stopped (atom [])
+        targets (volatile! ["sample.core-test"])
+        run #(let [end %]
+               (#'runner/with-run-limit targets (fn [] (reset! clock end) :passed)))]
+    (with-redefs-fn {#'runner/lifetime activity
+                     #'runner/monotonic-ms (fn [] @clock)
+                     #'runner/stop-overrun! (fn [receipt] (swap! stopped conj receipt) receipt)}
+      (fn []
+        (is (= :passed (run 899999)))
+        (is (empty? @stopped))
+        (reset! clock 0)
+        (let [receipt (run 900001)]
+          (is (= ["unknown" "run-limit" "timeout" ["sample.core-test"]]
+                 ((juxt :status :stage :cause :running) receipt)))
+          (is (= [receipt] @stopped))
+          (is (= :idle-ttl (runner/lifetime-verdict {:now 900001 :last-activity 0
+                                                     :root-exists? true :ttl-ms 900000})))
+          (is (= "run-limit" (:reason receipt))))
+        (swap! activity assoc :max-check-minutes 0)
+        (is (= :passed (run 1800001)))
+        (is (= 1 (count @stopped)))))))
