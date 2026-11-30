@@ -71,6 +71,7 @@ class BbCheckTests(unittest.TestCase):
         self.native_census()
         green, stderr = self.check('green-test')
         self.assertEqual(green['counts'], dict(tests=1, assertions=1, pending=0, fail=0, error=0, **{'pass': 1}))
+        self.assertEqual(green['tests'], ['green-test/works'])
         self.assertIn('load noise', stderr)
         red, stderr = self.check('demo-test/red,demo-test/error-test', code=1)
         self.assertEqual(red['counts'], dict(tests=2, assertions=2, pending=0, fail=1, error=1, **{'pass': 0}))
@@ -97,15 +98,51 @@ class BbCheckTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('bb'), 'requires bb')
     def test_native_bb_focus_and_fixtures(self):
-        (self.root / 'no_tests.clj').write_text('(ns no-tests)')
+        (self.root / 'empty_test.clj').write_text('(ns empty-test)')
+        (self.root / 'green_test.clj').write_text(
+            '(ns green-test (:require [clojure.test :refer [deftest is]])) (deftest works (is true))')
+        for fixture in ('once', 'each'):
+            (self.root / f'skipped_{fixture}_test.clj').write_text(
+                f"""(ns skipped-{fixture}-test
+                       (:require [clojure.test :refer [deftest is use-fixtures]]))
+                     (use-fixtures :{fixture} (fn [_] nil))
+                     (deftest skipped (is false))""")
         self.native_census()
         passed, _ = self.check('demo-test/one', 'demo-test/two', 'demo-test/one')
+        self.assertEqual(passed['status'], 'pass')
         self.assertEqual(passed['counts']['tests'], 2)
-        no_tests, _ = self.check('no-tests', code=1)
-        self.assertEqual(no_tests['error'], 'No tests ran')
+        for fixture in ('once', 'each'):
+            namespace = f'skipped-{fixture}-test'
+            test_var = f'{namespace}/skipped'
+            for targets, ran in (((namespace,), 0), ((namespace, 'green-test'), 1),
+                                 ((test_var, 'green-test'), 1)):
+                with self.subTest(fixture=fixture, targets=targets):
+                    skipped, _ = self.check(*targets, code=2)
+                    self.assertEqual((skipped['status'], skipped['stage'], skipped.get('cause')),
+                                     ('unknown', 'run', 'selected-tests-not-executed'))
+                    self.assertIn(test_var, skipped['error'])
+                    self.assertEqual(skipped['counts']['tests'], ran)
+                    self.assertEqual(skipped['counts']['assertions'], ran)
+        mixed, _ = self.check('green-test', 'empty-test', code=2)
+        self.assertEqual((mixed['status'], mixed['stage'], mixed.get('cause')),
+                         ('unknown', 'run', 'selected-tests-not-executed'))
+        self.assertIn('empty-test', mixed['error'])
+        self.assertEqual(mixed['counts']['tests'], 1)
+        self.assertEqual(mixed['counts']['assertions'], 1)
+        no_tests, _ = self.check('empty-test', code=2)
+        self.assertEqual(no_tests['status'], 'unknown')
+        self.assertIn('empty-test', no_tests['error'])
+        red, _ = self.check('empty-test', 'demo-test/red', code=1)
+        self.assertEqual(red['status'], 'fail')
+        self.assertIn('empty-test', red['error'])
+        for target in ('demo-test/red', 'demo-test/error-test'):
+            with self.subTest(target=target):
+                failure, _ = self.check('skipped-once-test', target, code=1)
+                self.assertEqual((failure['status'], failure['stage']), ('fail', 'run'))
+                self.assertNotIn('cause', failure)
         for target in ('demo-test/missing', 'demo-test/not-a-test'):
-            unknown_var, _ = self.check(target, code=1)
-            self.assertEqual(unknown_var['stage'], 'focus')
+            unknown_var, _ = self.check('green-test', target, code=1)
+            self.assertEqual((unknown_var['status'], unknown_var['stage']), ('fail', 'focus'))
             self.assertEqual(unknown_var['error'], 'no such test var: ' + target)
         empty, _ = self.check('demo-test/empty-test', code=1)
         self.assertEqual(empty['counts']['fail'], 1)

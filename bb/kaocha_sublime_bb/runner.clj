@@ -1,5 +1,6 @@
 (ns kaocha-sublime-bb.runner
   (:require [cheshire.core :as json]
+            [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test :as t]))
 
@@ -31,38 +32,54 @@
      :actual (when (contains? event :actual)
                (if (instance? Throwable actual) (str actual) (printed actual)))}))
 
+;; INTENT: LOOP-BB-SHADOW-044
+(defn- test-id [v]
+  (let [{:keys [ns name]} (meta v)]
+    (str ns "/" name)))
+
 (defn- run-selection [groups]
-  (let [counts (atom {:tests 0 :assertions 0 :pass 0 :fail 0 :error 0 :pending 0})
+  (let [selected (into #{} cat (vals groups))
+        executed (atom #{})
+        counts (atom {:tests 0 :assertions 0 :pass 0 :fail 0 :error 0 :pending 0})
         failures (atom [])
-        members (atom [])
         before (volatile! 0)]
-    (letfn [(report [{:keys [type var] :as event}]
+    (letfn [(report-receipt [{:keys [type var] :as event}]
               (case type
                 :begin-test-var (do (vreset! before (:assertions @counts))
-                                    (swap! counts update :tests inc)
-                                    ;; INTENT: LOOP-BB-SHADOW-044
-                                    (let [{:keys [ns name]} (meta var)]
-                                      (swap! members conj (str ns "/" name))))
+                                    (swap! counts update :tests inc))
                 :end-test-var (when (= @before (:assertions @counts))
-                                (report {:type :fail :test-var var
-                                         :message "Test ran without assertions. Did you forget an (is ...)?"}))
+                                (report-receipt
+                                 {:type :fail :test-var var
+                                  :message "Test ran without assertions. Did you forget an (is ...)?"}))
                 (:pass :fail :error)
                 (do (swap! counts #(-> % (update type inc) (update :assertions inc)))
                     (when (and (not= type :pass) (< (count @failures) 10))
                       (swap! failures conj (failure event (or (:test-var event) (first t/*testing-vars*))))))
-                nil))]
-      (binding [t/*report-counters* (ref t/*initial-report-counters*)]
-        (with-redefs [t/report report]
-          (doseq [vars (vals groups)]
-            (try (t/test-vars (distinct vars))
-                 (catch Throwable e
-                   (report {:type :error :actual e :message "Uncaught fixture exception"})))))))
+                nil))
+            (report [{:keys [type var] :as event}]
+              (when (= :begin-test-var type)
+                (swap! executed conj var))
+              (report-receipt event))]
+      (binding [t/*report-counters* (ref t/*initial-report-counters*)
+                t/report report]
+        (doseq [vars (vals groups)]
+          (try (t/test-vars (distinct vars))
+               (catch Throwable e
+                 (report {:type :error :actual e :message "Uncaught fixture exception"}))))))
     (let [{:keys [tests fail error]} @counts
-          failed? (or (zero? tests) (pos? (+ fail error)))]
-      (cond-> {:status (if failed? "fail" "pass") :counts @counts :failures @failures :tests @members
+          empty-targets (keep (fn [[n vars]] (when (empty? vars) (str n))) groups)
+          unexecuted (map test-id (set/difference selected @executed))
+          missing (seq (take 10 (sort (concat empty-targets unexecuted))))
+          status (cond (pos? (+ fail error)) "fail"
+                       (or missing (zero? tests)) "unknown"
+                       :else "pass")]
+      (cond-> {:status status :counts @counts :failures @failures
+               :tests (vec (sort (map test-id @executed)))
                :failures-omitted (- (+ fail error) (count @failures))}
-        failed? (assoc :stage "run")
-        (zero? tests) (assoc :error "No tests ran")))))
+        (not= status "pass") (assoc :stage "run")
+        (zero? tests) (assoc :error "No tests ran")
+        missing (assoc :error (str "No tests ran for: " (str/join ", " missing)))
+        (and missing (= status "unknown")) (assoc :cause "selected-tests-not-executed")))))
 
 (defn- check [targets]
   (let [load-error (try

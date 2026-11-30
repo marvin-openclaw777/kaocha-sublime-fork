@@ -319,3 +319,30 @@ unreadable directories). This contract ends that class.
   first project-visible path in classpath order, and the key lists each path as found. Regression test: classpath
   `/external:/project/src`, where `/project/src` is a symlink to `/external`, in both orders; namespaces are found and
   `status` is `ok` in both.
+
+## P2a completeness contract (written after the third Codex rejection of #23, 2026-11-30)
+
+Rounds 2 and 3 each found a way for a selected test to not run while the check reports a pass: first an empty
+namespace, then a fixture that never calls its callback. This contract closes the whole class, and it is the
+babashka form of the JVM's `required-complete?` rule (`src/kaocha/plugin/run_receipt.clj`).
+
+- **Selected set:** before running, the runner computes the exact set of selected test vars, from the targets: every
+  test var of a namespace target, or the named var of an `ns/var` target. A target that selects none is recorded as
+  an empty target.
+- **Executed set:** a var counts as executed only when clojure.test reports `:begin-test-var` for it. Use a `report`
+  binding that wraps the default reporter, not the assertion counts.
+- **Verdict:**
+  1. any failure or error gives `fail` or `error`, as today;
+  2. otherwise, if any target is empty or `selected − executed` is non-empty, the verdict is `unknown` with exit 2,
+     `stage: "run"`, `cause: "selected-tests-not-executed"`, and the first 10 unexecuted vars or empty targets named;
+  3. otherwise `pass`.
+- A missing var keeps its existing `fail at focus`.
+- **One check replaces the round-2 guard:** the per-target empty check becomes case "empty target" of this same rule.
+  The zero-assertion guard stays as it is.
+- **Tests:**
+  - a `:once` fixture that omits its callback, alone and mixed with a passing namespace;
+  - the same for an `:each` fixture;
+  - an empty namespace mixed with a passing one;
+  - all-pass, unchanged.
+
+  Each must fail before the change.
