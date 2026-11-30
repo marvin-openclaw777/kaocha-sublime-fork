@@ -19,6 +19,7 @@ JVM_GB = 1
 JVM_GB_SOURCE = 'Part A (Anvil, 978 MiB idle PSS after 20 checks)'
 IDLE_WINDOW = timedelta(minutes=15)
 FOCUS_FILE = os.environ.pop('KAOCHA_SUBLIME_FOCUS_FILE', None)
+FOCUS_ROUTE_FILE = os.environ.pop('KAOCHA_SUBLIME_FOCUS_ROUTE_FILE', None)
 
 
 def stats_path():
@@ -77,11 +78,34 @@ def append_check(row):
                 claim.unlink()
 
 
+def project_name(root):
+    return next((parent.name for parent in (root, *root.parents)
+                 if (parent / '.git').exists()), root.name)
+
+
+# INTENT: LOOP-BB-LAZY-047
+def record_bb(receipt, auto, running):
+    if receipt['root'] is None:
+        return
+    with suppress(OSError, RuntimeError, ValueError):
+        root = Path(receipt['root'])
+        append_check(dict(at=datetime.now(timezone.utc).isoformat(), root=str(root),
+                          repo=project_name(root), runtime='bb',
+                          route_reason='verified' if auto else 'explicit-bb',
+                          targets=receipt['checks'], status=receipt['status'], counts=receipt['counts'],
+                          wall_s=receipt['wall_s'], jvm_running=running, jvm_started=False,
+                          bb_version=receipt['bb_version'], env_key=receipt['env_key']))
+
+
+def record_route_reason(reason):
+    if FOCUS_ROUTE_FILE:
+        with suppress(OSError, UnicodeError):
+            Path(FOCUS_ROUTE_FILE).write_text(' '.join(reason.split()), encoding='utf-8')
+
+
 def jvm_row(receipt, targets, running, started, env_key):
     root = Path(receipt['root'])
-    repo = next((parent.name for parent in (root, *root.parents)
-                 if (parent / '.git').exists()), root.name)
-    row = dict(at=datetime.now(timezone.utc).isoformat(), root=str(root), repo=repo,
+    row = dict(at=datetime.now(timezone.utc).isoformat(), root=str(root), repo=project_name(root),
                 runtime='jvm', route_reason=receipt.get('route_reason', 'default-jvm'),
                 targets=targets, status=receipt['status'], counts=receipt.get('counts'),
                 wall_s=receipt.get('wall_s'), jvm_running=running, jvm_started=started,
@@ -98,9 +122,11 @@ def record_receipt(loop, command, targets, receipt):
     with suppress(OSError, RuntimeError, TypeError, ValueError, KeyError):
         if FOCUS_FILE:
             with open(FOCUS_FILE, 'a') as state:
-                state.write(json.dumps(dict(command=command, root=str(loop.root),
-                                            running=loop.stats_running, started=loop.stats_started,
-                                            env_key=loop.stats_env_key, targets=targets)) + '\n')
+                step = dict(command=command, root=str(loop.root), running=loop.stats_running,
+                            started=loop.stats_started, env_key=loop.stats_env_key, targets=targets)
+                if step['started']:
+                    step['started_at'] = datetime.now(timezone.utc).isoformat()
+                state.write(json.dumps(step) + '\n')
         else:
             append_check(jvm_row(receipt, targets, loop.stats_running, False, loop.stats_env_key))
 
@@ -115,8 +141,15 @@ def record_focus(state_path, args):
     last = steps[-1]
     targets = last['targets'] if last['command'] == 'check' else [
         target for arg in args for target in arg.split(',') if target]
-    append_check(jvm_row(receipt, targets, steps[0]['running'],
-                         any(step['started'] for step in steps), last['env_key']))
+    boot = next((step for step in steps if step['started']), None)
+    row = jvm_row(receipt, targets, steps[0]['running'], boot is not None, last['env_key'])
+    if boot and boot.get('started_at'):
+        row['jvm_started_at'] = boot['started_at']
+    if FOCUS_ROUTE_FILE:
+        with suppress(OSError, UnicodeError):
+            if reason := Path(FOCUS_ROUTE_FILE).read_text(encoding='utf-8'):
+                row['route_reason'] = reason
+    append_check(row)
 
 
 def duration(value):
@@ -196,14 +229,25 @@ def report_checks(checks):
         if runtime == 'jvm' and isinstance(reason, str) and reason:
             reasons[reason] += 1
 
-    no_start = []
-    for root, rows in by_root.items():
-        if all(row.get('jvm_started') is False for _, row in rows):
+    no_start, starts = [], {}
+    for root, rows in sorted(by_root.items()):
+        # A session is the selected period of check rows, including older rows without
+        # a boot timestamp. Any explicit start counts, even if the JVM was later retired.
+        ordered = sorted(rows, key=lambda item: item[0])
+        first = next((row for _, row in ordered if row.get('jvm_started') is True), None)
+        if first is not None:
+            targets = first.get('targets')
+            namespaces_started = (list(dict.fromkeys(t.partition('/')[0] for t in targets if isinstance(t, str)))
+                                  if isinstance(targets, list) else [])
+            starts[root] = dict(at=first.get('jvm_started_at') or first['at'],
+                                namespaces=namespaces_started,
+                                route_reason=first.get('route_reason') or 'unknown route')
+        elif all(row.get('jvm_started') is False for _, row in rows):
             no_start.append(root)
         # Reverse scan finds each candidate's next JVM check in one pass.
         next_jvm = None
         candidates = []
-        for at, row in sorted(rows, key=lambda item: item[0], reverse=True):
+        for at, row in reversed(ordered):
             if row['runtime'] in ('jvm', 'shadow'):
                 next_jvm = at
             elif row.get('jvm_running') is False and row.get('jvm_started') is False:
@@ -228,7 +272,7 @@ def report_checks(checks):
                 disagreements=dict(checks=disagreements, namespaces=sorted(namespaces)),
                 shadow=dict(shadow), shadow_median_savings_s=median(shadow_savings) if shadow_savings else None,
                 jvm_route_reasons=dict(sorted(reasons.items(), key=lambda pair: (-pair[1], pair[0]))[:5]),
-                roots_without_jvm_start=sorted(no_start),
+                roots_without_jvm_start=no_start, jvm_starts=starts,
                 **({'replay_medians_s': {side: median(samples) if samples else None
                                          for side, samples in replay_times.items()}}
                    if any(replay_times.values()) else {}))
@@ -258,8 +302,13 @@ def print_report(report):
     print('Top JVM route reasons:' + ('' if reasons else ' none'))
     for reason, count in reasons.items():
         print(f'  {reason}: {count}')
+    if period := report.get('session_period'):
+        print(f'A session is the period shown ({period}).')
     for root in report['roots_without_jvm_start']:
         print(f'{root}: no JVM started this session')
+    for root, start in report['jvm_starts'].items():
+        targets = ', '.join(start['namespaces']) or 'an unspecified namespace'
+        print(f"{root}: JVM started at {start['at']} by {targets} ({start['route_reason']})")
 
 
 def stats_command(argv, resolve_root, git_toplevel):
@@ -267,9 +316,13 @@ def stats_command(argv, resolve_root, git_toplevel):
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument('--root', metavar='DIR')
     scope.add_argument('--all', action='store_true')
-    parser.add_argument('--since', type=duration, metavar='24h')
+    parser.add_argument('--since', metavar='24h')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
+    try:
+        since = duration(args.since) if args.since is not None else None
+    except argparse.ArgumentTypeError as exc:
+        parser.error(f'argument --since: {exc}')
     cwd = Path.cwd()
     if args.all:
         root = None
@@ -281,9 +334,10 @@ def stats_command(argv, resolve_root, git_toplevel):
         except RuntimeError:
             root = (cwd / args.root).resolve()
     try:
-        report = report_checks(read_checks(root, args.since, datetime.now(timezone.utc)))
+        report = report_checks(read_checks(root, since, datetime.now(timezone.utc)))
     except (OSError, RuntimeError, ValueError) as exc:
         parser.exit(2, f'sublime-loop stats: {exc}\n')
+    report['session_period'] = (f'--since {args.since}' if args.since is not None else 'all recorded checks')
     if args.json:
         print(json.dumps(report))
     else:

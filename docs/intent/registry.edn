@@ -497,4 +497,10 @@
    :misreadings ["A partial JVM pass permits a drop." "An ordinary assertion failure triggers fallback." "Only the last active namespace is dropped."]
    :boundaries ["Load failure" "Crash and timeout" "Caught runtime errors" "Incomplete Babashka selection" "Incomplete JVM check" "Later parity verification"]
    :tests [:test_fallback_drops_whole_selection_after_jvm_pass :test_earlier_error_then_crash :test_single_namespace_runtime_error :test_fallback_drops_nothing_without_jvm_execution :test_fallback_preserves_bb_test_verdict]
-   :rationale "docs/intent/bb-first/bb-first-design.md: shrink the verified set after a fallback only when the JVM passes the same selection."}]}
+   :rationale "docs/intent/bb-first/bb-first-design.md: shrink the verified set after a fallback only when the JVM passes the same selection."}
+  {:id :LOOP-BB-LAZY-047 :status :active
+   :ears "In a repository opted in to auto, the loop shall not start a warm JVM until a check is routed to the JVM; a run of checks all served by babashka shall start none, and the stats shall say so."
+   :misreadings ["A bare warm-jvm starts a JVM in auto mode." "A Babashka check renews the JVM idle timer." "A stats session is a separate runtime object."]
+   :boundaries ["Explicit warm-jvm --force" "Unopted and shadow repositories" "Unresolved symlink root" "The first recorded start in the selected period"]
+   :tests [:test_auto_warm_jvm_defers :test_auto_warm_jvm_force :test_non_auto_warm_jvm_unchanged :test_auto_routes :test_auto_jvm_route_cold_starts_once :test_stats_session_reports_first_start]
+   :rationale "Keep the warm JVM's memory free until a focused check actually needs it."}]}

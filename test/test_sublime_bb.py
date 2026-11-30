@@ -6,12 +6,14 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
 
 SCRIPT = Path(__file__).resolve().parent.parent / 'bin' / 'sublime-loop'
+sys.path.insert(0, str(SCRIPT.parent))
 SPEC = importlib.util.spec_from_file_location('sublime_bb', SCRIPT.with_name('sublime_bb.py'))
 bb = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(bb)

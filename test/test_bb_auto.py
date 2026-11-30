@@ -20,16 +20,24 @@ class BbAutoTests(unittest.TestCase):
         self.home = self.root / 'home'
         self.tools = self.root / 'bin'
         self.tools.mkdir()
-        self.env = dict(os.environ, HOME=str(self.home), PATH=f'{self.tools}:{os.environ["PATH"]}')
+        self.env = dict(os.environ, HOME=str(self.home), KAOCHA_SUBLIME_STATE_DIR=str(self.home / "stats"),
+                        PATH=f'{self.tools}:{os.environ["PATH"]}')
         (self.root / 'deps.edn').write_text('{}')
         self.pin = self.root / '.bb-version'
         self.focus = self.tools / 'test-focus'
         shutil.copy2(BIN / 'test-focus', self.focus)
+        shutil.copy2(BIN / 'sublime_stats.py', self.tools)
         self.script('sublime-loop', f'''
 printf '%s\n' "$*" >> calls
 case " $* " in
   *' bb-check '*|*' bb-note-jvm '*) exec {shlex.quote(str(BIN / 'sublime-loop'))} "$@" ;;
-  *' status '*) echo '{{"status": "ready"}}' ;;
+  *' status '*)
+    if [ -f cold ] && [ ! -f booted ]; then
+      echo '{{"status": "stopped"}}'
+    else
+      echo '{{"status": "ready"}}'
+    fi ;;
+  *' up '*) touch booted; echo '{{"status": "ready"}}' ;;
   *' check '*) cat jvm.json; exit "$(cat jvm-code)" ;;
   *) exit 9 ;;
 esac
@@ -119,6 +127,7 @@ esac
         self.script('bb', "# matched the pin\necho 'babashka v1.13.224'\n")
         self.assert_jvm(self.route('alpha'), 'verified list')
 
+    # INTENT-TEST: LOOP-BB-LAZY-047
     @unittest.skipUnless(NATIVE_BB, 'requires bb')
     def test_auto_routes(self):
         self.native_census()
@@ -140,7 +149,13 @@ esac
             served = self.invoke(self.focus, *options, 'alpha/passes')
             self.assertEqual(served.returncode, 0, served.stderr)
             self.assertEqual(json.loads(served.stdout)['runtime'], 'bb')
-            self.assertEqual(len((self.root / 'calls').read_text().splitlines()), 1)
+            calls = (self.root / 'calls').read_text().splitlines()
+            self.assertEqual(1, len(calls))
+            self.assertIn('bb-check', calls[0])
+            self.assertNotIn('up', calls[0].split())
+            row = json.loads((self.home / 'stats/stats.jsonl').read_text().splitlines()[-1])
+            self.assertEqual(('bb', False, False),
+                             (row['runtime'], row['jvm_started'], row['jvm_running']))
         self.assertEqual(self.invoke('git', 'init', '-q').returncode, 0)
         subdir = self.root / 'nested'
         subdir.mkdir()
@@ -149,6 +164,22 @@ esac
         self.assertEqual(json.loads(nested.stdout)['root'], str(self.root))
         forced = self.invoke(self.focus, '--root', '.', '--runtime', 'jvm', 'alpha/passes')
         self.assertEqual((forced.stdout, forced.stderr), (plain.stdout, plain.stderr))
+
+    # INTENT-TEST: LOOP-BB-LAZY-047
+    @unittest.skipUnless(NATIVE_BB, 'requires bb')
+    def test_auto_jvm_route_cold_starts_once(self):
+        self.native_census()
+        self.verify('alpha')
+        (self.root / '.bb-first').write_text('auto\n')
+        (self.root / 'cold').touch()
+        self.jvm_receipt(['jvm-only'])
+        for attempt in range(2):
+            result = self.invoke(self.focus, '--root', '.', 'jvm-only')
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertIn('jvm-only: java-class', result.stderr)
+            self.assertEqual(attempt == 0, 'COLD START' in result.stderr)
+        commands = (self.root / 'calls').read_text().splitlines()
+        self.assertEqual(1, sum(line.endswith(' up') for line in commands))
 
     @unittest.skipUnless(NATIVE_BB, 'requires bb')
     def test_auto_uses_worktree_verification(self):

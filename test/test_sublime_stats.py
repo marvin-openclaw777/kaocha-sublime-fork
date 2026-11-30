@@ -82,6 +82,27 @@ class StatsTest(unittest.TestCase):
                      'needs-jdbc: 2', 'forced-jvm: 1', 'no JVM started this session'):
             self.assertIn(line, human)
 
+    # INTENT-TEST: LOOP-BB-LAZY-047
+    def test_stats_session_reports_first_start(self):
+        self.fixture()
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()[:-1]]
+        first = next(row for row in rows if row.get('jvm_started'))
+        first['targets'] = ['a.core-test/case']
+        later = next(row for row in rows if row.get('route_reason') == 'forced-jvm')
+        later['jvm_started'] = True
+        later['targets'] = ['later.core-test']
+        self.log.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+        human = self.run_loop('stats', '--all').stdout
+        self.assertIn('session is the period shown', human)
+        self.assertIn(f"{self.root}: JVM started at {first['at']} by a.core-test (needs-jdbc)", human)
+        self.assertIn(f"{self.root.parent / 'other'}: no JVM started this session", human)
+        self.assertNotIn('later.core-test', human)
+        scoped = self.run_loop('stats', '--all', '--since', '20m').stdout
+        self.assertIn('--since 20m', scoped)
+        self.assertNotIn('JVM started at', scoped)
+        self.assertIn('no JVM started this session', scoped)
+
     def test_stats_scope(self):
         self.fixture()
         for args in (['stats'], ['--root', str(self.root), 'stats']):

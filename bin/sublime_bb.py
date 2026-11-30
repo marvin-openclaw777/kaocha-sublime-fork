@@ -20,6 +20,8 @@ import time
 import uuid
 from zipfile import BadZipFile, ZipFile
 
+from sublime_stats import record_bb, record_route_reason
+
 # INTENT: LOOP-BB-CENSUS-040
 BB_SCHEMA = 5
 SOURCE_SUFFIXES = ('.bb', '.clj', '.cljc')
@@ -567,11 +569,17 @@ def jvm_only_flag(args):
     return None
 
 
+# INTENT: LOOP-BB-LAZY-047
+def jvm_route(reason):
+    record_route_reason(reason)
+    print(f'test-focus: JVM: {reason}', file=sys.stderr, flush=True)
+    return 75
+
+
 def check(args, resolve_root, default_aliases, valid_target, render_failures):
     started = time.monotonic()
     if flag := jvm_only_flag(args):
-        print(f'test-focus: JVM: {flag}', file=sys.stderr)
-        return 75
+        return jvm_route(flag)
     names = [name for arg in args.names for name in arg.split(',') if name]
     receipt = dict(schema='dev-loop.v1', root=None, status='unknown', checks=names,
                    counts={'tests': 0, 'assertions': 0, 'pass': 0, 'fail': 0, 'error': 0, 'pending': 0},
@@ -579,12 +587,20 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
                    verification_complete=False, proof_pending=['final candidate required gates'])
     receipt['failures-omitted'] = 0
     auto = args.runtime == 'auto'
-    decision = cache = output = None
+    decision = cache = output = running = None
     with ExitStack() as resources:
         try:
             root = resolve_root(args.root, Path.cwd())
             receipt['root'] = str(root)
             state = root / '.dev-loop'
+            # A session record may be stale. Leave liveness unknown when one exists
+            # so the memory estimate counts only checks with no recorded runner.
+            try:
+                (state / 'session.json').lstat()
+            except FileNotFoundError:
+                running = False
+            except OSError:
+                pass
             candidate_cache = state / 'bb'
             if candidate_cache.is_symlink():
                 raise CensusError('cache-path', 'The bb cache must be separate from JVM receipts')
@@ -609,11 +625,9 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
                 reason = str(exc) or type(exc).__name__
                 if decision is not None:
                     reason = reason.splitlines()[0][:600]
-                    print(f'test-focus: JVM: babashka failed ({reason})', file=sys.stderr, flush=True)
                     record_fallback(args.fallback_file, receipt, getattr(exc, 'cause', 'bb-check'), reason)
-                else:
-                    print(f'test-focus: JVM: {reason}', file=sys.stderr)
-                return 75
+                    reason = f'babashka failed ({reason})'
+                return jvm_route(reason)
             receipt.update(stage='run' if decision else 'route', cause=getattr(exc, 'cause', 'bb-check'),
                            error=str(exc))
         wall = time.monotonic() - started
@@ -624,9 +638,8 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
                 write_atomic(cache / 'last-result.json', json.dumps(receipt, indent=2) + '\n')
             except OSError as exc:
                 if auto:
-                    print(f'test-focus: JVM: could not save babashka receipt: {exc}', file=sys.stderr)
                     record_fallback(args.fallback_file, receipt, 'receipt', str(exc))
-                    return 75
+                    return jvm_route(f'could not save babashka receipt: {exc}')
                 receipt.pop('path')
                 receipt.update(status='unknown', stage='receipt', error=str(exc))
         print(f'test-focus: babashka {wall:.2f} s (not authoritative: the JVM decides merges)',
@@ -636,4 +649,5 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
             output.seek(0)
             shutil.copyfileobj(output, sys.stderr.buffer)
         sys.stderr.write(render_failures(receipt))
+    record_bb(receipt, auto, running)
     return {'pass': 0, 'fail': 1, 'unknown': 2}[receipt['status']]
