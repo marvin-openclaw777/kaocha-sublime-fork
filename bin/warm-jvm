@@ -23,7 +23,14 @@ for arg in "$@"; do
     exit 0 ;;
   esac
 done
-loop="$(cd "$(dirname "$0")" && pwd)/sublime-loop"
+# INTENT: LOOP-WRAPPER-SYMLINKS-055
+script=${BASH_SOURCE[0]}
+while [ -L "$script" ]; do
+  link_dir=$(CDPATH= cd -P -- "$(dirname -- "$script")" && pwd -P)
+  script=$(readlink "$link_dir/${script##*/}")
+  [[ "$script" = /* ]] || script="$link_dir/$script"
+done
+loop="$(CDPATH= cd -P -- "$(dirname -- "$script")" && pwd -P)/sublime-loop"
 case "${1:-}" in
   --list|--reap) operation="${1#--}"; shift; exec "$loop" "$@" "$operation" ;;
 esac
