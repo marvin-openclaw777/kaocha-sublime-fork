@@ -342,7 +342,7 @@ def census_classpath(root, aliases, args):
                 directories.append(entry)
             elif stat.S_ISREG(info.st_mode) and entry.suffix == '.jar':
                 jars.append(entry)
-    return classpath, entries, directories, jars, errors
+    return classpath, entries, directories, jars, errors, dangling_links
 
 
 def census(root, aliases, args, *, pinned=None, only_missing=False, new_session=True):
@@ -363,7 +363,7 @@ def census(root, aliases, args, *, pinned=None, only_missing=False, new_session=
             binary = resolve_bb(pin)
             pinned = binary, bb_version(binary)
         binary, version = pinned
-        classpath, entries, directories, jars, errors = census_classpath(root, aliases, args)
+        classpath, entries, directories, jars, errors, dangling_links = census_classpath(root, aliases, args)
         env_key = environment_key(root, (root / 'deps.edn').read_bytes(), aliases, version, classpath)
         for path, text in ((config, '{}\n'), (classpath_path, classpath)):
             if not path.is_file() or path.read_text() != text:
