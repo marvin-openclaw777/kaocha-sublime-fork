@@ -53,14 +53,15 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
    - P1 only records `bb_version` and `bb_pinned` and allows a version mismatch. Refusal lands in P2 (LOOP-BB-PIN).
 6. **Lists (rule 5)** — candidates, verified and dropped:
    - **candidates** = the namespaces that loaded in the census.
-   - **verified** = written only by a passing parity run (P4) to
-     `~/.local/state/kaocha-sublime/bb/verified/<env_key>.json`. Schema:
-     `{"env_key": "...", "bb_version": "...", "namespaces": ["a.b-test", ...], "at": "..."}`.
+   - **verified** = written only by a passing parity run for the canonical project root and current `env_key`.
+     It lives at `~/.local/state/kaocha-sublime/bb/verified/<project>/<env_key>.json`, where `project` is the
+     first 16 hex digits of the SHA-256 of the root’s real path. Schema:
+     `{"root": "/canonical/project", "env_key": "...", "bb_version": "...", "namespaces": ["a.b-test", ...], "at": "..."}`.
    - **dropped** = one JSON line per event: `{"ns", "reason", "at", "env_key"}`.
-   - `auto` serves verified minus dropped. `--runtime bb` serves any candidate with the banner. Parity's input is all
-     candidates, dropped included, and only a parity pass for a namespace clears its drop.
-   - **opt-in:** the committed file `<root>/.bb-first` holding `auto`, written by `sublime-loop bb-opt-in` (P4), which
-     refuses without a verified list for the current `env_key`.
+   - `auto` serves verified minus dropped. `--runtime bb` serves any candidate with the banner.
+     Parity excludes drops for the current environment.
+   - **opt-in:** `sublime-loop bb-opt-in` writes `shadow` or `auto` to `<root>/.bb-first` without staging or committing it.
+     It requires a verified list for the canonical project root and current `env_key`.
 7. **Authority banner (rule 2):** any result served by bb says so on its first line, and its receipt carries
    `"runtime": "bb"` and `"authority": false`. Merge gates read only JVM receipts.
 8. **Code location:** bb code lives in a new `bin/sublime_bb.py`, so landing it does not change the warm runner's
@@ -196,9 +197,8 @@ Shared by P2a and P2b:
 ### P2b: `auto`, the pin refusal, and fallback (LOOP-BB-PIN, LOOP-BB-SHRINK)
 
 - **`auto`** serves verified minus dropped for the current `env_key`, all or nothing: one JVM target sends the
-  whole check to the JVM, and the reason names the first target and its census cause. Verified lives in
-  `~/.local/state/kaocha-sublime/bb/verified/<env_key>.json` (per user, not per checkout), so a new worktree of
-  the same project and environment is verified too.
+  whole check to the JVM, and the reason names the first target and its census cause. Verification is bound to
+  each worktree’s canonical root as described in decision 6.
   - **Change to decision 4:** `env_key` hashes the classpath with entries inside R made relative to R, so worktrees
     share the key.
 - **Pin:**
@@ -390,3 +390,16 @@ Code Director's babashka-eligible replay checks did. So the drop decision no lon
   - the same with the JVM failing: no drop;
   - a single-namespace error with the JVM passing: dropped;
   - a plain assertion failure: no fallback, no drop.
+
+## P4 parity and opt-in (LOOP-BB-PARITY-046)
+
+Parity refreshes the census for the pinned environment and checks each loadable
+test namespace once on each runtime, excluding current-environment drops.
+It requires complete per-test membership, verdict and assertion evidence from
+both runtimes. A difference reports the test and drops its namespace. A limit
+that leaves candidates unchecked cannot publish verification. A run with no
+eligible candidates is unknown.
+
+The local `.bb-first` marker defaults to `shadow` when no mode is specified.
+Writing either `shadow` or `auto` requires a passing record for the canonical
+project root and current environment. Both runtimes use their existing focused test runners.

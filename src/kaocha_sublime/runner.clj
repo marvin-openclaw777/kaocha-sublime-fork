@@ -733,6 +733,17 @@
                     :ms (/ (Math/round (/ (double nanos) 1e5)) 10.0)
                     :outcome (var-outcome node)))))
 
+;; INTENT: LOOP-BB-PARITY-046
+(defn- test-evidence [result]
+  (vec (for [node (testable/test-seq result)
+             :when (and (= :kaocha.type/var (:kaocha.testable/type node))
+                        (not (:kaocha.testable/skip node))
+                        (pos? (:kaocha.result/count node 0)))]
+         {:test (test-name (:kaocha.testable/id node))
+          :verdict (var-outcome node)
+          :assertions (reduce + (map #(get node % 0)
+                                     [:kaocha.result/pass :kaocha.result/fail :kaocha.result/error]))})))
+
 (defn slowest
   "The `n` slowest entries of `timings`, slowest first."
   [timings n]
@@ -951,6 +962,9 @@
                      (:not-loaded-namespaces receipt)
                      (assoc :not-loaded-namespaces (:not-loaded-namespaces receipt))
                      timings (assoc :test-timings (or timed []))
+                     (:test-evidence opts)
+                     (assoc :test-evidence (some-> (:result result) test-evidence)
+                            :test-evidence-complete (= :complete (:coverage receipt)))
                      perf (assoc :perf-selected (mapv str selected) :perf-tests (or timed [])))))))))))
 
 (defn -main [& _]
