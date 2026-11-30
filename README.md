@@ -16,8 +16,9 @@ test-focus some.namespace-test  (.bb-first set to auto)
       +---- parity compares both runtimes. The JVM decides merges. ----+
 ```
 
-A session can start without a warm JVM and start one only when a check needs it
-(landing).
+With `.bb-first` set to `auto`, `warm-jvm --root DIR` defers startup until a
+check needs the JVM. Run `warm-jvm --root DIR --force` to start it immediately.
+Lazy startup shipped in [#30](https://github.com/realgenekim/kaocha-sublime/pull/30).
 
 1. **Keep the project as it is.** Leave `deps.edn`, Kaocha config, and test
    files as they are. The loop reads the classpath from `clojure -Spath` with
@@ -30,12 +31,12 @@ A session can start without a warm JVM and start one only when a check needs it
    after parity passes for its current environment.
 4. **Pin one babashka version.** A missing or wrong version produces an install
    command. In auto mode the check falls back to the JVM.
-   [LOOP-BB-PIN-042](docs/intent/registry.edn#L489) · [pin tests](test/test_bb_auto.py#L99)
+   [LOOP-BB-PIN-042](docs/intent/registry.edn#L489) · [pin tests](test/test_bb_auto.py#L107)
 5. **Let the verified list shrink.** A disagreement in parity or shadow drops
    the namespace. When an automatic babashka check fails to run and the same
    JVM check passes, the selected namespaces are dropped too. Only passing
    parity can grow the list.
-   [LOOP-BB-SHRINK-043](docs/intent/registry.edn#L495) · [fallback tests](test/test_bb_auto.py#L191)
+   [LOOP-BB-SHRINK-043](docs/intent/registry.edn#L495) · [fallback tests](test/test_bb_auto.py#L222)
 
 ### How a repository opts in
 
@@ -56,7 +57,8 @@ Run these from the project root with the loop's `bin/` on your `PATH`.
    `Enabled Babashka auto in …`. Auto uses babashka when every requested
    namespace is verified and eligible. It sends other checks to the JVM.
    Commit `.bb-version` and `.bb-first` if you want to share the setting. Each
-   checkout needs its own passing parity record before auto can serve checks.
+   checkout needs its own passing parity record. Without one, `bb-opt-in`
+   refuses to write the mode and auto routes checks to the JVM.
 
 ### What does not work
 
@@ -66,56 +68,53 @@ CPU-heavy tests can be slower in babashka. Use
 
 ### Reading the stats
 
-From a scratch project on Anvil:
+A scratch project ran three auto checks after parity passed and its setup JVM
+stopped. The report path is shortened.
 
 ```text
 $ sublime-loop stats
-bb: 0 checks, median n/a, p90 n/a
-jvm: 4 checks, median 0.564 s, p90 0.663 s
-shadow: 1 checks, median 0.466 s, p90 0.466 s
-Served by bb: 0.0%
-Could be served by bb: 25.0%
-JVM starts avoided: 0
-GB-minutes of JVM not held: 0.00 (1 GB, Part A (Anvil, 978 MiB idle PSS after 20 checks))
-Shadow: 1 agree, 0 disagree, 0 skipped
-Shadow median JVM minus bb time: 0.400 s
+bb: 3 checks, median 0.069 s, p90 0.127 s
+jvm: 0 checks, median n/a, p90 n/a
+shadow: 0 checks, median n/a, p90 n/a
+Served by bb: 100.0%
+Could be served by bb: 100.0%
+JVM starts avoided: 1
+GB-minutes of JVM not held: 15.00 (1 GB, Part A (Anvil, 978 MiB idle PSS after 20 checks))
+Shadow: 0 agree, 0 disagree, 0 skipped
+Shadow median JVM minus bb time: n/a
 Disagreements: 0
-Top JVM route reasons:
-  default-jvm: 4
+Top JVM route reasons: none
+A session is the period shown (all recorded checks).
+~/…/bb-first-example: no JVM started this session
 ```
 
-This scratch run served three checks in babashka. The current direct babashka
-path returns before writing a stats row, so the report shows zero. Read
-the shares as percentages of recorded checks. A shadow comparison with a
-matching JVM record counts once in those shares.
+Median and p90 use the wall time recorded in each check. P90 is the
+nearest-rank 90th percentile. `Served by bb` counts checks answered by
+babashka. `Could be served by bb` also uses eligibility from shadow or replay.
+A shadow comparison with a matching JVM record counts once in those shares.
+The shadow breakdown shows comparisons that agreed, disagreed, or were skipped.
 
-Median and p90 use the wall time recorded in each check receipt. P90 is
-the nearest-rank 90th percentile. Shadow counts comparisons that agreed,
-disagreed, or were skipped. `Could be served by bb` includes recorded
-eligibility from shadow or replay. A JVM route reason of `default-jvm` is
-the default label in the log. It also appears here for the auto fallback.
+The report counts an avoided JVM start when a babashka check begins without
+a running JVM and outside an existing avoidance window. It estimates 1 GB
+saved for up to 15 minutes or until the next recorded JVM check for that
+project. Three nearby checks count as one window in this example. In the
+same run, checking a JVM-only namespace then lowered the estimate to
+0.09 GB-minutes.
 
-The memory figures are estimates. The report counts a new avoidance window
-when a recorded babashka check has neither a running JVM nor a JVM start,
-and estimates 1 GB saved for up to 15 minutes or until the next recorded JVM
-check for the project. `No JVM started this session` means none of the
-selected records for that root recorded a start.
+The selected period is the session. The default covers all recorded checks.
+A JVM start line shows when the first start was recorded, which namespaces
+needed it, and the route reason. Otherwise, when every record shows that
+the check started no JVM, the report says `no JVM started this session`.
 
-The JVM and shadow paths append check records to
-`~/.local/state/kaocha-sublime/stats.jsonl`. Set `KAOCHA_SUBLIME_STATE_DIR` to
-use a different directory. The check's receipt and exit code carry its result.
+The loop writes check records to `~/.local/state/kaocha-sublime/stats.jsonl`.
+Set `KAOCHA_SUBLIME_STATE_DIR` to use a different directory. The check's receipt
+and exit code carry its result.
 
 Run `sublime-loop stats` from the project root. Use `--root DIR` to select
 another project, `--all --since 24h` for the last day across projects, or
 `--json` for structured output. See the
 [direction document](docs/direction/2026-11-29-babashka-first-loop.md) for the
 experiment behind the loop.
-
-The report treats the selected period as the session and shows each project's first recorded JVM
-start or says `no JVM started this session`. The default period covers all recorded checks.
-
-For a project with `.bb-first` set to `auto`, `warm-jvm --root DIR` defers startup until a check needs
-the JVM. Run `warm-jvm --root DIR --force` to start it immediately.
 
 ## The idle timer
 

@@ -25,7 +25,8 @@ with your pinned version:
 bash <(curl -fsSL https://raw.githubusercontent.com/babashka/babashka/master/install) --version 1.13.224 --dir ~/.local/share/kaocha-sublime/bb/1.13.224
 ```
 
-Commit the pin and mode to share them. Keep `.dev-loop/` out of Git. Use
+Commit the pin and mode to share them. Keep `.dev-loop/` out of Git. In auto mode,
+`test-focus some.namespace-test` can start the JVM if the check needs it. Use
 `test-focus --root . --runtime jvm some.namespace-test` for Kaocha plugins,
 hooks, or CPU-heavy tests. See the [five rules and how to read the stats](../README.md#the-babashka-first-loop).
 

@@ -48,7 +48,7 @@ test-focus some.namespace-test
       +---- a parity run compares eligible tests. The JVM is the authority. ----+
 ```
 
-With lazy JVM startup (landing), a session whose checks all use babashka can skip JVM startup.
+With lazy JVM startup, an auto session whose checks all use babashka can skip JVM startup.
 
 ## Five rules
 
@@ -74,7 +74,7 @@ and hooks exist only on the JVM path.
 |---|---|---|
 | Census | Per repository: which namespaces and tests load, and the first cause for each that does not | merged: #19, with a fix in #24 |
 | Router | `test-focus --runtime auto\|bb\|jvm\|shadow` selects the runtime or enables background comparison | merged in #23 and #27 |
-| Lazy JVM | No warm JVM until a check needs one | landing |
+| Lazy JVM | In auto mode, `warm-jvm` defers startup until a check needs the JVM | merged in #30 |
 | Parity | Compare membership, verdict and assertion counts for eligible census namespaces before opt-in | merged in #29 |
 | Shadow mode | The JVM answers, then babashka runs the same check in the background and logs the comparison | merged in #26 |
 | Replay | Run past checks through the router to measure a real workload | merged in #28 |
