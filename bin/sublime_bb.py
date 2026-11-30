@@ -104,7 +104,10 @@ def census_key(env_key, paths, jars=()):
     for path in sorted(paths):
         content = b'unreadable'
         with suppress(OSError), path.open('rb') as file:
-            content = hashlib.file_digest(file, 'sha256').digest()
+            source_hash = hashlib.sha256()
+            for chunk in iter(lambda: file.read(1024 * 1024), b''):
+                source_hash.update(chunk)
+            content = source_hash.digest()
         fingerprints.append(digest(path, content))
     for jar in sorted(jars):
         stat = jar.stat()
