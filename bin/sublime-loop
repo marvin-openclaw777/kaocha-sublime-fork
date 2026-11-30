@@ -1688,7 +1688,7 @@ class ReceiptArgumentParser(argparse.ArgumentParser):
 
 def parse(argv):
     parser = ReceiptArgumentParser(prog='sublime-loop')
-    parser.description = 'Commands include up, status, check, down, list and reap.'
+    parser.description = 'Commands include up, status, check, down, list, reap and bb-census.'
     parser.add_argument('--root', default='.', help='Clojure project root (has deps.edn)')
     parser.add_argument('--yes', action='store_true', help='reap: send signals to eligible JVMs')
     parser.add_argument('--aliases', default=None,
@@ -1715,6 +1715,8 @@ def parse(argv):
     parser.add_argument('--fail-on-leak', action='store_true',
                         help='check: a test that returns while its background work is still running '
                              'fails (default: reported, verdict unchanged)')
+    parser.add_argument('--refresh', action='store_true', help='bb-census: probe even on a cache hit')
+    parser.add_argument('--classpath-file', help='bb-census: read classpath text from this file')
     parser.add_argument('command', nargs='?', default='status')
     parser.add_argument('names', nargs='*')
     # INTENT: LOOP-USAGE-015
@@ -1763,6 +1765,12 @@ def main(argv=None):
         index = 0 if argv[0] == 'stats' else 2
         return sublime_stats.stats_command(argv[:index] + argv[index + 1:], resolve_root, git_toplevel)
     args = parse(argv)
+    # INTENT: LOOP-BB-CENSUS-040
+    if args.command == 'bb-census':
+        from sublime_bb import main as bb_census
+        return bb_census(args, resolve_root, default_aliases)
+    if args.refresh or args.classpath_file is not None:
+        raise RuntimeError('--refresh and --classpath-file require bb-census')
     if args.command in ('list', 'reap') or args.yes:
         return inventory_command(args, argv)
     root = resolve_root(args.root, Path.cwd())
