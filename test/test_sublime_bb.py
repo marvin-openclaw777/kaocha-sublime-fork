@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -266,6 +267,7 @@ class CensusTest(unittest.TestCase):
         self.assert_source_unreadable(source)
         self.assertFalse((self.root / '.dev-loop/bb/census.json').exists())
 
+    # INTENT-TEST: LOOP-BB-DANGLING-WARN-051
     @unittest.skipUnless(shutil.which('bb'), 'bb is required')
     def test_dangling_source_links(self):
         self.write('src/core.clj', '(ns core)')
@@ -273,11 +275,12 @@ class CensusTest(unittest.TestCase):
         alias = self.base / 'alias'
         alias.symlink_to(self.root, target_is_directory=True)
         self.pathfile.write_text(str(alias / 'src'))
-        directory = self.root / 'src/missing-dir'
+        directory = self.root / 'src/datastar_kit'
         file = self.root / 'src/missing_file.clj'
-        directory.symlink_to('../shared', target_is_directory=True)
+        directory.symlink_to('../../datastar-helpers/src/datastar_kit', target_is_directory=True)
         file.symlink_to('../shared.clj')
-        expected = ['dangling-link: src/missing-dir', 'dangling-link: src/missing_file.clj']
+        paths = ['src/datastar_kit', 'src/missing_file.clj']
+        expected = [f'dangling-link: {path}' for path in paths]
 
         for cached in (False, True):
             done = self.call(root=alias)
@@ -285,34 +288,60 @@ class CensusTest(unittest.TestCase):
             receipt = json.loads(done.stdout)
             self.assertEqual(('ok', 1, 1, cached), tuple(receipt[key] for key in
                              ('status', 'namespaces_loadable', 'namespaces_total', 'cached')))
+            self.assertEqual(paths, receipt['dangling_links'])
             self.assertEqual(expected, receipt['detail'].splitlines())
+            self.assertIn('warning: dangling symlinks skipped', done.stderr)
             self.assertEqual(expected, [line.strip() for line in done.stderr.splitlines()
                                         if line.strip().startswith('dangling-link:')])
 
+        cache = Path(receipt['cache_path'])
+        before = json.loads(cache.read_text())
         file.unlink()
         done = self.call(root=alias)
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
         receipt = json.loads(done.stdout)
         self.assertTrue(receipt['cached'])
+        self.assertEqual(paths[:1], receipt['dangling_links'])
         self.assertEqual(expected[0], receipt['detail'])
 
-        self.write('shared/core.clj', '(ns missing-dir.core)')
+        target = self.base / 'datastar-helpers/src/datastar_kit/core.clj'
+        target.parent.mkdir(parents=True)
+        target.write_text('(ns datastar-kit.core)')
         done = self.call(root=alias)
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
         receipt = json.loads(done.stdout)
         self.assertEqual(2, receipt['namespaces_total'])
         self.assertFalse(receipt['cached'])
         self.assertNotIn('detail', receipt)
+        self.assertNotIn('dangling_links', receipt)
+        self.assertNotIn('warning:', done.stderr)
+        after = json.loads(cache.read_text())
+        self.assertNotEqual(before['census_key'], after['census_key'])
+        self.assertEqual(before['env_key'], after['env_key'])
+
+    def test_census_classpath_collects_dangling_entries(self):
+        src = self.write('src/core.clj', '(ns core)').parent
+        link = self.root / 'test'
+        link.symlink_to('absent', target_is_directory=True)
+        self.pathfile.write_text('test:src:not-created\n')
+        classpath = bb.census_classpath(self.root, ':test', SimpleNamespace(classpath_file=self.pathfile))
+        self.assertEqual([src], classpath.directories)
+        self.assertEqual([], classpath.errors)
+        self.assertEqual({link}, classpath.dangling_links)
 
     @unittest.skipUnless(shutil.which('bb'), 'bb is required')
     def test_dangling_classpath_entry(self):
         self.write('src/core.clj', '(ns core)')
         (self.root / 'test').symlink_to('absent', target_is_directory=True)
+        (self.root / 'src/nested').symlink_to('absent', target_is_directory=True)
         done = self.call()
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
         receipt = json.loads(done.stdout)
-        self.assertEqual(('ok', 1, 'dangling-link: test'),
-                         (receipt['status'], receipt['namespaces_loadable'], receipt['detail']))
+        self.assertEqual(('ok', 1), (receipt['status'], receipt['namespaces_loadable']))
+        self.assertEqual(['src/nested', 'test'], receipt['dangling_links'])
+        self.assertEqual('dangling-link: src/nested\ndangling-link: test', receipt['detail'])
+        self.assertIn('warning: dangling symlinks skipped', done.stderr)
+        self.assertIn('dangling-link: test', done.stderr)
 
     @unittest.skipUnless(shutil.which('bb'), 'bb is required')
     def test_source_stat_failure(self):

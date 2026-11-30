@@ -527,4 +527,10 @@
    :misreadings ["A new census authorizes auto without parity." "Shadow holds the caller open to report census errors." "Every check reruns the census."]
    :boundaries ["Concurrent first checks share one census" "Existing stale census routing" "Missing Babashka or unknown census" "Shadow worker stderr is captured in shadow.log"]
    :tests [:test_shadow_first_check_builds_census_after_answer :test_shadow_first_census_failure :test_shadow_stale_census_is_not_rebuilt :test_auto_first_check_builds_census_before_routing :test_auto_first_census_failure]
-   :rationale "An opted-in checkout should start collecting comparison evidence without an operator generating its local cache first."}]}
+   :rationale "An opted-in checkout should start collecting comparison evidence without an operator generating its local cache first."}
+  {:id :LOOP-BB-DANGLING-WARN-051 :status :active
+   :ears "When the census encounters a symlink with a missing target, it shall continue over the available inputs, return the link path in the receipt, and warn on stderr, including on cache hits."
+   :misreadings ["The warning inventory is an environment-key input."]
+   :boundaries ["A dangling classpath entry and a dangling link within a source directory" "A cached census after a missing link is removed" "A formerly missing source target becomes available"]
+   :tests [:test_dangling_source_links :test_dangling_classpath_entry :test_census_classpath_collects_dangling_entries]
+   :rationale "docs/intent/bb-first/bb-first-design.md documents the warning and cache behavior."}]}
