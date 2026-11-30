@@ -3,6 +3,11 @@
 **Adopting the warm test loop (`warm-jvm`, `test-focus`) in a repo or worktree:
 see [docs/SETUP.md](docs/SETUP.md).**
 
+**A direction being tried (2026-11-29):** route each check to babashka when its namespace loads
+there, and start a warm JVM only when a check needs one. The JVM stays the only authority, and
+nothing changes for a repository until it opts in. See
+[docs/direction/2026-11-29-babashka-first-loop.md](docs/direction/2026-11-29-babashka-first-loop.md).
+
 ## The idle timer
 
 A warm JVM stops by itself after 15 minutes with no check. It holds about 1 GB
@@ -18,9 +23,10 @@ flight. After an idle exit, `sublime-loop --root DIR status` shows `previous_exi
 until the next boot archives it. With an explicit root, `test-focus` reports why
 the JVM stopped when it cold-starts.
 
-The warm runner sets `-XX:SoftRefLRUPolicyMSPerMB=0` so the JVM clears soft
-references in Clojure's class cache eagerly and limits metaspace growth across
-reloads, as described in the [reload memory observations](docs/observations/2026-11-29-reload-growth-is-clojure-classcache.md).
+The warm runner defaults to `-XX:SoftRefLRUPolicyMSPerMB=0` to limit
+[metaspace growth across reloads](docs/observations/2026-11-29-reload-growth-is-clojure-classcache.md)
+and speed up checks (16.2% lower median on Anvil), and you can override it with
+`JAVA_OPTS` or the selected alias's `:jvm-opts`.
 
 ## The run limit
 

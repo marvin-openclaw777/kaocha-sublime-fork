@@ -16,7 +16,7 @@ bb = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(bb)
 
 
-# INTENT-TEST: LOOP-BB-CENSUS-038
+# INTENT-TEST: LOOP-BB-CENSUS-040
 class CensusTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

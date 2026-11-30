@@ -437,7 +437,7 @@
    :boundaries ["A check just below the run limit" "An overrun that never returns" "A disabled run limit" "The default transport wait can receive the run-limit verdict" "A shorter explicit transport wait" "A repeat whose last run times out"]
    :tests [:run-limit-stops-only-overrunning-checks :test_run_limit_returns_typed_receipt_and_retires_its_generation :test_focus_names_run_limit_retirement :test_run_limit_between_status_and_check_names_the_timeout :test_run_limit_launch_option :test_run_limit_takes_precedence_over_an_earlier_repeat_failure]
    :rationale "A hung check keeps its JVM busy indefinitely. The idle timer only frees JVMs between checks."}
-  {:id :LOOP-SOFTREF-036 :status :active
+  {:id :LOOP-SOFTREF-036 :status :superseded :superseded-by :LOOP-SOFTREF-038
    :ears "When the loop starts a warm runner JVM, it shall pass -XX:SoftRefLRUPolicyMSPerMB=0, so soft references held by the Clojure class cache are cleared at each collection instead of accumulating across reloads."
    :misreadings ["This fixes a leak in Kaocha. The retained classes come from Clojure's class cache." "The flag changes test verdicts. The 200 measured checks had identical verdicts."]
    :boundaries ["Warm runner startup" "The cold test gate keeps its existing JVM options" "The Java launch parser still identifies the warm runner"]
@@ -450,7 +450,13 @@
    :tests [:test_native_exclusive_runner_lock_is_obtainable :test_native_exclusive_runner_lock_excludes_both_lock_kinds :test_macos_exclusive_runner_lock_takes_flock_alone
            :test_reaps_a_superseded_generation :test_old_runner_without_session_is_reapable_when_lock_is_free :test_a_launcher_that_exits_after_the_classpath_is_an_exited_failure]
    :rationale "ks-rnl: from #8 on, every sublime-loop command on macOS waited out LOCK_WAIT_S because flock(EX) then lockf(EX) on one file returns EAGAIN on Darwin. The CI gates run on Linux, so they never saw it."}
-  {:id :LOOP-BB-CENSUS-038 :status :active
+  {:id :LOOP-SOFTREF-038 :status :active :supersedes :LOOP-SOFTREF-036
+   :ears "When the loop starts a warm runner on HotSpot, it shall default to -XX:SoftRefLRUPolicyMSPerMB=0 and allow JAVA_OPTS or the project's selected alias :jvm-opts to override it."
+   :misreadings ["A Clojure CLI -J argument acts as an overridable default."]
+   :boundaries ["Warm runner startup" "Selected alias JVM options" "JAVA_OPTS supplied at launch"]
+   :tests [:test_soft_reference_default_and_overrides]
+   :rationale "Anvil ks-d22: eager soft-reference clearing reduced metaspace use and median wall time over 600 checks."}
+  {:id :LOOP-BB-CENSUS-040 :status :active
    :ears "When asked for a census, the loop shall probe every project namespace for loading in a fresh babashka process on the project's own JVM classpath, without editing any project file, and report per namespace whether it loads, its test count, and the first cause when it does not; it shall cache the result by a key that changes whenever the classpath, aliases, babashka version or sources change."
    :misreadings ["A loadable namespace has passed its tests." "The project's bb.edn or the warm runner library contributes to the census classpath."]
    :boundaries ["Cold and cached census" "External directory and jar dependencies" "A load failure and a timed-out probe" "An optional version pin"]

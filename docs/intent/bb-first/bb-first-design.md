@@ -1,6 +1,6 @@
 # The babashka-first loop (design)
 
-Cites: new LOOP-BB-CENSUS-038 (P1). Later pieces add LOOP-BB-PIN (rule 4, lands with P2), LOOP-BB-AUTHORITY
+Cites: new LOOP-BB-CENSUS-040 (P1). Later pieces add LOOP-BB-PIN (rule 4, lands with P2), LOOP-BB-AUTHORITY
 (rule 2, P2) and LOOP-BB-SHRINK (rule 5, P2/P4); numbers are assigned when they land.
 Order: `~/.local/state/watch-seat/orders/kao0-bb-first-loop.md`. Gene, verbatim: "go!  holy cow!!!"
 Pre-review (Fable, 2026-11-30): CHANGES, 12 findings, all folded in below; experiments on bb 1.12.209.
@@ -97,7 +97,7 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
 - `--classpath-file F` is the seam: it uses F's text instead of `clojure -Spath`, so the native test needs only bb.
 - **Not in P1:** the pin refusal, routing, verified, dropped, opt-in, stats.
 
-## Tests (first; linked from LOOP-BB-CENSUS-038)
+## Tests (first; linked from LOOP-BB-CENSUS-040)
 
 - **Unit tests:**
   - classifier rules 1–7, on error texts captured from real bb 1.13.224 (keep the captured strings in the test,
