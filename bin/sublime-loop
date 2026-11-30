@@ -39,6 +39,9 @@ RUNNER_NS = 'kaocha-sublime.runner'
 GENERATION_PROP = '-Ddev.loop.generation='
 ROOT_PROP = '-Ddev.loop.root='
 IDLE_PROP = '-Ddev.loop.idle-minutes='
+# INTENT: LOOP-RECYCLE-METASPACE-048
+RECYCLE_PROP = '-Ddev.loop.recycle-metaspace-mib='
+DEFAULT_RECYCLE_METASPACE_MIB = 300
 DEFAULT_IDLE_MINUTES = 15
 DEFAULT_MAX_CHECK_MINUTES = 15
 LIBRARY_ALIAS = ':kaocha-sublime/library'
@@ -60,13 +63,16 @@ def library_sdeps(library=LIBRARY):
 
 
 def runner_command(root, aliases, generation, library=LIBRARY, *, idle_minutes=DEFAULT_IDLE_MINUTES,
-                   max_check_minutes=DEFAULT_MAX_CHECK_MINUTES):
+                   max_check_minutes=DEFAULT_MAX_CHECK_MINUTES,
+                   recycle_metaspace_mib=DEFAULT_RECYCLE_METASPACE_MIB):
     if not 0 <= idle_minutes < 2**63:
         raise ValueError('--idle-minutes must be within the nonnegative JVM long range')
+    if not 0 <= recycle_metaspace_mib < 2**63:
+        raise ValueError('--recycle-metaspace-mib must be within the nonnegative JVM long range')
     return ['clojure', '-Sdeps', library_sdeps(library), '-J-Xms64m', '-J-Xmx512m',
             '-J' + GENERATION_PROP + generation, '-J' + ROOT_PROP + str(root),
             '-J' + IDLE_PROP + str(idle_minutes), '-J-Ddev.loop.max-check-minutes=' + str(max_check_minutes),
-            '-M' + aliases + LIBRARY_ALIAS]
+            '-J' + RECYCLE_PROP + str(recycle_metaspace_mib), '-M' + aliases + LIBRARY_ALIAS]
 
 
 def default_aliases(root):
@@ -703,7 +709,7 @@ def runner_rows(output, read=read_argv, start=runner_start):
             continue
         pid, age, rss, command = fields[0], fields[6], fields[7], fields[9]
         process_id = int(pid)
-        generation = root = ttl = identity = None
+        generation = root = ttl = recycle = identity = None
         with suppress(OSError, IndexError, ValueError):  # Keep candidates with unavailable kernel evidence.
             ticks = start(process_id)
             argv, env = read(process_id)
@@ -719,10 +725,14 @@ def runner_rows(output, read=read_argv, start=runner_start):
                         and os.path.isabs(roots[0]) and (not idles or len(idles) == 1 and re.fullmatch(r'[0-9]{1,19}', idles[0])
                              and int(idles[0]) < 2**63)):
                     generation, root, ttl = gens[0], roots[0], idles[0] if idles else None
+                    thresholds = [arg[len(RECYCLE_PROP):] for arg in options if arg.startswith(RECYCLE_PROP)]
+                    if len(thresholds) == 1 and re.fullmatch(r'[0-9]{1,19}', thresholds[0]):
+                        threshold = int(thresholds[0])
+                        recycle = threshold if threshold < 2**63 else None
                     identity = (ticks, tuple(argv))
         yield {'pid': int(pid), 'start': ' '.join(fields[1:6]), 'age': age, 'rss_kib': int(rss),
                'generation': generation, 'root': root, 'idle_minutes': int(ttl) if ttl is not None else None,
-               '_identity': identity}
+               'recycle_metaspace_mib': recycle, '_identity': identity}
 
 # INTENT: LOOP-IDLE-RESET-033
 @contextmanager
@@ -880,7 +890,7 @@ def inventory_command(args, argv):
     status = 'unknown' if any(row.get('action') == 'unconfirmed' for row in rows) else 'ready'
     for row in rows:
         row.pop('_identity', None)
-        if args.command == 'list':
+        if args.command in ('list', 'ps'):
             if row['check_in_flight']:
                 detail = 'check in flight'
             elif row['idle_minutes'] == 0:
@@ -890,6 +900,9 @@ def inventory_command(args, argv):
                 detail = f"idle for {int(row['idle_s'] // 60)} min, stops in {remaining} min"
             else:
                 detail = row['disposition']
+            recycle = row.get('recycle_metaspace_mib')
+            if recycle is not None:
+                detail += ', metaspace recycle ' + (f'at {recycle} MiB' if recycle else 'off')
             print(f"pid={row['pid']} root={row['root']} {detail}", file=sys.stderr)
     print(json.dumps({'schema': 'dev-loop.v1', 'status': status, 'runners': rows}))
     return 0 if status == 'ready' else 2
@@ -1227,7 +1240,7 @@ def read_transport(path, request_id):
 
 class Loop:
     def __init__(self, root, aliases, env, explicit_aliases=False, *, idle_minutes=DEFAULT_IDLE_MINUTES,
-                 max_check_minutes=None):
+                 max_check_minutes=None, recycle_metaspace_mib=None):
         self.load = load_per_core
         self.clock = time.monotonic
         self.sleep = time.sleep
@@ -1237,6 +1250,7 @@ class Loop:
         self.env = env
         self.idle_minutes = idle_minutes
         self.max_check_minutes = max_check_minutes
+        self.recycle_metaspace_mib = recycle_metaspace_mib
         self.run = root / '.dev-loop'
         self.session_path = self.run / 'session.json'
         self.taint = self.run / 'tainted'
@@ -1420,9 +1434,13 @@ class Loop:
         max_minutes = self.max_check_minutes
         if max_minutes is None:
             max_minutes = (self.previous_exit or {}).get('max_check_minutes', DEFAULT_MAX_CHECK_MINUTES)
+        recycled = self.previous_exit if (self.previous_exit or {}).get('reason') == 'recycle-metaspace' else None
+        recycle = self.recycle_metaspace_mib
+        if recycle is None:
+            recycle = (recycled or {}).get('recycle_metaspace_mib', DEFAULT_RECYCLE_METASPACE_MIB)
         command = runner_command(self.root, self.aliases, generation, idle_minutes=self.idle_minutes,
-                                 max_check_minutes=max_minutes)
-        if self.previous_exit:
+                                 max_check_minutes=max_minutes, recycle_metaspace_mib=recycle)
+        if self.previous_exit and not recycled:
             (self.run / 'exit.json').replace(self.run / f"exit-{self.previous_exit['generation']}.json")
         owner = session_owner()
         log_path = self.run / 'boot.log'
@@ -1459,10 +1477,14 @@ class Loop:
                 session['aliases'] = self.aliases
                 session['jvm_commit'] = jvm_commit
                 session['owner'] = owner
+                if recycled:
+                    session['previous_exit'] = recycled
                 self.jvm_commit = jvm_commit
                 tmp = self.run / 'session.json.tmp'
                 tmp.write_text(json.dumps(session))
                 tmp.replace(self.session_path)
+                if recycled:
+                    (self.run / 'exit.json').replace(self.run / f"exit-{recycled['generation']}.json")
                 self.taint.unlink(missing_ok=True)
                 self.attest(session, spawned=True)
                 timer = (f"stops by itself after {self.idle_minutes} minutes with no check. "
@@ -1501,6 +1523,25 @@ class Loop:
                 group_may_be_running = True
         raise BootTimeout(log_path, seconds, start_load, end_load, group_may_be_running, session_error)
 
+    # INTENT: LOOP-RECYCLE-REPLY-049
+    def report_previous_recycle(self, session, receipt):
+        previous = session.get('previous_exit')
+        if not previous:
+            return
+        receipt['previous_exit'] = previous
+        if receipt.get('status') != 'pass' or self.taint.exists():
+            return
+        # The CLI lock also excludes watchdog retirement while updating the live record.
+        with suppress(OSError, ValueError):
+            current = json.loads(self.session_path.read_text())
+            if (isinstance(current, dict) and current.get('generation') == session['generation']
+                    and current.get('previous_exit') == previous
+                    and not self.read_previous_exit(current)):
+                del current['previous_exit']
+                tmp = self.run / 'session.json.tmp'
+                tmp.write_text(json.dumps(current))
+                tmp.replace(self.session_path)
+
     def command(self, command, names, options=None):
         if command == 'up':
             session, stale = self.boot()
@@ -1527,10 +1568,22 @@ class Loop:
         if command == 'status':
             return dict(session, status='tainted' if self.taint.exists() else 'ready')
         if command == 'check':
-            return self.check(session, names, **(options or {}))
+            receipt = self.check(session, names, **(options or {}))
+            self.report_previous_recycle(session, receipt)
+            if receipt.get('recycle_due') is True:
+                # The transport reply (including every run in a repeat) arrived while we
+                # held the CLI lock. The runner may now retire before the next check.
+                try:
+                    self.evaluate(session, '(' + RUNNER_NS + '/recycle-after-check!)')
+                except Exception as exc:
+                    if (self.read_previous_exit(session) or {}).get('reason') != 'recycle-metaspace':
+                        print(f'sublime-loop: could not confirm metaspace retirement: {exc}',
+                              file=sys.stderr)
+            return receipt
         raise RuntimeError('use up, status, check or down')
 
-    def run_once(self, session, names, reload, perf, slowest, timings, repair_stale=False, fail_on_leak=False, test_evidence=False):
+    def run_once(self, session, names, reload, perf, slowest, timings, repair_stale=False,
+                 fail_on_leak=False, test_evidence=False, count_check=True):
         """One runner check!: taint while in flight, untaint on a terminal result."""
         before = fingerprint(self.root)
         self.taint.write_text('check in flight; terminal result not yet received\n')
@@ -1538,6 +1591,8 @@ class Loop:
             'true' if reload else 'false', 'true' if perf else 'false', slowest, 'true' if timings else 'false')
         if test_evidence:
             options = options[:-1] + ' :test-evidence true}'
+        if not count_check:
+            options = options[:-1] + ' :count-check false}'
         if repair_stale:
             # INTENT: LOOP-STALE-REPAIR-012
             options = options[:-1] + ' :repair-stale true}'
@@ -1633,7 +1688,7 @@ class Loop:
             # edit that landed while the previous run was in flight.
             reload = index == 0 or fingerprint(self.root) != loaded
             receipt, before, after, terminal = self.run_once(session, names, reload, perf, slowest, True,
-                                                             repair_stale, fail_on_leak)
+                                                             repair_stale, fail_on_leak, False, index == 0)
             if first is None:
                 first = before
             if reload:
@@ -1659,6 +1714,11 @@ class Loop:
         else:
             base = next((r for r in receipts if r.get('status') != 'pass'), last)
         receipt = dict(base)
+        # The verdict may come from an earlier failure. Retirement uses the final sample.
+        for key in ('recycle_due', 'metaspace_mib'):
+            receipt.pop(key, None)
+            if key in last:
+                receipt[key] = last[key]
         if complete:
             receipt['status'] = 'stale' if changed else ('pass' if verdict == 'stable-pass' else 'fail')
         receipt['repeat'] = {
@@ -1691,7 +1751,7 @@ class ReceiptArgumentParser(argparse.ArgumentParser):
 
 def parse(argv):
     parser = ReceiptArgumentParser(prog='sublime-loop')
-    parser.description = ('Commands include up, status, check, down, list, reap, bb-census, '
+    parser.description = ('Commands include up, status, check, down, list (ps), reap, bb-census, '
                           'bb-check, bb-note-jvm, bb-shadow, stats, replay, parity and bb-opt-in.')
     parser.add_argument('--root', default='.', help='Clojure project root (has deps.edn)')
     parser.add_argument('--yes', action='store_true', help='reap: send signals to eligible JVMs')
@@ -1704,6 +1764,9 @@ def parse(argv):
                         help='up: idle timeout for a new JVM (default 15, 0 disables)')
     parser.add_argument('--max-check-minutes', type=lambda value: minutes_arg(value, '--max-check-minutes'),
                         metavar='N', help='up: run limit for one check (default 15, 0 disables)')
+    parser.add_argument('--recycle-metaspace-mib',
+                        type=lambda value: minutes_arg(value, '--recycle-metaspace-mib'), metavar='MIB',
+                        help='up: recycle after a check at this used Metaspace (default 300, 0 disables)')
     parser.add_argument('--timeout', type=positive_timeout, default=None, metavar='SECONDS',
                         help='check: explicit run receipt wait budget')
     parser.add_argument('--repeat', metavar='N',
@@ -1816,7 +1879,7 @@ def main(argv=None):
         raise RuntimeError('bb routing options require bb-check or bb-note-jvm')
     if args.refresh or args.classpath_file is not None:
         raise RuntimeError('--refresh and --classpath-file require bb-census')
-    if args.command in ('list', 'reap') or args.yes:
+    if args.command in ('list', 'ps', 'reap') or args.yes:
         return inventory_command(args, argv)
     root = resolve_root(args.root, Path.cwd())
     explicit = args.aliases is not None
@@ -1830,7 +1893,7 @@ def main(argv=None):
             raise RuntimeError('--env expects KEY=VALUE: ' + item)
         env[key] = value.replace('{state_dir}', str(root / '.dev-loop'))
     loop = Loop(root, aliases, env, explicit, idle_minutes=args.idle_minutes,
-                max_check_minutes=args.max_check_minutes)
+                max_check_minutes=args.max_check_minutes, recycle_metaspace_mib=args.recycle_metaspace_mib)
     loop.run.mkdir(exist_ok=True)
     start = time.monotonic()
     names = [n for arg in args.names for n in arg.split(',') if n]
@@ -1853,8 +1916,10 @@ def main(argv=None):
         if load is not None:
             loop.run_budget = run_budget(load['per_core'], args.timeout)
         try:
-            if args.command in ('up', 'status') and not loop.session_path.exists():
-                loop.previous_exit = loop.read_previous_exit()
+            if args.command in ('up', 'status', 'check') and not loop.session_path.exists():
+                previous = loop.read_previous_exit()
+                if args.command != 'check' or (previous or {}).get('reason') == 'recycle-metaspace':
+                    loop.previous_exit = previous
             receipt = loop.command(args.command, names, check_options(args))
         except Unverified as exc:
             receipt = {'status': 'unverified', 'error': str(exc), 'evidence': exc.evidence,

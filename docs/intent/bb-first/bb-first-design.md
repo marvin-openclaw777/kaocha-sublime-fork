@@ -220,7 +220,13 @@ Shared by P2a and P2b:
 In a project with `.bb-first` set to `auto`, `warm-jvm --root R` prints that it has deferred startup.
 `warm-jvm --root R --force` starts or confirms the runner immediately. A check served by Babashka returns
 before the JVM lifecycle commands. The first JVM-routed check uses the existing `COLD START` path with the
-usual idle timer and check limit.
+usual idle timer and check limit, and can recycle at its Metaspace threshold
+after a JVM check reply (LOOP-RECYCLE-METASPACE-048).
+
+The runner samples used Metaspace inside the check and adds a recycle signal to the reply
+when the threshold is reached. For repeats the launcher uses the final run's sample and
+waits for all runs before requesting retirement. A check below the threshold requires no
+retirement request (LOOP-RECYCLE-REPLY-049).
 
 A stats session is the period of recorded checks selected by `--since`, or the entire available log by
 default. Per root, the summary shows the first recorded start with its time, selected namespaces and route

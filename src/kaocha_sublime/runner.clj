@@ -32,6 +32,7 @@
    [kaocha-sublime.stale :as stale]
    [nrepl.server :as nrepl])
   (:import [java.io RandomAccessFile]
+           [java.lang.management ManagementFactory MemoryPoolMXBean]
            [java.nio.file CopyOption Files StandardCopyOption]
            [java.nio.file.attribute FileTime]
            [java.time Instant]
@@ -266,6 +267,17 @@
 (defn- idle-minutes []
   (Long/parseLong (System/getProperty "dev.loop.idle-minutes" "15")))
 
+(defn- retire! [dir generation exit shutdown!]
+  (println "DEV_LOOP_EXIT" (write-json exit))
+  (try
+    (let [session (io/file dir "session.json")]
+      (when (own-session? session generation)
+        (let [temp (io/file dir "exit.tmp")]
+          (spit temp (write-json (assoc exit :at (str (Instant/now)) :generation generation)))
+          (move-state! temp (io/file dir "exit.json")))
+        (move-state! session (io/file dir "session.exited.json"))))
+    (finally (shutdown!))))
+
 (defn- watchdog-step! [dir generation activity clock root-exists? ttl-ms channel shutdown!]
   (when-let [[lock exit] (watchdog-tick! activity clock root-exists? ttl-ms
                                         (fn [exit]
@@ -273,16 +285,52 @@
                                             (swap! activity assoc :exiting? true)
                                             [lock exit])))]
     (with-open [_ lock]
-      (println "DEV_LOOP_EXIT" (write-json exit))
-      (try
-        (let [session (io/file dir "session.json")]
-          (when (own-session? session generation)
-            (let [temp (io/file dir "exit.tmp")]
-              (spit temp (write-json (assoc exit :at (str (Instant/now)) :generation generation
-                                            :idle_minutes (idle-minutes))))
-              (move-state! temp (io/file dir "exit.json")))
-            (move-state! session (io/file dir "session.exited.json"))))
-        (finally (shutdown!))))))
+      (retire! dir generation (assoc exit :idle_minutes (idle-minutes)) shutdown!))))
+
+;; INTENT: LOOP-RECYCLE-METASPACE-048
+(def ^:private bytes-per-mib (* 1024 1024))
+
+(defn recycle-metaspace? [used-bytes threshold-mib]
+  (boolean (and (pos? threshold-mib) (some? used-bytes)
+                (>= (quot used-bytes bytes-per-mib) threshold-mib))))
+
+(defn- recycle-metaspace-mib []
+  (Long/parseLong (System/getProperty "dev.loop.recycle-metaspace-mib" "300")))
+
+(defn- used-metaspace-bytes []
+  (some (fn [^MemoryPoolMXBean pool]
+          (when (= "Metaspace" (.getName pool))
+            (some-> (.getUsage pool) .getUsed)))
+        (ManagementFactory/getMemoryPoolMXBeans)))
+
+;; INTENT: LOOP-RECYCLE-REPLY-049
+(defn- with-recycle-decision [reply count-check?]
+  (let [{:keys [recycle-metaspace-mib check-count]} @lifetime]
+    (if (pos? (or recycle-metaspace-mib 0))
+      (let [used (used-metaspace-bytes)
+            completed (if count-check? (inc check-count) check-count)
+            due (when (recycle-metaspace? used recycle-metaspace-mib)
+                  (quot used bytes-per-mib))]
+        (swap! lifetime assoc :check-count completed :recycle-due-mib due)
+        (cond-> reply due (assoc :recycle_due true :metaspace_mib due)))
+      reply)))
+
+(defn recycle-after-check!
+  "Called by the lock-owning launcher after the final reply signals retirement."
+  ([] (recycle-after-check! (:shutdown! @lifetime)))
+  ([shutdown!]
+   (let [generation (:generation identity-data)]
+     (when-let [[dir exit]
+                (locking runner-lock
+                  (let [{:keys [session check-count recycle-metaspace-mib max-check-minutes
+                                exiting? recycle-due-mib]} @lifetime]
+                    (when (and recycle-due-mib (not exiting?) (own-session? session generation))
+                      (swap! lifetime assoc :exiting? true)
+                      [(.getParentFile ^java.io.File session)
+                       {:reason :recycle-metaspace :metaspace_mib recycle-due-mib
+                        :check_count check-count :recycle_metaspace_mib recycle-metaspace-mib
+                        :max_check_minutes (or max-check-minutes 15)}])))]
+       (retire! dir generation exit shutdown!)))))
 
 (defn- wait-for-watchdog-sample! [] (Thread/sleep 30000))
 
@@ -290,18 +338,20 @@
   (let [dir (io/file (:root identity-data) ".dev-loop")
         ttl-ms (.toMillis TimeUnit/MINUTES (idle-minutes))
         channel (.getChannel (RandomAccessFile. (io/file dir "lock") "rw"))
-        check-lock (io/file dir "check.lock")]
+        check-lock (io/file dir "check.lock")
+        shutdown! #(try (nrepl/stop-server server) (finally (System/exit 0)))]
     (.createNewFile check-lock)
     (reset! lifetime {:session (io/file dir "session.json") :check-lock check-lock
-                      :max-check-minutes (max-check-minutes) :last-activity (monotonic-ms)})
+                      :max-check-minutes (max-check-minutes) :last-activity (monotonic-ms)
+                      :recycle-metaspace-mib (recycle-metaspace-mib) :check-count 0
+                      :shutdown! shutdown!})
     (doto (Thread.
            (fn []
              (while true
                (wait-for-watchdog-sample!)
                (try
                  (watchdog-step! dir (:generation identity-data) lifetime monotonic-ms
-                                 #(.isDirectory (.getParentFile dir)) ttl-ms channel
-                                 #(try (nrepl/stop-server server) (finally (System/exit 0))))
+                                 #(.isDirectory (.getParentFile dir)) ttl-ms channel shutdown!)
                  (catch Exception e
                    (println "DEV_LOOP_WATCHDOG" (.getMessage e))))))
            "kaocha-sublime-watchdog")
@@ -817,7 +867,9 @@
   ([namespaces] (check! namespaces {}))
   ([namespaces opts]
    (let [running (volatile! namespaces)]
-     (with-check-activity #(with-run-limit running (fn [] (run-check! namespaces opts running)))))))
+     (with-check-activity
+       #(with-recycle-decision (with-run-limit running (fn [] (run-check! namespaces opts running)))
+          (:count-check opts true))))))
 
 (defn- run-check! [namespaces {:keys [reload perf timings] :or {reload true} :as opts} running]
      (let [requested (mapv symbol namespaces)
@@ -969,7 +1021,8 @@
 
 (defn -main [& _]
   (let [server (nrepl/start-server :bind "127.0.0.1" :port 0)
-        receipt (assoc identity-data :port (:port server) :max_check_minutes (max-check-minutes))
+        receipt (assoc identity-data :port (:port server) :max_check_minutes (max-check-minutes)
+                       :recycle_metaspace_mib (recycle-metaspace-mib))
         dir (doto (io/file ".dev-loop") .mkdirs)
         target (io/file dir "session.json")
         temp (io/file dir "session.tmp")]

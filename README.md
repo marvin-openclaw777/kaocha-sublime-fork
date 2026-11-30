@@ -136,6 +136,18 @@ The warm runner defaults to `-XX:SoftRefLRUPolicyMSPerMB=0` to limit
 and speed up checks (16.2% lower median on Anvil), and you can override it with
 `JAVA_OPTS` or the selected alias's `:jvm-opts`.
 
+## Metaspace recycling
+
+The warm runner measures used Metaspace inside the focused check. At 300 MiB
+by default, the reply signals retirement. A repeat finishes all its runs, and the
+launcher uses the final run's measurement to decide whether to retire the JVM.
+The next `test-focus --root DIR` reports the measured MiB and check
+count in its COLD START message and under `previous_exit` in the JSON receipt.
+
+Use `--recycle-metaspace-mib N` with `sublime-loop up`, `warm-jvm` or the
+`test-focus` command that starts the JVM. Use 0 to disable recycling.
+`sublime-loop ps` (also `list`) shows the threshold alongside the idle timer.
+
 ## The run limit
 
 A warm JVM stops a single check that reaches 15 minutes, including time spent
