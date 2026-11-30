@@ -1717,6 +1717,9 @@ def parse(argv):
     if any(arg in ('--help', '-h') for arg in argv):
         parser.print_help()
         parser.exit(0)
+    # Python 3.10's parse_args cannot resume collecting names after command options.
+    if argv[:1] == ['bb-check'] or any(arg == '--runtime' or arg.startswith('--runtime=') for arg in argv):
+        return parser.parse_intermixed_args(argv)
     return parser.parse_args(argv)
 
 
