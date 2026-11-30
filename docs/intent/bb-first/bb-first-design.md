@@ -250,14 +250,17 @@ the basename of R or its Git top level. Existing symlink aliases to either direc
 `--all-lines` includes other repositories and unattributed rows.
 `--limit N` takes the first N matching rows in file order.
 
-Replay refreshes the census for the selected aliases and reports lines naming namespaces absent from it as
+Replay checks the source-keyed census for the selected aliases, rebuilding it when inputs change. It reports
+lines naming namespaces absent from the census as
 stale. When the census is unavailable it reports the stale count as unknown. It uses the router's candidate
 list and honors an existing Babashka version pin. A stale or JVM-only selection gets a normal warm JVM check and a
 route reason. A candidate selection also runs in Babashka. Replay compares verdict and assertion count, plus
-test membership when both receipts expose it. Replay leaves project source, configuration, and dropped
+test membership when both receipts expose it. Eligibility in a completed replay requires valid test and assertion
+counts from both runs. Incomplete comparisons have their own tally. Replay leaves project source, configuration, and dropped
 namespaces untouched.
 
-`--dry-run` reports routing counts without running checks or starting a warm JVM. Actual replay requires a
+`--dry-run` reports candidate routing counts. It can populate the census cache without running test checks or
+starting a warm JVM. Actual replay requires a
 ready warm JVM or `--yes-start-jvm`. Each completed check appends one stats row with `replay: true` and the
 invocation ID. Replay prints the normal stats report for that invocation, including the median for each
 runtime across the paired checks.

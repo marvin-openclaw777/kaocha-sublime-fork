@@ -157,7 +157,8 @@ def report_checks(checks):
             times[runtime].append(wall)
         by_root[row['root']].append((at, row))
         served += runtime == 'bb'
-        eligible += runtime in ('bb', 'shadow') or row.get('replay_eligible') is True
+        eligible += (runtime == 'bb' or (runtime == 'shadow' and row.get('skip_reason') != 'incomplete-evidence')
+                     or row.get('replay_eligible') is True)
         if row.get('replay') is True and row.get('replay_eligible') is True:
             for side, samples in replay_times.items():
                 pair = row.get(side)

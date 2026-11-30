@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -172,3 +174,69 @@ class ReplayTest(unittest.TestCase):
         bb = self.receipt(tests=['x.ok-test/bar'])
         self.assertFalse(self.replay.comparison(jvm, bb)['agree'])
         self.assertTrue(self.replay.comparison(jvm, self.receipt())['agree'])
+
+    def test_incomplete_comparisons_are_not_eligible(self):
+        for jvm, bb in (
+                ({'status': 'fail', 'stage': 'reload'}, {'status': 'unknown', 'cause': 'timeout'}),
+                (self.receipt(), {'status': 'unknown', 'counts': self.receipt()['counts']}),
+                (self.receipt(), {'status': 'pass', 'counts': {'tests': 1}}),
+                (self.receipt(), {'status': 'pass', 'counts': {'tests': 0, 'assertions': 2}}),
+        ):
+            with self.subTest(jvm=jvm, bb=bb):
+                pair = self.replay.comparison(jvm, bb)
+                self.assertIsNone(pair['agree'])
+                self.assertEqual(pair['skip_reason'], 'incomplete-evidence')
+
+        self.bb.side_effect = self.replay.sublime_bb.CensusError('timeout', 'babashka timed out')
+        code, output, _ = self.run_replay('--limit', '1')
+        self.assertEqual(code, 0)
+        self.assertIn('BB eligible: 0, agree: 0, disagree: 0, incomplete: 1', output)
+        self.assertIn('Could be served by bb: 0.0%', output)
+        row = json.loads(self.log.read_text())
+        self.assertIs(row['replay_eligible'], False)
+        self.assertIsNone(row['agree'])
+
+
+@unittest.skipUnless(os.environ.get('KAOCHA_SUBLIME_NATIVE_CLOJURE') == '1'
+                     and all(shutil.which(tool) for tool in ('bb', 'clojure', 'clj-nrepl-eval')),
+                     'requires opt-in native Babashka and warm JVM tools')
+class NativeReplayTest(unittest.TestCase):
+    def test_native_replay_preserves_project_and_latest_receipt(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = directory / 'sample'
+        (root / 'test').mkdir(parents=True)
+        project = {
+            'deps.edn': '{:aliases {:test {:extra-paths ["test"]}}}\n',
+            'tests.edn': '#kaocha/v1 {:tests [{:id :unit :test-paths ["test"]}]}\n',
+            'test/sample_test.clj': (
+                '(ns sample-test (:require [clojure.test :refer [deftest is]]))\n'
+                '(deftest works (is (= 1 1)))\n'),
+        }
+        for file, content in project.items():
+            (root / file).write_text(content)
+        source = directory / 'history.tsv'
+        source.write_text(f'timestamp\tcwd\tnamespaces\n\t{root}\tsample-test/works\n')
+        state = directory / 'stats'
+        env = dict(os.environ, KAOCHA_SUBLIME_STATE_DIR=str(state))
+
+        def run(*args):
+            return subprocess.run([SCRIPT, '--root', str(root), *args], cwd=root, env=env,
+                                  capture_output=True, text=True, timeout=90)
+
+        self.addCleanup(run, 'down')
+        ready = run('up')
+        self.assertEqual(ready.returncode, 0, ready.stdout + ready.stderr)
+        latest = root / '.dev-loop/last-result.json'
+        before = latest.read_bytes()
+        replay = run('replay', '--from', str(source))
+        self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
+        self.assertIn('BB eligible: 1, agree: 1, disagree: 0, incomplete: 0', replay.stdout)
+        self.assertEqual(latest.read_bytes(), before)
+        self.assertEqual({str(path.relative_to(root)): path.read_text()
+                          for path in root.rglob('*') if path.is_file()
+                          and path.relative_to(root).parts[0] not in ('.dev-loop', '.cpcache')}, project)
+        rows = [json.loads(line) for line in (state / 'stats.jsonl').read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertIs(rows[0]['replay'], True)
+        self.assertIs(rows[0]['agree'], True)
+        self.assertEqual([rows[0][side]['assertions'] for side in ('jvm', 'bb')], [1, 1])

@@ -66,13 +66,19 @@ def jvm_command(script, root, aliases, focus, command, *args):
                                              KAOCHA_SUBLIME_REPLAY_CHECK='1'),
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
     try:
-        return json.loads(done.stdout)
-    except ValueError as exc:
-        raise RuntimeError(f'JVM {command} produced no receipt (exit {done.returncode})') from exc
+        receipt = json.loads(done.stdout)
+        if isinstance(receipt, dict) and isinstance(receipt.get('status'), str):
+            return receipt
+    except ValueError:
+        pass
+    return dict(status='unknown', cause='no-receipt',
+                error=f'JVM {command} produced no valid receipt (exit {done.returncode})')
 
 
 def outcome(receipt):
-    counts = receipt.get('counts') or {}
+    counts = receipt.get('counts')
+    if not isinstance(counts, dict):
+        counts = {}
     parts = [counts.get(key) for key in ('pass', 'fail', 'error')]
     assertions = sum(parts) if all(type(part) is int for part in parts) else counts.get('assertions')
     verdict = receipt.get('status')
@@ -93,12 +99,22 @@ def membership(receipt):
     return None
 
 
+def complete(receipt, result):
+    tests = result['counts'].get('tests')
+    assertions = result['assertions']
+    return (receipt.get('status') in ('pass', 'fail') and type(tests) is int and tests > 0
+            and type(assertions) is int and assertions >= 0)
+
+
 def comparison(jvm, bb):
     jvm_out, bb_out = outcome(jvm), outcome(bb)
-    jvm_tests, bb_tests = membership(jvm), membership(bb)
-    agree = (all(jvm_out[key] == bb_out[key] for key in ('verdict', 'assertions'))
-             and (jvm_tests is None or bb_tests is None or jvm_tests == bb_tests))
-    return dict(jvm=jvm_out, bb=bb_out, agree=agree)
+    pair = dict(jvm=jvm_out, bb=bb_out, agree=None, skip_reason='incomplete-evidence')
+    if complete(jvm, jvm_out) and complete(bb, bb_out):
+        jvm_tests, bb_tests = membership(jvm), membership(bb)
+        pair.update(skip_reason=None,
+                    agree=(all(jvm_out[key] == bb_out[key] for key in ('verdict', 'assertions'))
+                           and (jvm_tests is None or bb_tests is None or jvm_tests == bb_tests)))
+    return pair
 
 
 def last_jvm_step(focus):
@@ -163,8 +179,8 @@ def replay_lines(args, script, root, aliases, selected, totals, replay_id):
                     route, reason = candidate, 'candidate'
                 except ROUTE_ERRORS as exc:
                     reason = ' '.join(str(exc).split())
-            results['eligible'] += route is not None
             if args.dry_run:
+                results['eligible'] += route is not None
                 continue
             focus.unlink(missing_ok=True)
             receipt = jvm_command(script, root, aliases, focus, 'check', *names)
@@ -173,11 +189,16 @@ def replay_lines(args, script, root, aliases, selected, totals, replay_id):
             row = sublime_stats.jvm_row(receipt, names, not started and step.get('running') is True,
                                         started, step.get('env_key'))
             started = False
-            row.update(replay=True, replay_id=replay_id, replay_eligible=route is not None, route_reason=reason)
+            row.update(replay=True, replay_id=replay_id, replay_eligible=False, route_reason=reason)
             if route is not None:
                 bb, version, env_key = run_bb(route, root, names)
                 row.update(runtime='shadow', bb_version=version, env_key=env_key, **comparison(receipt, bb))
-                results['agree' if row['agree'] else 'disagree'] += 1
+                row['replay_eligible'] = row['agree'] is not None
+                if row['replay_eligible']:
+                    results['eligible'] += 1
+                    results['agree' if row['agree'] else 'disagree'] += 1
+                else:
+                    results['incomplete'] += 1
             sublime_stats.append_check(row)
     return results
 
@@ -209,7 +230,8 @@ def replay_command(argv, script, resolve_root, git_toplevel, default_aliases, va
         results = replay_lines(args, script, root, aliases, selected, totals, replay_id) if selected else Counter()
         print('Lines kept: {kept}, skipped (other repo): {skipped}, unattributed: {unattributed}, '
               'stale: {stale}, limited: {limited}'.format(**totals))
-        print('BB eligible: {eligible}, agree: {agree}, disagree: {disagree}'.format_map(results))
+        print('BB eligible: {eligible}, agree: {agree}, disagree: {disagree}, '
+              'incomplete: {incomplete}'.format_map(results))
         if not args.dry_run:
             checks = sublime_stats.read_checks(root, None, datetime.now(timezone.utc), replay_id=replay_id)
             sublime_stats.print_report(sublime_stats.report_checks(checks))
