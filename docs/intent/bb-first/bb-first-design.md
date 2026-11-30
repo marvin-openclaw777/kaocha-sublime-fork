@@ -206,8 +206,8 @@ Shared by P2a and P2b:
   - `--runtime bb` gives exit 2 with the install line.
 - **Fallback:** a load error, a test or fixture runtime exception, a death without a result, or a timeout in `auto` gives exit 75 with
   `babashka failed (<reason>)`; test-focus then runs the JVM check in the same call and exits with its code.
-  - The namespace is appended to `dropped.jsonl` **only** when that JVM receipt confirms that namespace ran without a JVM runtime error. A syntax error that also fails on the JVM
-    drops nothing. The bb runner records its active namespace before each load and run so a multi-target crash
+  - The namespace is appended to `dropped.jsonl` only when the entire same-call JVM check passes with exit 0.
+    A JVM failure or incomplete result drops nothing. The bb runner records its active namespace before each load and run so a multi-target crash
     or timeout can be attributed. When bb returns runtime errors, the runner records each affected namespace. A
     parity pass after a drop restores eligibility for namespaces it verifies.
   - test-focus passes the decision on with `sublime-loop bb-note-jvm --root R --receipt <jvm receipt>` after the

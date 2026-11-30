@@ -86,10 +86,10 @@ esac
         self.verified.write_text(json.dumps(dict(env_key=self.census['env_key'], at=at,
                                                  bb_version=self.census['bb_version'], namespaces=namespaces)))
 
-    def jvm_receipt(self, names, ran, *, status='pass', stage='probe', code=0):
+    def jvm_receipt(self, names, *, status='pass', stage='probe', code=0, errors=0):
         (self.root / 'jvm.json').write_text(json.dumps(dict(
             schema='dev-loop.v1', root=str(self.root), status=status, stage=stage, checks=names,
-            ran_namespaces=ran, counts={'tests': len(ran)}, path='/same-call-jvm-receipt.edn')) + '\n')
+            counts={'tests': len(names), 'error': errors}, exit=code, path='/same-call-jvm-receipt.edn')) + '\n')
         (self.root / 'jvm-code').write_text(str(code))
 
     # INTENT-TEST: LOOP-BB-PIN-042
@@ -131,7 +131,7 @@ esac
         latest.mkdir()
         self.assert_jvm(self.route('alpha/passes'), 'could not save babashka receipt')
         latest.rmdir()
-        self.jvm_receipt(['alpha/passes'], ['alpha'])
+        self.jvm_receipt(['alpha/passes'])
         plain = self.invoke(self.focus, '--root', '.', 'alpha/passes')
         self.assertEqual(plain.stdout, (self.root / 'jvm.json').read_text())
         (self.root / '.bb-first').write_text('auto\n')
@@ -199,10 +199,10 @@ esac
                 if reason == 'broken':
                     (self.root / 'test/beta.clj').write_text('(ns beta) (throw (ex-info "broken" {}))')
                 names = ['alpha/passes', f'beta/{var}']
-                self.jvm_receipt(names, ['alpha', 'beta'], status='fail', code=1)
+                self.jvm_receipt(names)
                 result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', *options, *names)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual(json.loads(result.stdout)['status'], 'fail')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['status'], 'pass')
                 self.assertTrue(result.stderr.startswith('test-focus: JVM: babashka failed ('), result)
                 self.assertIn(reason, result.stderr)
                 events = [json.loads(line) for line in dropped.read_text().splitlines()]
@@ -223,24 +223,25 @@ esac
         original = beta.read_text()
         beta.write_text('(ns beta) (throw (ex-info "broken" {}))')
         names = ['alpha/passes', 'beta/passes']
-        for stage, ran, checks in (('reload', [], names), ('probe', ['alpha'], names),
-                                   ('probe', ['alpha', 'beta'], ['alpha/passes'])):
-            with self.subTest(stage=stage, ran=ran, checks=checks):
-                self.jvm_receipt(checks, ran, stage=stage, status='fail', code=1)
+        for stage, status, code, checks in (('reload', 'fail', 1, names),
+                                            ('probe', 'unknown', 2, names),
+                                            ('probe', 'pass', 0, ['alpha/passes'])):
+            with self.subTest(stage=stage, status=status, checks=checks):
+                self.jvm_receipt(checks, stage=stage, status=status, code=code)
                 result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', *names)
-                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.returncode, code, result.stderr)
                 self.assertIn('babashka failed', result.stderr)
                 self.assertFalse((self.cache / 'dropped.jsonl').exists())
 
         beta.write_text(original)
-        names = ['alpha/runtime-error', 'beta/runtime-error']
-        self.jvm_receipt(names, ['beta'], status='fail', code=1)
+        with beta.open('a') as file:
+            file.write('(clojure.test/use-fixtures :once (fn [run] (run) (throw (ex-info "teardown error" {}))))')
+        self.jvm_receipt(names, status='fail', code=1, errors=1)
         result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', *names)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('JVM: babashka failed', result.stderr)
-        dropped = (self.cache / 'dropped.jsonl').read_text().splitlines()
-        self.assertEqual([json.loads(line)['ns'] for line in dropped], ['beta'])
-        self.assertEqual(json.loads(dropped[0])['reason'], 'bb-error')
+        self.assertIn('teardown error', result.stderr)
+        self.assertEqual(json.loads(result.stdout)['counts'], {'tests': 2, 'error': 1})
+        self.assertFalse((self.cache / 'dropped.jsonl').exists())
 
     @unittest.skipUnless(NATIVE_BB, 'requires bb')
     def test_fallback_preserves_bb_test_verdict(self):
@@ -255,7 +256,7 @@ esac
         (self.root / 'test/empty.clj').write_text('(ns empty)')
         self.verify('alpha', 'empty')
         names = ['alpha/passes', 'empty']
-        self.jvm_receipt(names, ['alpha'], status='unknown', code=2)
+        self.jvm_receipt(names, status='unknown', code=2)
         result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', *names)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('No tests ran for: empty', result.stderr)

@@ -528,8 +528,8 @@ def note_jvm(args, resolve_root):
         receipt = json.load(sys.stdin) if args.receipt == '-' else json.loads(Path(args.receipt).read_text())
         if (receipt.get('schema') == 'dev-loop.v1' and receipt.get('root') == event['root'] == str(root)
                 and receipt.get('checks') == event['checks'] and receipt.get('stage') == 'probe'
-                and receipt.get('status') in ('pass', 'fail') and receipt.get('path')):
-            for ns in sorted(set(event['namespaces']).intersection(receipt.get('ran_namespaces', ()))):
+                and receipt.get('status') == 'pass' and receipt.get('exit') == 0 and receipt.get('path')):
+            for ns in event['namespaces']:
                 row = dict(ns=ns, env_key=event['env_key'], reason=event['reason'], at=datetime.now(timezone.utc).isoformat())
                 with (cache / 'dropped.jsonl').open('ab', buffering=0) as log:
                     log.write((json.dumps(row) + '\n').encode())

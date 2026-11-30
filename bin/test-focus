@@ -239,7 +239,7 @@ print("test-focus: COLD START: " + previous["error"], file=sys.stderr)
     down; up
     out="$(check)" && rc=0 || rc=$? ;;
 esac
-if [[ -n "$fallback_dir" && -f "$fallback_dir/decision.json" ]]; then
+if [[ "$rc" -eq 0 && -n "$fallback_dir" && -f "$fallback_dir/decision.json" ]]; then
   printf '%s' "$out" | "$LOOP" ${flags[@]+"${flags[@]}"} --fallback-file "$fallback_dir/decision.json" \
     --receipt - bb-note-jvm || true
 fi
