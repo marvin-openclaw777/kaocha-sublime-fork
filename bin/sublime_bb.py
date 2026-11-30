@@ -17,9 +17,10 @@ import uuid
 from zipfile import BadZipFile, ZipFile
 
 # INTENT: LOOP-BB-CENSUS-038
-BB_SCHEMA = 1
+BB_SCHEMA = 2
 SOURCE_SUFFIXES = ('.clj', '.cljc', '.bb')
-LITERALS = re.compile(r'"(?:[^"\\]|\\.)*"|\\[^\s,]+|;[^\n]*', re.S)
+FORM_TOKEN = re.compile(r"#_|[(){}\[\]\^']|[^\s,(){}\[\]\^']+")
+LITERALS = re.compile(r'"(?:[^"\\]|\\.)*"|\\(?:[A-Za-z0-9_]+|.)|;[^\n]*', re.S)
 NS_FORM = re.compile(r'\(\s*ns[\s,]+(?:\^(?:""|\{[^}]*\}|[^\s,{}()\[\]]+)[\s,]+)*'
                      r'([^\s,()\[\]{}"\';]+)')
 TEST_FORM = re.compile(r'\(\s*(?:[^\s()/]+/)?(?:deftest|defspec)(?=[\s,])')
@@ -37,15 +38,23 @@ class CensusError(Exception):
         super().__init__(detail)
         self.cause = cause
 
-
 def code_text(source):
-    return LITERALS.sub(lambda token: '""' if token[0].startswith('"') else ' ', source)
-
+    return LITERALS.sub(lambda token: ' ' if token[0].startswith(';') else '""', source)
 
 def namespace(source):
-    match = NS_FORM.search(code_text(source))
-    return match[1] if match else None
-
+    source = code_text(source)
+    depth = skip = 0
+    for token in FORM_TOKEN.finditer(source):
+        value = token[0]
+        if depth == 0:
+            # Discard, quote and metadata each read the next form before the next declaration.
+            if value in ('#_', "'", '^'):
+                skip += 1
+                continue
+            if not skip and value == '(' and (match := NS_FORM.match(source, token.start())):
+                return match[1]
+            skip = max(0, skip - 1)
+        depth += (value in '([{') - (value in ')]}')
 
 def resolve_bb(pin):
     if pin and re.fullmatch(r'\d+\.\d+\.\d+', pin):
@@ -54,13 +63,11 @@ def resolve_bb(pin):
             return str(installed)
     return shutil.which('bb')
 
-
 def parse_version(output):
     match = re.search(r'^babashka v(\d+\.\d+\.\d+)\s*$', output, re.M)
     if not match:
         raise CensusError('bb-version', 'Could not parse bb --version: ' + output.strip())
     return match[1]
-
 
 def bb_version(binary):
     if binary is None:
@@ -70,7 +77,6 @@ def bb_version(binary):
     except (OSError, subprocess.SubprocessError) as exc:
         raise CensusError('bb-version', str(exc)) from exc
     return parse_version(done.stdout)
-
 
 def read_classpath(root, aliases, pathfile):
     if pathfile is not None:
@@ -84,7 +90,6 @@ def read_classpath(root, aliases, pathfile):
         raise CensusError('classpath-failed', 'clojure -Spath failed: ' + done.stderr[-2000:].strip())
     return done.stdout.rstrip('\r\n')
 
-
 def digest(*parts):
     result = hashlib.sha256()
     for part in parts:
@@ -92,7 +97,6 @@ def digest(*parts):
         result.update(len(data).to_bytes(8, 'big'))
         result.update(data)
     return result.hexdigest()
-
 
 def source_paths(directories, cache):
     paths = set()
@@ -104,10 +108,12 @@ def source_paths(directories, cache):
                          if Path(name).suffix in (*SOURCE_SUFFIXES, '.edn') and (folder / name).is_file())
     return sorted(paths)
 
-
 def census_key(env_key, paths):
-    return digest(env_key, *(digest(path, digest(path.read_bytes())) for path in sorted(paths)))
-
+    fingerprints = []
+    for path in sorted(paths):
+        with path.open('rb') as file:
+            fingerprints.append(digest(path, hashlib.file_digest(file, 'sha256').digest()))
+    return digest(env_key, *fingerprints)
 
 def discover(root, directories, paths):
     rows = {}
@@ -126,7 +132,6 @@ def discover(root, directories, paths):
                     is_test = tests or ns.endswith('-test') or any(p in ('test', 'tests') for p in relative.parts[:-1])
                     rows[ns] = dict(ns=ns, file=str(relative), kind='test' if is_test else 'source', tests=tests)
     return [rows[ns] for ns in sorted(rows)]
-
 
 def library_lookup(root, entries):
     jar_members = {}
@@ -149,13 +154,12 @@ def library_lookup(root, entries):
             return jar_members.get(file)
         if path.resolve().is_relative_to(root):
             return None
-        parts = path.parts
-        if '.gitlibs' in parts and parts[parts.index('.gitlibs') + 1] == 'libs':
-            return '/'.join(parts[parts.index('.gitlibs') + 2:][:2])
+        gitlib = re.search(r'/\.gitlibs/libs/([^/]+/[^/]+)/', file)
+        if gitlib:
+            return gitlib[1]
         return next((entry.name for entry in entries if path.is_relative_to(entry)), path.name)
 
     return origin
-
 
 def first_cause(stderr, origin, timed_out=False):
     if timed_out:
@@ -174,7 +178,6 @@ def first_cause(stderr, origin, timed_out=False):
         if re.search(rule, line, re.I):
             return cause, detail
     return 'other', detail
-
 
 def probe(command, root, origin, row):
     marker = 'census-' + uuid.uuid4().hex
@@ -199,7 +202,6 @@ def probe(command, root, origin, row):
             cause, detail = first_cause(stderr.read().decode(errors='replace'), origin)
     return dict(row, loads=False, tests_estimated=True, cause=cause, detail=detail)
 
-
 def write_atomic(path, text):
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False, encoding='utf-8') as tmp:
         temporary = Path(tmp.name)
@@ -209,7 +211,6 @@ def write_atomic(path, text):
             temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)
-
 
 def report(root, cache_path, data, cached):
     rows = data['namespaces']
@@ -229,7 +230,6 @@ def report(root, cache_path, data, cached):
                f'{tests_load}/{tests_total} tests ({test_pct:.1%})']
     summary.extend(f'  {cause}: {count}' for cause, count in causes.items())
     return receipt, '\n'.join(summary)
-
 
 def census(root, aliases, args):
     pin = None
@@ -251,9 +251,10 @@ def census(root, aliases, args):
             if not path.is_file() or path.read_text() != text:
                 write_atomic(path, text)
         paths = source_paths(directories, cache)
-        key = census_key(env_key, paths)
+        jars = {entry for entry in entries if entry.suffix == '.jar' and entry.is_file()}
+        key = census_key(env_key, [*paths, *jars])
         if not args.refresh:
-            with suppress(FileNotFoundError, ValueError):
+            with suppress(FileNotFoundError, ValueError, KeyError, TypeError):
                 previous = json.loads(result_path.read_text())
                 if isinstance(previous, dict) and previous.get('census_key') == key:
                     if previous['bb_pinned'] != (pin == version):
@@ -270,20 +271,18 @@ def census(root, aliases, args):
         write_atomic(result_path, json.dumps(data, indent=2) + '\n')
         return report(root, result_path, data, False)
 
-
 def main(args, resolve_root, default_aliases):
+    cause = 'no-deps-edn'
     try:
-        try:
-            root = resolve_root(args.root, Path.cwd())
-        except RuntimeError as exc:
-            raise CensusError('no-deps-edn', str(exc)) from exc
+        root = resolve_root(args.root, Path.cwd())
+        cause = 'io-error'
         aliases = default_aliases(root) if args.aliases is None else args.aliases
         if args.names or not re.fullmatch(r'(:[A-Za-z0-9_.*+!?<>=/-]+)+', aliases):
             raise CensusError('usage', 'bb-census takes no namespace arguments and --aliases must look like :test:dev')
         receipt, summary = census(root, aliases, args)
-    except (CensusError, OSError, UnicodeError) as exc:
+    except (CensusError, OSError, UnicodeError, RuntimeError) as exc:
         receipt = dict(schema='dev-loop.v1', command='bb-census', status='unknown',
-                       cause=getattr(exc, 'cause', 'io-error'), error=str(exc))
+                       cause=getattr(exc, 'cause', cause), error=str(exc))
         summary = str(exc)
     print(json.dumps(receipt))
     print(summary, file=sys.stderr)

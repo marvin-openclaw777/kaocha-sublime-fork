@@ -71,6 +71,10 @@ class CensusTest(unittest.TestCase):
         self.assertEqual('real.name-test', bb.namespace(source))
         self.assertIsNone(bb.namespace('; (ns commented.out)\n(+ 2 3)'))
         self.assertEqual('example.+', bb.namespace('(ns, example.+)'))
+        self.assertEqual('actual.core', bb.namespace('#_(ns obsolete.core)\n(ns actual.core)'))
+        self.assertEqual('actual.core', bb.namespace('(comment (do (ns demo.core)))\n(ns actual.core)'))
+        self.assertEqual('actual.core', bb.namespace('#_#_ (ns one) (ns two) (ns actual.core)'))
+        self.assertEqual('actual.core', bb.namespace('#_^:old (ns obsolete.core) (ns actual.core)'))
 
     def test_cache_keys(self):
         args = [b'{:paths ["test"]}', ':test', '1.13.224', 'test:src', 1]
@@ -174,6 +178,13 @@ class CensusTest(unittest.TestCase):
             self.assertEqual(cause, row['cause'], row)
         self.assertIn('fixture.jar', by_ns['fixtures.jar']['detail'])
         self.assertTrue(json.loads(self.call().stdout)['cached'])
+        key = json.loads(cache.read_text())['env_key']
+        with zipfile.ZipFile(jar, 'w') as archive:
+            archive.writestr('fixture/in_jar.clj', '(ns fixture.in-jar)')
+        self.assertFalse(json.loads(self.call().stdout)['cached'])
+        new_data = json.loads(cache.read_text())
+        self.assertEqual(key, new_data['env_key'])
+        self.assertTrue(next(row for row in new_data['namespaces'] if row['ns'] == 'fixtures.jar')['loads'])
 
     def test_cache_hit(self):
         # This stand-in makes the number of probe processes observable.
