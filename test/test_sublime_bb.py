@@ -66,15 +66,39 @@ class CensusTest(unittest.TestCase):
                     self.assertIn('fixture.jar', detail)
         self.assertEqual(('timeout', 'Load exceeded 30 seconds'), bb.first_cause('', lambda _: None, True))
 
+    @unittest.skipUnless(shutil.which('bb'), 'bb is required')
     def test_namespace_reader(self):
-        source = '; (ns wrong)\n"literal; (ns also.wrong)"\n(ns ^:private ^{:doc "hi }"}\n real.name-test)'
-        self.assertEqual('real.name-test', bb.namespace(source))
-        self.assertIsNone(bb.namespace('; (ns commented.out)\n(+ 2 3)'))
-        self.assertEqual('example.+', bb.namespace('(ns, example.+)'))
-        self.assertEqual('actual.core', bb.namespace('#_(ns obsolete.core)\n(ns actual.core)'))
-        self.assertEqual('actual.core', bb.namespace('(comment (do (ns demo.core)))\n(ns actual.core)'))
-        self.assertEqual('actual.core', bb.namespace('#_#_ (ns one) (ns two) (ns actual.core)'))
-        self.assertEqual('actual.core', bb.namespace('#_^:old (ns obsolete.core) (ns actual.core)'))
+        sources = {
+            'metadata.clj': '(ns ^{:config {:enabled true}} metadata)',
+            'conditional.cljc': '#?(:clj (ns conditional) :cljs (ns conditional))',
+            'feature.bb': '#?(:bb (ns feature) :clj (ns wrong))',
+            'discard.clj': '#_(ns wrong) (ns discard)',
+            'commented.clj': '(comment (ns wrong)) (ns commented)',
+            'tagged.clj': ':user/eof #custom/tag {:x 1} (ns tagged)',
+            'unreadable.clj': '(ns',
+            'read_eval.clj': '#=(spit "read-eval-ran" "bad") (ns read-eval)',
+            'no_ns.clj': '; (ns wrong)\n(comment (ns wrong))',
+        }
+        for filename, source in sources.items():
+            self.write('src/' + filename, source)
+        done = self.call()
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        receipt = json.loads(done.stdout)
+        rows = json.loads(Path(receipt['cache_path']).read_text())['namespaces']
+        by_file = {Path(row['file']).name: row for row in rows}
+        self.assertEqual(set(sources), set(by_file))
+        for namespace, suffix in [('metadata', '.clj'), ('conditional', '.cljc'), ('feature', '.bb'),
+                                  ('discard', '.clj'), ('commented', '.clj'), ('tagged', '.clj')]:
+            self.assertEqual(namespace, by_file[namespace + suffix]['ns'])
+        for filename, cause in [('unreadable.clj', 'unreadable'), ('read_eval.clj', 'unreadable'),
+                                ('no_ns.clj', 'no-ns')]:
+            row = by_file[filename]
+            self.assertIsNone(row['ns'])
+            self.assertFalse(row['loads'])
+            self.assertTrue(row['tests_estimated'])
+            self.assertEqual(cause, row['cause'])
+            self.assertTrue(row['detail'])
+        self.assertFalse((self.root / 'read-eval-ran').exists())
 
     def test_cache_keys(self):
         args = [b'{:paths ["test"]}', ':test', '1.13.224', 'test:src', 1]
@@ -103,6 +127,14 @@ class CensusTest(unittest.TestCase):
             self.assertEqual(env_key, bb.digest(*args))
             census = new_key
         self.assertNotEqual(census, bb.census_key(env_key, [source]))
+        jar = self.write('dependency.jar', 'old')
+        before = jar.stat()
+        with_jar = bb.census_key(env_key, paths, [jar])
+        self.assertNotEqual(census, with_jar)
+        jar.write_text('new')
+        os.utime(jar, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+        self.assertEqual(before.st_size, jar.stat().st_size)
+        self.assertNotEqual(with_jar, bb.census_key(env_key, paths, [jar]))
 
     def test_resolve_bb(self):
         installed = self.base / '.local/share/kaocha-sublime/bb/1.13.224/bb'
@@ -189,13 +221,22 @@ class CensusTest(unittest.TestCase):
     def test_cache_hit(self):
         # This stand-in makes the number of probe processes observable.
         self.write('src/core.clj', '(ns core)')
+        self.write('src/other.clj', '(ns other)')
         fake = self.write('bin/bb', '''#!/bin/sh
 if [ "$1" = --version ]; then
   echo "babashka v1.13.224"
 else
-  echo probed >> probe-log
   expr=
   for arg in "$@"; do expr=$arg; done
+  case "$expr" in
+    *PushbackReader*)
+      echo read >> probe-log
+      cat >reader-input
+      printf '%s\\n' '{"src/core.clj":"core","src/other.clj":"other"}'
+      exit
+      ;;
+  esac
+  echo probed >> probe-log
   printf '%s 0\\n' "$(printf '%s' "$expr" | sed -n 's/.*"\\(census-[a-f0-9]*\\)".*/\\1/p')"
 fi
 ''')
@@ -207,7 +248,8 @@ fi
             receipt = json.loads(done.stdout)
             self.assertTrue(receipt['namespaces_loadable'])
             self.assertEqual(cached, receipt['cached'])
-        self.assertEqual(['probed', 'probed'], (self.root / 'probe-log').read_text().splitlines())
+        self.assertEqual(['read', 'probed', 'probed'] * 2, (self.root / 'probe-log').read_text().splitlines())
+        self.assertEqual(['src/core.clj', 'src/other.clj'], json.loads((self.root / 'reader-input').read_text()))
 
     def test_typed_refusals(self):
         with patch.object(bb.shutil, 'which', return_value=None):

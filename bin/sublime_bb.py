@@ -18,12 +18,9 @@ import uuid
 from zipfile import BadZipFile, ZipFile
 
 # INTENT: LOOP-BB-CENSUS-040
-BB_SCHEMA = 2
-SOURCE_SUFFIXES = ('.clj', '.cljc', '.bb')
-FORM_TOKEN = re.compile(r"#_|[(){}\[\]\^']|[^\s,(){}\[\]\^']+")
+BB_SCHEMA = 3
+SOURCE_SUFFIXES = ('.bb', '.clj', '.cljc')
 LITERALS = re.compile(r'"(?:[^"\\]|\\.)*"|\\(?:[A-Za-z0-9_]+|.)|;[^\n]*', re.S)
-NS_FORM = re.compile(r'\(\s*ns[\s,]+(?:\^(?:""|\{[^}]*\}|[^\s,{}()\[\]]+)[\s,]+)*'
-                     r'([^\s,()\[\]{}"\';]+)')
 TEST_FORM = re.compile(r'\(\s*(?:[^\s()/]+/)?(?:deftest|defspec)(?=[\s,])')
 CAUSE_RULES = (
     ('class-defining-form', r'Unable to resolve symbol: (?:clojure.core/)?definterface\b|'
@@ -33,29 +30,35 @@ CAUSE_RULES = (
     ('unresolved-symbol', r'Unable to resolve symbol'),
 )
 
-
 class CensusError(Exception):
     def __init__(self, cause, detail):
         super().__init__(detail)
         self.cause = cause
 
-def code_text(source):
-    return LITERALS.sub(lambda token: ' ' if token[0].startswith(';') else '""', source)
+NS_READER = """(require '[cheshire.core :as json] '[clojure.java.io :as io])
+(defn namespace-in [file]
+  (try
+    (with-open [reader (java.io.PushbackReader. (io/reader file :encoding "UTF-8"))]
+      (binding [*read-eval* false *default-data-reader-fn* tagged-literal]
+        (loop [eof (Object.)]
+          (let [form (read {:read-cond :allow :features #{:bb :clj} :eof eof} reader)]
+            (cond
+              (identical? eof form) {:cause "no-ns" :error "No top-level ns form"}
+              (and (list? form) (= 'ns (first form)))
+              (if (symbol? (second form)) (str (second form)) {:error "Expected a namespace symbol"})
+              :else (recur eof))))))
+    (catch Exception e {:error (ex-message e)})))
+(println (json/generate-string (into {} (map (juxt identity namespace-in) (json/parse-string (slurp *in*))))))"""
 
-def namespace(source):
-    source = code_text(source)
-    depth = skip = 0
-    for token in FORM_TOKEN.finditer(source):
-        value = token[0]
-        if depth == 0:
-            # Discard, quote and metadata each read the next form before the next declaration.
-            if value in ('#_', "'", '^'):
-                skip += 1
-                continue
-            if not skip and value == '(' and (match := NS_FORM.match(source, token.start())):
-                return match[1]
-            skip = max(0, skip - 1)
-        depth += (value in '([{') - (value in ')]}')
+def command_output(command, cause, timeout, *, root=None, stdin_text=None):
+    try:
+        result = subprocess.run(command, cwd=root, input=stdin_text, capture_output=True, encoding='utf-8',
+                                timeout=timeout, stdin=subprocess.DEVNULL if stdin_text is None else None)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CensusError(cause, str(exc)) from exc
+    if result.returncode:
+        raise CensusError(cause, result.stderr[-2000:].strip() or f'{command[0]} exited {result.returncode}')
+    return result.stdout
 
 def resolve_bb(pin):
     if pin and re.fullmatch(r'\d+\.\d+\.\d+', pin):
@@ -65,31 +68,19 @@ def resolve_bb(pin):
     return shutil.which('bb')
 
 def parse_version(output):
-    match = re.search(r'^babashka v(\d+\.\d+\.\d+)\s*$', output, re.M)
-    if not match:
+    if not (match := re.search(r'^babashka v(\d+\.\d+\.\d+)\s*$', output, re.M)):
         raise CensusError('bb-version', 'Could not parse bb --version: ' + output.strip())
     return match[1]
 
 def bb_version(binary):
     if binary is None:
         raise CensusError('no-bb', 'No bb executable found')
-    try:
-        done = subprocess.run([binary, '--version'], check=True, capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise CensusError('bb-version', str(exc)) from exc
-    return parse_version(done.stdout)
+    return parse_version(command_output([binary, '--version'], 'bb-version', 10))
 
 def read_classpath(root, aliases, pathfile):
     if pathfile is not None:
         return Path(pathfile).read_bytes().decode().rstrip('\r\n')
-    try:
-        done = subprocess.run(['clojure', '-Spath', '-M' + aliases], cwd=root,
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise CensusError('classpath-failed', f'clojure -Spath failed: {exc}') from exc
-    if done.returncode:
-        raise CensusError('classpath-failed', 'clojure -Spath failed: ' + done.stderr[-2000:].strip())
-    return done.stdout.rstrip('\r\n')
+    return command_output(['clojure', '-Spath', '-M' + aliases], 'classpath-failed', 120, root=root).rstrip('\r\n')
 
 def digest(*parts):
     result = hashlib.sha256()
@@ -109,39 +100,56 @@ def source_paths(directories, cache):
                          if Path(name).suffix in (*SOURCE_SUFFIXES, '.edn') and (folder / name).is_file())
     return sorted(paths)
 
-def census_key(env_key, paths):
+def census_key(env_key, paths, jars=()):
     fingerprints = []
     for path in sorted(paths):
-        with path.open('rb') as file:
-            fingerprints.append(digest(path, hashlib.file_digest(file, 'sha256').digest()))
+        content = b'unreadable'
+        with suppress(OSError), path.open('rb') as file:
+            content = hashlib.file_digest(file, 'sha256').digest()
+        fingerprints.append(digest(path, content))
+    for jar in sorted(jars):
+        stat = jar.stat()
+        fingerprints.append(digest(jar, stat.st_size, stat.st_mtime_ns))
     return digest(env_key, *fingerprints)
 
-def discover(root, directories, paths):
-    rows = {}
+def discover(command, root, directories, paths):
     # Within a classpath entry bb prefers .bb, then .clj, then .cljc.
-    order = ('.bb', '.clj', '.cljc')
-    sources = sorted((p for p in paths if p.suffix in order and p.resolve().is_relative_to(root)),
-                     key=lambda p: (order.index(p.suffix), p))
-    for directory in (path for path in directories if path.is_relative_to(root)):
-        for path in sources:
-            if path.is_relative_to(directory):
-                source = path.read_text(encoding='utf-8', errors='replace')
-                ns = namespace(source)
-                if ns and ns not in rows:
-                    relative = path.relative_to(root)
-                    tests = len(TEST_FORM.findall(code_text(source)))
-                    is_test = tests or ns.endswith('-test') or any(p in ('test', 'tests') for p in relative.parts[:-1])
-                    rows[ns] = dict(ns=ns, file=str(relative), kind='test' if is_test else 'source', tests=tests)
-    return [rows[ns] for ns in sorted(rows)]
+    sources = sorted((p for p in paths if p.suffix in SOURCE_SUFFIXES and p.resolve().is_relative_to(root)),
+                     key=lambda p: (SOURCE_SUFFIXES.index(p.suffix), p))
+    files = list(dict.fromkeys(str(p.relative_to(root)) for directory in directories
+                               if directory.is_relative_to(root) for p in sources if p.is_relative_to(directory)))
+    output = command_output([*command, '-e', NS_READER], 'ns-reader-failed', 30,
+                            root=root, stdin_text=json.dumps(files))
+    try:
+        names = json.loads(output)
+    except ValueError as exc:
+        raise CensusError('ns-reader-failed', str(exc)) from exc
+    rows, failures = {}, []
+    for file in files:
+        name = names[file]
+        ns = name if isinstance(name, str) else None
+        if ns in rows:
+            continue
+        tests = 0
+        with suppress(OSError):
+            source = (root / file).read_text(encoding='utf-8', errors='replace')
+            tests = len(TEST_FORM.findall(LITERALS.sub(lambda m: ' ' if m[0].startswith(';') else '""', source)))
+        is_test = tests or (ns and ns.endswith('-test')) or {'test', 'tests'}.intersection(Path(file).parts[:-1])
+        row = dict(ns=ns, file=file, kind='test' if is_test else 'source', tests=tests)
+        if ns is None:
+            failures.append(dict(row, loads=False, tests_estimated=True,
+                                 cause=name.get('cause', 'unreadable'), detail=name['error']))
+        else:
+            rows[ns] = row
+    return [rows[ns] for ns in sorted(rows)] + failures
 
-def library_lookup(root, entries):
+def library_lookup(root, entries, jars):
     jar_members = {}
-    for entry in entries:
-        if entry.suffix == '.jar' and entry.is_file():
-            with suppress(BadZipFile, OSError), ZipFile(entry) as archive:
-                for name in archive.namelist():
-                    if name.endswith(SOURCE_SUFFIXES):
-                        jar_members.setdefault(name, entry.name)
+    for jar in jars:
+        with suppress(BadZipFile, OSError), ZipFile(jar) as archive:
+            for name in archive.namelist():
+                if name.endswith(SOURCE_SUFFIXES):
+                    jar_members.setdefault(name, jar.name)
 
     def origin(file):
         if not file or file == 'NO_SOURCE_PATH':
@@ -150,13 +158,10 @@ def library_lookup(root, entries):
             return Path(file.split('!/', 1)[0]).name
         path = Path(file)
         if not path.is_absolute():
-            if (root / path).is_file():
-                return None
-            return jar_members.get(file)
+            return None if (root / path).is_file() else jar_members.get(file)
         if path.resolve().is_relative_to(root):
             return None
-        gitlib = re.search(r'/\.gitlibs/libs/([^/]+/[^/]+)/', file)
-        if gitlib:
+        if gitlib := re.search(r'/\.gitlibs/libs/([^/]+/[^/]+)/', file):
             return gitlib[1]
         return next((entry.name for entry in entries if path.is_relative_to(entry)), path.name)
 
@@ -172,8 +177,7 @@ def first_cause(stderr, origin, timed_out=False):
     detail = line or 'bb exited without a load marker'
     if location:
         detail += '\nLocation: ' + location[1]
-        library = origin(re.sub(r':\d+(?::\d+)?$', '', location[1]))
-        if library:
+        if library := origin(re.sub(r':\d+(?::\d+)?$', '', location[1])):
             return 'jvm-only-library', f'{detail}\nLibrary: {library}'
     for cause, rule in CAUSE_RULES:
         if re.search(rule, line, re.I):
@@ -181,6 +185,8 @@ def first_cause(stderr, origin, timed_out=False):
     return 'other', detail
 
 def probe(command, root, origin, row):
+    if row['ns'] is None:
+        return row
     marker = 'census-' + uuid.uuid4().hex
     expression = ('(let [n (symbol ' + json.dumps(row['ns']) + ')] (require n) '
                   '(println "\\n" "' + marker + '" (count (filter (comp :test meta) (vals (ns-interns n))))))')
@@ -204,14 +210,11 @@ def probe(command, root, origin, row):
     return dict(row, loads=False, tests_estimated=True, cause=cause, detail=detail)
 
 def write_atomic(path, text):
-    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False, encoding='utf-8') as tmp:
-        temporary = Path(tmp.name)
-        try:
-            tmp.write(text)
-            tmp.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        temporary = Path(directory) / path.name
+        temporary.touch(mode=0o600)
+        temporary.write_text(text, encoding='utf-8')
+        temporary.replace(path)
 
 def report(root, cache_path, data, cached):
     rows = data['namespaces']
@@ -224,11 +227,9 @@ def report(root, cache_path, data, cached):
                    bb_version=version, bb_pinned=pinned, cached=cached, cache_path=str(cache_path),
                    namespaces_loadable=ns_load, namespaces_total=len(rows),
                    tests_loadable=tests_load, tests_total=tests_total, top_causes=causes)
-    pin = ', pinned' if pinned else ''
-    ns_pct = ns_load / len(rows) if rows else 0
-    test_pct = tests_load / tests_total if tests_total else 0
-    summary = [f'bb census (bb {version}{pin}): {ns_load}/{len(rows)} namespaces load ({ns_pct:.1%}), '
-               f'{tests_load}/{tests_total} tests ({test_pct:.1%})']
+    label = f'{version}, pinned' if pinned else version
+    summary = [f'bb census (bb {label}): {ns_load}/{len(rows)} namespaces load ({ns_load / max(len(rows), 1):.1%}), '
+               f'{tests_load}/{tests_total} tests ({tests_load / max(tests_total, 1):.1%})']
     summary.extend(f'  {cause}: {count}' for cause, count in causes.items())
     return receipt, '\n'.join(summary)
 
@@ -239,8 +240,8 @@ def census(root, aliases, args):
     binary = resolve_bb(pin)
     version = bb_version(binary)
     classpath = read_classpath(root, aliases, args.classpath_file)
-    entries = [(root / entry).resolve() for entry in classpath.split(os.pathsep) if entry]
-    directories = list(dict.fromkeys(entry for entry in entries if entry.is_dir()))
+    entries = list(dict.fromkeys((root / entry).resolve() for entry in classpath.split(os.pathsep) if entry))
+    directories = [entry for entry in entries if entry.is_dir()]
     env_key = digest((root / 'deps.edn').read_bytes(), aliases, version, classpath, BB_SCHEMA)
     cache = root / '.dev-loop/bb'
     result_path = cache / 'census.json'
@@ -252,8 +253,8 @@ def census(root, aliases, args):
             if not path.is_file() or path.read_text() != text:
                 write_atomic(path, text)
         paths = source_paths(directories, cache)
-        jars = {entry for entry in entries if entry.suffix == '.jar' and entry.is_file()}
-        key = census_key(env_key, [*paths, *jars])
+        jars = [entry for entry in entries if entry.suffix == '.jar' and entry.is_file()]
+        key = census_key(env_key, paths, jars)
         if not args.refresh:
             with suppress(FileNotFoundError, ValueError, KeyError, TypeError):
                 previous = json.loads(result_path.read_text())
@@ -262,11 +263,11 @@ def census(root, aliases, args):
                         previous['bb_pinned'] = pin == version
                         write_atomic(result_path, json.dumps(previous, indent=2) + '\n')
                     return report(root, result_path, previous, True)
-        command_line = [binary, '--config', str(config), '--classpath', classpath]
-        rows = discover(root, directories, paths)
-        origin = library_lookup(root, entries)
+        command = [binary, '--config', str(config), '--classpath']
+        rows = discover([*command, ''], root, directories, paths)
+        origin = library_lookup(root, entries, jars)
         with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 1) // 2)) as pool:
-            results = list(pool.map(lambda row: probe(command_line, root, origin, row), rows))
+            results = list(pool.map(lambda row: probe([*command, classpath], root, origin, row), rows))
         data = dict(census_key=key, env_key=env_key, bb_version=version, bb_pinned=pin == version,
                     namespaces=results)
         write_atomic(result_path, json.dumps(data, indent=2) + '\n')
