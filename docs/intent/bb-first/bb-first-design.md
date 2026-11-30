@@ -255,22 +255,29 @@ Gene, verbatim: "how do we get some real testing done with it?  Or simulated tes
   - a bb that sleeps or crashes does not delay test-focus's return beyond a fixed bound (e.g. 200 ms);
   - a disagreement is logged and the namespace is dropped.
 
-## S2: replay (sketch)
+## S2: replay (LOOP-BB-REPLAY-045)
 
-- `sublime-loop replay --root R --from FILE`. FILE is the mayor's TSV (Anvil `~/handoffs/test-focus-replay-2026-11-29.tsv`).
-  - Format: a header `timestamp<TAB>cwd<TAB>namespaces`, then one past check per line. The timestamp and cwd may
-    be empty (20 of 209). The targets are space-separated.
-  - Replay keeps the lines whose cwd basename equals R's basename (or every line with `--all-lines`), and reports
-    the skipped and unattributed counts.
-  - Real mix: 152 of 209 lines are code-directory-cluster, 22 social-media-writer, and 1 marvin-voice-remote, so
-    the first replay target is code-directory-cluster.
-  - A second input: the test commands in tonight's Anvil builder logs, converted by forge@anvil to the same TSV.
-- For each line it runs the route decision and, when it is bb-eligible, both runtimes (the JVM via the normal warm
-  check), in shadow fashion, appending stats lines tagged `replay: true`.
-- It then prints the stats summary for the replay alone.
-- It is safe on Anvil only: it starts a warm JVM. It refuses to run without `--yes-start-jvm` when no warm JVM is up.
-- **Test:** a fixture list (invented) gives the expected served, eligible, skipped and disagree counts, with both
-  runtimes mocked.
+`sublime-loop replay --root R --from FILE` reads a TSV headed
+`timestamp<TAB>cwd<TAB>namespaces`. The timestamp and working directory can be empty. Each line names a
+space-separated selection of namespaces or test vars. Replay runs against R. Historical directories match by
+the basename of R or its Git top level. Existing symlink aliases to either directory also match.
+`--all-lines` includes other repositories and unattributed rows.
+`--limit N` takes the first N matching rows in file order.
+
+Replay checks the source-keyed census for the selected aliases, rebuilding it when inputs change. It reports
+lines naming namespaces absent from the census as
+stale. When the census is unavailable it reports the stale count as unknown. It uses the router's candidate
+list and honors an existing Babashka version pin. A stale or JVM-only selection gets a normal warm JVM check and a
+route reason. A candidate selection also runs in Babashka. Replay compares verdict and assertion count, plus
+test membership when both receipts expose it. Eligibility in a completed replay requires valid test and assertion
+counts from both runs. Incomplete comparisons have their own tally. Replay leaves project source, configuration, and dropped
+namespaces untouched.
+
+`--dry-run` reports candidate routing counts. It can populate the census cache without running test checks or
+starting a warm JVM. Actual replay requires a
+ready warm JVM or `--yes-start-jvm`. Each completed check appends one stats row with `replay: true` and the
+invocation ID. Replay prints the normal stats report for that invocation, including the median for each
+runtime across the paired checks.
 
 ## P5: stats (spec)
 
