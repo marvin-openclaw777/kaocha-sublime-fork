@@ -56,13 +56,11 @@ def library_sdeps(library=LIBRARY):
             json.dumps(str(library)) + '} ' + deps + '} :main-opts ["-m" "' + RUNNER_NS + '"]}}}')
 
 
-# INTENT: LOOP-SOFTREF-036
 def runner_command(root, aliases, generation, library=LIBRARY, *, idle_minutes=DEFAULT_IDLE_MINUTES,
                    max_check_minutes=DEFAULT_MAX_CHECK_MINUTES):
     if not 0 <= idle_minutes < 2**63:
         raise ValueError('--idle-minutes must be within the nonnegative JVM long range')
     return ['clojure', '-Sdeps', library_sdeps(library), '-J-Xms64m', '-J-Xmx512m',
-            '-J-XX:SoftRefLRUPolicyMSPerMB=0',
             '-J' + GENERATION_PROP + generation, '-J' + ROOT_PROP + str(root),
             '-J' + IDLE_PROP + str(idle_minutes), '-J-Ddev.loop.max-check-minutes=' + str(max_check_minutes),
             '-M' + aliases + LIBRARY_ALIAS]
@@ -1408,6 +1406,9 @@ class Loop:
         generation = str(uuid.uuid4())
         env = dict(os.environ, DEV_LOOP_GENERATION=generation)
         env.update(self.env)
+        # INTENT: LOOP-SOFTREF-038
+        # Clojure CLI applies JAVA_OPTS before alias :jvm-opts and -J arguments.
+        env['JAVA_OPTS'] = '-XX:SoftRefLRUPolicyMSPerMB=0 ' + env.get('JAVA_OPTS', '')
         jvm_commit = runner_version()['commit']
         max_minutes = self.max_check_minutes
         if max_minutes is None:
