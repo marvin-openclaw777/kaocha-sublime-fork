@@ -101,6 +101,11 @@ def environment_key(root, deps, aliases, version, classpath):
     return digest(deps, aliases, version, os.pathsep.join(normalized), BB_SCHEMA)
 
 
+def verified_path(root, key):
+    project = hashlib.sha256(bytes(root.resolve())).hexdigest()[:16]
+    return Path.home() / '.local/state/kaocha-sublime/bb/verified' / project / (key + '.json')
+
+
 def source_files(classpath, *, cache=None):
     paths_by_root, errors = {}, []
     links_skipped = 0

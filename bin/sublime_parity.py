@@ -30,15 +30,11 @@ def environment(root, aliases):
     return binary, version, classpath, bb.environment_key(root, deps, aliases, version, classpath)
 
 
-def verified_path(key):
-    return Path.home() / '.local/state/kaocha-sublime/bb/verified' / (key + '.json')
-
-
 def opt_in(root, aliases, mode):
     _, version, _, key = environment(root, aliases)
-    record = json.loads(verified_path(key).read_text())
+    record = json.loads(bb.verified_path(root, key).read_text())
     names = record['namespaces']
-    if (record['env_key'] != key or record['bb_version'] != version
+    if (record['root'] != str(root) or record['env_key'] != key or record['bb_version'] != version
             or not isinstance(names, list) or not names or not all(isinstance(ns, str) and ns for ns in names)):
         raise RuntimeError('Invalid parity record for the current environment')
     at = record['at']
@@ -125,9 +121,9 @@ def run_parity(args, script, root, aliases, result):
         drop(cache, names_to_drop, key, 'parity-differ')
         result['dropped'] = names_to_drop
     elif not result['unverified']:
-        path = verified_path(key)
+        path = bb.verified_path(root, key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        record = dict(env_key=key, bb_version=version, namespaces=names, at=at)
+        record = dict(root=str(root), env_key=key, bb_version=version, namespaces=names, at=at)
         bb.write_atomic(path, json.dumps(record) + '\n')
         result['status'] = 'pass'
 

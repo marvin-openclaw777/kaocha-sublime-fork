@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -84,10 +85,10 @@ class BbParityTest(unittest.TestCase):
             receipt = dict(receipt, root=str(self.root.resolve()), checks=[ns])
         return subprocess.CompletedProcess(command, 0, json.dumps(receipt), '')
 
-    def invoke(self, command, *args, code=0):
+    def invoke(self, command, *args, code=0, root=None):
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            actual = loop.main([command, '--root', str(self.alias), *args])
+            actual = loop.main([command, '--root', str(root or self.alias), *args])
         self.assertEqual(actual, code, stdout.getvalue() + stderr.getvalue())
         return stdout.getvalue(), stderr.getvalue()
 
@@ -96,7 +97,7 @@ class BbParityTest(unittest.TestCase):
         return json.loads(stdout)
 
     def records(self):
-        return list(self.state.glob('.local/state/kaocha-sublime/bb/verified/*.json'))
+        return list(self.state.glob('.local/state/kaocha-sublime/bb/verified/*/*.json'))
 
     def test_agreement_writes_verification(self):
         result = self.parity()
@@ -167,6 +168,27 @@ class BbParityTest(unittest.TestCase):
         _, stderr = self.invoke('bb-opt-in', 'shadow', code=2)
         self.assertIn('sublime-loop parity', stderr)
         self.assertEqual(marker.read_text(), 'auto\n')
+
+    def test_verification_is_bound_to_the_canonical_project(self):
+        second = self.root.parent.resolve() / 'other-project'
+        second.mkdir()
+        for root, ns in ((self.root, 'alpha-test'), (second, 'unrelated-test')):
+            (root / 'alpha_test.clj').write_text(f'(ns {ns}) (clojure.test/deftest t (clojure.test/is true))')
+        for name in ('deps.edn', '.bb-version'):
+            shutil.copyfile(self.root / name, second / name)
+        with patch.object(sublime_bb, 'read_classpath', side_effect=lambda root, *_: str(root)):
+            verified = self.parity()
+            [record] = self.records()
+            self.assertEqual(record.stem, verified['env_key'])
+            self.assertEqual(record.parent.name, hashlib.sha256(bytes(self.root.resolve())).hexdigest()[:16])
+            self.assertEqual(json.loads(record.read_text())['root'], str(self.root.resolve()))
+            self.assertEqual(verified['env_key'], sublime_bb.environment_key(
+                second, (second / 'deps.edn').read_bytes(), ':test', '1.13.224', str(second)))
+            _, stderr = self.invoke('bb-opt-in', code=2, root=second)
+            self.assertIn('sublime-loop parity', stderr)
+            self.assertFalse((second / '.bb-first').exists())
+            self.invoke('bb-opt-in', root=self.alias)
+            self.assertEqual((self.root / '.bb-first').read_text(), 'shadow\n')
 
     def test_limit_and_jvm_consent(self):
         self.ready = False
