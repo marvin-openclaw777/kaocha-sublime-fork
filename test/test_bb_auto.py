@@ -128,7 +128,41 @@ esac
         self.script('bb', "echo 'babashka v1.13.218'\n")
         self.assert_jvm(self.route('alpha'), '1.13.224')
         self.script('bb', "# matched the pin\necho 'babashka v1.13.224'\n")
+        self.script('clojure', f'printf "%s\\n" {shlex.quote(str(self.root))}\n')
+        self.cache.mkdir(exist_ok=True)
+        (self.cache / 'census.json').write_text('{}')
+        (self.cache / 'classpath').write_text(str(self.root))
         self.assert_jvm(self.route('alpha'), 'verified list')
+
+    # INTENT-TEST: LOOP-BB-FIRST-CENSUS-050
+    @unittest.skipUnless(NATIVE_BB, 'requires bb')
+    def test_auto_first_check_builds_census_before_routing(self):
+        version = subprocess.check_output([NATIVE_BB, '--version'], text=True).strip().split(' v')[1]
+        self.pin.write_text(version + '\n')
+        (self.root / '.bb-first').write_text('auto\n')
+        tests = self.root / 'test'
+        tests.mkdir()
+        (tests / 'alpha.clj').write_text(
+            '(ns alpha (:require [clojure.test :refer [deftest is]])) (deftest passes (is true))')
+        self.script('clojure', 'echo census >> census-calls\nprintf "%s/test\\n" "$PWD"\n')
+        self.jvm_receipt(['alpha/passes'])
+        first = self.invoke(self.focus, 'alpha/passes')
+        self.assertEqual((first.returncode, first.stdout), (0, (self.root / 'jvm.json').read_text()))
+        self.assertIn('verified list', first.stderr)
+        self.census = json.loads((self.cache / 'census.json').read_text())
+        self.verify('alpha')
+        second = self.invoke(self.focus, 'alpha/passes')
+        self.assertEqual((second.returncode, json.loads(second.stdout)['runtime']), (0, 'bb'))
+        self.assertEqual((self.root / 'census-calls').read_text(), 'census\n')
+
+    def test_auto_first_census_failure(self):
+        self.pin.write_text('1.13.224\n')
+        (self.tools / 'python3').symlink_to(shutil.which('python3'))
+        result = self.route('alpha', '--aliases', ':test:dev', env=dict(self.env, PATH=str(self.tools)))
+        self.assert_jvm(result, 'no bb executable found')
+        self.assertEqual(len(result.stderr.splitlines()), 1)
+        self.assertIn(f'sublime-loop bb-census --root {self.root} --aliases :test:dev', result.stderr)
+        self.assertFalse((self.cache / 'census.json').exists())
 
     # INTENT-TEST: LOOP-BB-LAZY-047
     @unittest.skipUnless(NATIVE_BB, 'requires bb')

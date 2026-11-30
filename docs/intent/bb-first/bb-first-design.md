@@ -253,6 +253,12 @@ Gene, verbatim: "how do we get some real testing done with it?  Or simulated tes
   - in its own session or process group, with `nice 10` and a hard time limit;
   - stdout and stderr go to `.dev-loop/bb/shadow.log`, never the terminal;
   - test-focus does not wait for it, and its exit code never reaches the caller.
+- **First focused check (LOOP-BB-FIRST-CENSUS-050):** shadow bootstraps a missing
+  census in the detached worker before comparison. Auto bootstraps it before
+  routing and still requires parity verification. The census lock serializes
+  first checks for the root. A failed attempt leaves the JVM fallback and emits
+  one stderr line with the manual command (in the worker log for shadow).
+  Existing stale census routing still applies.
 - **List:** shadow compares candidates minus dropped. Shadow is a comparison and is never authoritative, so it does
   not need verified. A skip records why (the namespace did not load, a flag, no pin, a pin mismatch).
 - **Compare** the whole selection: verdict (pass/fail/error) and assertion count (pass + fail + error), with test

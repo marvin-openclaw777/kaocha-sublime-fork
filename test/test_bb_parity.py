@@ -54,7 +54,7 @@ class BbParityTest(unittest.TestCase):
         self.start_patch(patch.object(sublime_bb, 'discover', return_value=[
             {'ns': 'alpha-test'}, {'ns': 'beta-test'}, {'ns': 'library'},
         ]))
-        self.start_patch(patch.object(sublime_bb, 'probe', side_effect=lambda command, root, origin, row:
+        self.start_patch(patch.object(sublime_bb, 'probe', side_effect=lambda command, root, origin, row, **options:
                                     dict(row, loads=True, tests=int(row['ns'] != 'library'), cause=None)))
         self.bb = self.start_patch(patch.object(sublime_bb, 'run_check', side_effect=self.run_bb))
         self.jvm = self.start_patch(patch.object(subprocess, 'run', side_effect=self.run_jvm))
