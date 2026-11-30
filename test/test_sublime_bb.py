@@ -130,7 +130,9 @@ class CensusTest(unittest.TestCase):
         cache = self.root / '.dev-loop/bb'
         cache.mkdir(parents=True)
         (cache / 'empty-bb.edn').write_text('{}')
-        paths = bb.source_paths([self.root, outside], cache)
+        sources, errors = bb.source_files([self.root, outside], cache=cache)
+        self.assertEqual([], errors)
+        paths = sources.paths
         census = bb.census_key(env_key, paths)
         self.assertNotIn(cache / 'empty-bb.edn', paths)
         self.assertEqual(census, bb.census_key(env_key, list(reversed(paths))))
@@ -152,6 +154,81 @@ class CensusTest(unittest.TestCase):
         os.utime(jar, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
         self.assertEqual(before.st_size, jar.stat().st_size)
         self.assertNotEqual(with_jar, bb.census_key(env_key, paths, [jar]))
+
+    @unittest.skipUnless(shutil.which('bb'), 'bb is required')
+    def test_symlinked_source_directory(self):
+        target = self.write('shared/core.clj', '(ns linked.core)')
+        (self.root / 'src').mkdir()
+        (self.root / 'src/linked').symlink_to(target.parent, target_is_directory=True)
+        linked_file = self.root / 'src/alias.clj'
+        linked_file.symlink_to(self.write('shared/alias-source', '(ns alias)'))
+
+        cold = self.call()
+        self.assertEqual(0, cold.returncode, cold.stdout + cold.stderr)
+        receipt = json.loads(cold.stdout)
+        cache = Path(receipt['cache_path'])
+        rows = json.loads(cache.read_text())['namespaces']
+        self.assertEqual({'alias': 'src/alias.clj', 'linked.core': 'src/linked/core.clj'},
+                         {row['ns']: row['file'] for row in rows if row['loads']})
+        self.assertTrue(json.loads(self.call().stdout)['cached'])
+        target.write_text('(ns linked.core) :edited')
+        self.assertFalse(json.loads(self.call().stdout)['cached'])
+        linked_file.write_text('(ns alias) :edited')
+        self.assertFalse(json.loads(self.call().stdout)['cached'])
+
+    @unittest.skipUnless(shutil.which('bb'), 'bb is required')
+    def test_symlink_cycle(self):
+        self.write('src/core.clj', '(ns core)')
+        src = self.root / 'src'
+        (src / 'cycle').symlink_to(src, target_is_directory=True)
+        for cached in (False, True):
+            done = self.call()
+            self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+            receipt = json.loads(done.stdout)
+            self.assertEqual(1, receipt['namespaces_loadable'])
+            self.assertGreaterEqual(receipt['links_skipped'], 1)
+            self.assertEqual(cached, receipt['cached'])
+
+    def assert_source_unreadable(self, path):
+        done = self.call()
+        self.assertEqual(2, done.returncode, done.stdout + done.stderr)
+        receipt = json.loads(done.stdout)
+        self.assertEqual('unknown', receipt['status'])
+        self.assertEqual('source-unreadable', receipt['cause'])
+        self.assertIn(str(path), receipt['error'])
+
+    @unittest.skipUnless(shutil.which('bb') and os.geteuid() != 0, 'requires bb and non-root permissions')
+    def test_unreadable_source_directory(self):
+        source = self.write('src/private/core.clj', '(ns private.core)')
+        warm = self.call()
+        self.assertEqual(0, warm.returncode, warm.stdout + warm.stderr)
+        cache = Path(json.loads(warm.stdout)['cache_path'])
+        before = cache.read_bytes()
+        source.parent.chmod(0)
+        self.addCleanup(source.parent.chmod, 0o755)
+        self.assert_source_unreadable(source.parent)
+        self.assertEqual(before, cache.read_bytes())
+
+    @unittest.skipUnless(shutil.which('bb') and os.geteuid() != 0, 'requires bb and non-root permissions')
+    def test_unreadable_external_source(self):
+        outside = self.base / 'external'
+        outside.mkdir()
+        source = outside / 'dependency.edn'
+        source.write_text('{}')
+        self.pathfile.write_text(f'src:{outside}\n')
+        source.chmod(0)
+        self.addCleanup(source.chmod, 0o644)
+        self.assert_source_unreadable(source)
+        self.assertFalse((self.root / '.dev-loop/bb/census.json').exists())
+
+    @unittest.skipUnless(shutil.which('bb'), 'bb is required')
+    def test_source_stat_failure(self):
+        src = self.root / 'src'
+        src.mkdir()
+        broken = src / 'broken.clj'
+        broken.symlink_to(src / 'missing')
+        self.assert_source_unreadable(broken)
+        self.assertFalse((self.root / '.dev-loop/bb/census.json').exists())
 
     def test_resolve_bb(self):
         installed = self.base / '.local/share/kaocha-sublime/bb/1.13.224/bb'
