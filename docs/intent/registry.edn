@@ -551,4 +551,10 @@
    :misreadings ["the seat is inferred from the path"]
    :boundaries ["Explicit seat overrides the calling handle" "Empty or absent values" "Legacy records without seats" "Excluded roots stay out of the seat breakdown"]
    :tests [:test_stats_seat_environment :test_stats_all_excludes_temp_roots]
-   :rationale "Attribute checks to the caller even when multiple seats use the same checkout."}]}
+   :rationale "Attribute checks to the caller even when multiple seats use the same checkout."}
+  {:id :LOOP-BB-STATS-SCOPE-055 :status :active
+   :ears "When asked for stats in text, the loop shall name the selected root or all-roots scope on the first line. When the selected root has no checks in the requested period but other roots do, the loop shall say so and suggest --root or --all."
+   :misreadings ["A zero report means the per-user log is empty."]
+   :boundaries ["Implicit and explicit root scopes" "Canonical root aliases" "All-roots scope" "Empty logs and time filters" "JSON reports and check receipts stay compatible"]
+   :tests [:test_stats_text_names_scope :test_stats_text_empty_root_with_other_checks :test_stats_text_ignores_out_of_window_checks_for_hint]
+   :rationale "ks-20b: running stats from the home directory showed all zeros despite a populated per-user log."}]}
