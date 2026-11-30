@@ -359,7 +359,7 @@ def run_check(command, root, names, budget, output):
         if not isinstance(receipt, dict) or receipt.get('status') not in ('pass', 'fail', 'unknown'):
             raise CensusError('crash', 'babashka wrote an invalid result')
         return {key: receipt[key] for key in ('status', 'stage', 'error', 'counts',
-                                              'failures', 'failures-omitted') if key in receipt}
+                                              'failures', 'failures-omitted', 'tests') if key in receipt}
 
 
 def check(args, resolve_root, default_aliases, valid_target, render_failures):

@@ -124,7 +124,7 @@ def duration(value):
                         [match[2]]: int(match[1])})
 
 
-def read_checks(root, since, now):
+def read_checks(root, since, now, *, replay_id=None):
     scoped_root = os.path.realpath(root) if root is not None else None
     with suppress(FileNotFoundError):
         with stats_path().open(encoding='utf-8', errors='replace') as lines:
@@ -132,6 +132,8 @@ def read_checks(root, since, now):
                 with suppress(ValueError, TypeError, KeyError, OverflowError):
                     row = json.loads(line)
                     at = datetime.fromisoformat(row['at'])
+                    if replay_id is not None and (row.get('replay') is not True or row.get('replay_id') != replay_id):
+                        continue
                     if (isinstance(row['root'], str) and row['runtime'] in RUNTIMES
                             and at.tzinfo is not None and (since is None or now - at <= since)):
                         row['root'] = os.path.realpath(row['root'])
@@ -142,6 +144,7 @@ def read_checks(root, since, now):
 def report_checks(checks):
     by_root = defaultdict(list)
     times = {runtime: [] for runtime in RUNTIMES}
+    replay_times = {'bb': [], 'jvm': []}
     reasons, counts = Counter(), Counter()
     eligible = served = disagreements = avoided = 0
     namespaces = set()
@@ -155,6 +158,12 @@ def report_checks(checks):
         by_root[row['root']].append((at, row))
         served += runtime == 'bb'
         eligible += runtime in ('bb', 'shadow') or row.get('replay_eligible') is True
+        if row.get('replay') is True and row.get('replay_eligible') is True:
+            for side, samples in replay_times.items():
+                pair = row.get(side)
+                sample = pair.get('wall_s') if isinstance(pair, dict) else None
+                if type(sample) in (int, float) and 0 <= sample < math.inf:
+                    samples.append(sample)
         if runtime == 'shadow' and row.get('agree') is False:
             disagreements += 1
             targets = row.get('targets')
@@ -195,7 +204,10 @@ def report_checks(checks):
                 jvm_gb_source=JVM_GB_SOURCE,
                 disagreements=dict(checks=disagreements, namespaces=sorted(namespaces)),
                 jvm_route_reasons=dict(sorted(reasons.items(), key=lambda pair: (-pair[1], pair[0]))[:5]),
-                roots_without_jvm_start=sorted(no_start))
+                roots_without_jvm_start=sorted(no_start),
+                **({'replay_medians_s': {side: median(samples) if samples else None
+                                         for side, samples in replay_times.items()}}
+                   if any(replay_times.values()) else {}))
 
 
 def print_report(report):
@@ -210,6 +222,8 @@ def print_report(report):
     print(f"JVM starts avoided: {report['jvm_starts_avoided']}")
     print(f"GB-minutes of JVM not held: {report['jvm_gb_minutes_not_held']:.2f} "
           f"({report['jvm_gb']} GB, {report['jvm_gb_source']})")
+    if pairs := report.get('replay_medians_s'):
+        print(f"Replay eligible medians: bb {seconds(pairs['bb'])}, JVM {seconds(pairs['jvm'])}")
     disagreement = report['disagreements']
     names = ', '.join(disagreement['namespaces'])
     print(f"Disagreements: {disagreement['checks']}" + (f' ({names})' if names else ''))
