@@ -3,6 +3,11 @@
 **Adopting the warm test loop (`warm-jvm`, `test-focus`) in a repo or worktree:
 see [docs/SETUP.md](docs/SETUP.md).**
 
+**A direction being tried (2026-11-29):** route each check to babashka when its namespace loads
+there, and start a warm JVM only when a check needs one. The JVM stays the only authority, and
+nothing changes for a repository until it opts in. See
+[docs/direction/2026-11-29-babashka-first-loop.md](docs/direction/2026-11-29-babashka-first-loop.md).
+
 ## The idle timer
 
 A warm JVM stops by itself after 15 minutes with no check. It holds about 1 GB
