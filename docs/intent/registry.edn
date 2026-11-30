@@ -436,4 +436,10 @@
    :misreadings ["The idle timer is the run limit." "A transport wait timeout proves the check exceeded its JVM run limit."]
    :boundaries ["A check just below the run limit" "An overrun that never returns" "A disabled run limit" "The default transport wait can receive the run-limit verdict" "A shorter explicit transport wait" "A repeat whose last run times out"]
    :tests [:run-limit-stops-only-overrunning-checks :test_run_limit_returns_typed_receipt_and_retires_its_generation :test_focus_names_run_limit_retirement :test_run_limit_between_status_and_check_names_the_timeout :test_run_limit_launch_option :test_run_limit_takes_precedence_over_an_earlier_repeat_failure]
-   :rationale "A hung check keeps its JVM busy indefinitely. The idle timer only frees JVMs between checks."}]}
+   :rationale "A hung check keeps its JVM busy indefinitely. The idle timer only frees JVMs between checks."}
+  {:id :LOOP-SOFTREF-036 :status :active
+   :ears "When the loop starts a warm runner JVM, it shall pass -XX:SoftRefLRUPolicyMSPerMB=0, so soft references held by the Clojure class cache are cleared at each collection instead of accumulating across reloads."
+   :misreadings ["This fixes a leak in Kaocha. The retained classes come from Clojure's class cache." "The flag changes test verdicts. The 200 measured checks had identical verdicts."]
+   :boundaries ["Warm runner startup" "The cold test gate keeps its existing JVM options" "The Java launch parser still identifies the warm runner"]
+   :tests [:test_warm_launch_passes_soft_reference_flag_once :test_native_ps_columns_match_runner_parser]
+   :rationale "docs/observations/2026-11-29-reload-growth-is-clojure-classcache.md: sampled metaspace peak over 200 reloads fell from 1,217 MiB to 299 MiB with identical verdicts and assertion counts."}]}

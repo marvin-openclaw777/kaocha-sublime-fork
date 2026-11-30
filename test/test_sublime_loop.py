@@ -397,6 +397,11 @@ class FingerprintTest(Workspace):
 
 
 class LaunchCommandTest(Workspace):
+    # INTENT-TEST: LOOP-SOFTREF-036
+    def test_warm_launch_passes_soft_reference_flag_once(self):
+        command = cli.runner_command(self.root, ':test', GEN)
+        self.assertEqual(1, command.count('-J-XX:SoftRefLRUPolicyMSPerMB=0'))
+
     def test_library_alias_is_injected_last_with_absolute_library_path(self):
         command = cli.runner_command(self.root, ':test:dev', GEN)
         self.assertEqual('-M:test:dev' + cli.LIBRARY_ALIAS, command[-1])
@@ -2646,6 +2651,7 @@ class RunnerReapTest(Workspace):
 
     # INTENT-TEST: LOOP-LIST-REAP-024
     # INTENT-TEST: LOOP-REAP-LAUNCH-SHAPE-032
+    # INTENT-TEST: LOOP-SOFTREF-036
     def test_native_ps_columns_match_runner_parser(self):
         pid = os.getpid()
         metadata = cli.read_runner_ps(pid).strip().split(None, 9)
@@ -2656,6 +2662,7 @@ class RunnerReapTest(Workspace):
         launch = cli.runner_command(root, ':test', GEN, idle_minutes=5)
         self.assertIn('["-m" "kaocha-sublime.runner"]', launch[2])
         options = [argument[2:] for argument in launch if argument.startswith('-J')]
+        self.assertIn('-XX:SoftRefLRUPolicyMSPerMB=0', options)
         java = ['/usr/bin/java', *options, '-Dclojure.basis=/tmp/deps.basis', '-classpath', 'dependencies',
                 'clojure.main', '-m', cli.RUNNER_NS]
         self.argv_by_pid[pid] = java
