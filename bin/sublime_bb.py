@@ -411,6 +411,14 @@ def run_check(command, root, names, budget, output):
         receipt = json.loads(result.read_text())
         if not isinstance(receipt, dict) or receipt.get('status') not in ('pass', 'fail', 'unknown'):
             raise CensusError('crash', 'babashka wrote an invalid result')
+        resolved_root = Path(os.path.realpath(root))
+        for failure in receipt.get('failures', ()):
+            file = failure.get('file')
+            if file and os.path.isabs(file):
+                with suppress(ValueError):
+                    relative = str(Path(os.path.realpath(file)).relative_to(resolved_root))
+                    line = failure.get('line')
+                    failure.update(file=relative, at=relative if line is None else f'{relative}:{line}')
         return {key: receipt[key] for key in ('status', 'stage', 'error', 'counts',
                                               'failures', 'failures-omitted') if key in receipt}
 
