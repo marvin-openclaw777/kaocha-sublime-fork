@@ -81,8 +81,8 @@ else:
         self.env['PATH'] = os.pathsep.join((str(self.bin), str(Path(sys.executable).parent), os.defpath))
         sys.path.insert(0, str(BIN))
         self.addCleanup(sys.path.remove, str(BIN))
-        from sublime_bb import BB_SCHEMA, digest
-        self.key = digest(b'{}', ':test', '1.13.224', str(self.root), BB_SCHEMA)
+        from sublime_bb import environment_key
+        self.key = environment_key(self.root, b'{}', ':test', '1.13.224', str(self.root))
         (self.cache / 'classpath').write_text(str(self.root))
         (self.cache / 'empty-bb.edn').write_text('{}')
         (self.cache / 'census.json').write_text(json.dumps(dict(
