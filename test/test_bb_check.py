@@ -15,7 +15,9 @@ RECEIPT_KEYS = {
 
 class BbCheckTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
         self.cache = self.root / '.dev-loop/bb'
         self.cache.mkdir(parents=True)
         self.latest = self.cache.parent / 'last-result.json'

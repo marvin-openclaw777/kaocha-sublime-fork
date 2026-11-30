@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -17,6 +18,22 @@ SPEC.loader.exec_module(bb)
 
 
 # INTENT-TEST: LOOP-BB-CENSUS-040
+class PythonCompatibilityTest(unittest.TestCase):
+    def test_bin_sources_avoid_python_311_only_apis(self):
+        unsupported = re.compile(
+            r'\b(?:hashlib\s*\.\s*file_digest|tomllib|ExceptionGroup|'
+            r'datetime\s*\.\s*UTC|typing\s*\.\s*Self)\b|\bexcept[ \t]*\*'
+        )
+        violations = []
+        for path in sorted(SCRIPT.parent.rglob('*')):
+            if not path.is_file() or '__pycache__' in path.parts:
+                continue
+            for number, line in enumerate(path.read_text(errors='replace').splitlines(), 1):
+                for match in unsupported.finditer(line):
+                    violations.append(f'bin/{path.relative_to(SCRIPT.parent)}:{number}: {match[0]}')
+        self.assertFalse(violations, '\n' + '\n'.join(violations))
+
+
 class CensusTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
