@@ -526,16 +526,14 @@ def note_jvm(args, resolve_root):
             return 0
         event = json.loads(Path(args.fallback_file).read_text())
         receipt = json.load(sys.stdin) if args.receipt == '-' else json.loads(Path(args.receipt).read_text())
-        ns = event['ns']
         if (receipt.get('schema') == 'dev-loop.v1' and receipt.get('root') == event['root'] == str(root)
                 and receipt.get('checks') == event['checks'] and receipt.get('stage') == 'probe'
-                and receipt.get('status') in ('pass', 'fail') and receipt.get('path')
-                and ns in receipt.get('ran_namespaces', ())):
-            row = {key: event[key] for key in ('ns', 'env_key', 'reason')}
-            row['at'] = datetime.now(timezone.utc).isoformat()
-            with (cache / 'dropped.jsonl').open('ab', buffering=0) as log:
-                log.write((json.dumps(row) + '\n').encode())
-            print(f'test-focus: dropped {ns} from babashka ({row["reason"]})', file=sys.stderr)
+                and receipt.get('status') in ('pass', 'fail') and receipt.get('path')):
+            for ns in sorted(set(event['namespaces']).intersection(receipt.get('ran_namespaces', ()))):
+                row = dict(ns=ns, env_key=event['env_key'], reason=event['reason'], at=datetime.now(timezone.utc).isoformat())
+                with (cache / 'dropped.jsonl').open('ab', buffering=0) as log:
+                    log.write((json.dumps(row) + '\n').encode())
+                print(f'test-focus: dropped {ns} from babashka ({row["reason"]})', file=sys.stderr)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError) as exc:
         print(f'test-focus: could not record babashka fallback: {exc}', file=sys.stderr)
     return 0
@@ -578,8 +576,9 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
             receipt.update(bb_version=version, env_key=env_key)
             decision = time.monotonic()
             receipt.update(run_check(command, root, names, args.timeout or 30, output, active_file))
-            if auto and receipt['status'] == 'unknown':
-                raise CensusError('load', receipt.get('error') or 'babashka could not load the tests')
+            if auto and (receipt['status'] == 'unknown' or receipt['counts']['error']):
+                detail = next((f['actual'] for f in receipt['failures'] if f['kind'] == 'error'), None)
+                raise CensusError('run', detail or receipt.get('error') or 'babashka runtime error')
         except Exception as exc:
             if auto:
                 reason = str(exc) or type(exc).__name__
@@ -588,10 +587,11 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
                     print(f'test-focus: JVM: babashka failed ({reason})', file=sys.stderr, flush=True)
                     if active_file:
                         with suppress(OSError):
-                            ns = active_file.read_text()
-                            if ns in {name.partition('/')[0] for name in names}:
+                            affected = set(active_file.read_text().splitlines()) & {n.partition('/')[0] for n in names}
+                            if affected:
                                 Path(args.fallback_file).write_text(json.dumps(dict(
-                                    ns=ns, root=str(root), checks=names, env_key=env_key, reason=reason)))
+                                    namespaces=sorted(affected), root=str(root), checks=names, env_key=env_key,
+                                    reason='bb-error' if receipt['counts']['error'] else reason)))
                 else:
                     print(f'test-focus: JVM: {reason}', file=sys.stderr)
                 return 75

@@ -37,6 +37,7 @@
         executed (atom #{})
         counts (atom {:tests 0 :assertions 0 :pass 0 :fail 0 :error 0 :pending 0})
         failures (atom [])
+        runtime-errors (volatile! [])
         before (volatile! 0)]
     (letfn [(report-receipt [{:keys [type var] :as event}]
               (case type
@@ -57,12 +58,14 @@
               (report-receipt event))]
       (binding [t/*report-counters* (ref t/*initial-report-counters*)
                 t/report report]
-        (doseq [[ns vars] groups]
+        (doseq [[ns vars] groups :let [errors (:error @counts)]]
           (active! ns)
           (try (t/test-vars (distinct vars))
                (catch Throwable e
                  (report {:type :error :actual e :message "Uncaught fixture exception"})))
+          (when (> (:error @counts) errors) (vswap! runtime-errors conj ns))
           (active! nil))))
+    (active! (str/join "\n" @runtime-errors))
     (let [{:keys [tests fail error]} @counts
           empty-targets (keep (fn [[n vars]] (when (empty? vars) (str n))) groups)
           unexecuted (map (fn [v]

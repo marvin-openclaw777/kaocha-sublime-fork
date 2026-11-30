@@ -68,6 +68,7 @@ esac
 (ns {ns} (:require [clojure.test :refer [deftest is]]))
 (deftest passes (is true))
 (deftest red (is false))
+(deftest runtime-error (throw (ex-info "runtime error" {{}})))
 (deftest crash (System/exit 1))
 (deftest slow (Thread/sleep 10000))
 ''')
@@ -115,7 +116,7 @@ esac
         pinned.symlink_to(wrong)
         self.script('bb', "echo 'babashka v1.13.218'\n")
         self.assert_jvm(self.route('alpha'), '1.13.224')
-        self.script('bb', "echo 'babashka v1.13.224'\n")
+        self.script('bb', "# matched the pin\necho 'babashka v1.13.224'\n")
         self.assert_jvm(self.route('alpha'), 'verified list')
 
     @unittest.skipUnless(NATIVE_BB, 'requires bb')
@@ -140,6 +141,12 @@ esac
             self.assertEqual(served.returncode, 0, served.stderr)
             self.assertEqual(json.loads(served.stdout)['runtime'], 'bb')
             self.assertEqual(len((self.root / 'calls').read_text().splitlines()), 1)
+        self.assertEqual(self.invoke('git', 'init', '-q').returncode, 0)
+        subdir = self.root / 'nested'
+        subdir.mkdir()
+        nested = self.invoke(self.focus, 'alpha/passes', cwd=subdir)
+        self.assertEqual(nested.returncode, 0, nested.stderr)
+        self.assertEqual(json.loads(nested.stdout)['root'], str(self.root))
         forced = self.invoke(self.focus, '--root', '.', '--runtime', 'jvm', 'alpha/passes')
         self.assertEqual((forced.stdout, forced.stderr), (plain.stdout, plain.stderr))
 
@@ -182,8 +189,13 @@ esac
         dropped = self.cache / 'dropped.jsonl'
         for var, options, reason in (('crash', (), 'without a result'),
                                       ('slow', ('--timeout', '0.5'), 'exceeded'),
+                                      ('runtime-error', (), 'runtime error'),
+                                      ('passes', (), 'fixture runtime error'),
                                       ('passes', (), 'broken')):
             with self.subTest(var=var):
+                if reason == 'fixture runtime error':
+                    with (self.root / 'test/beta.clj').open('a') as file:
+                        file.write('(clojure.test/use-fixtures :once (fn [_] (throw (ex-info "fixture runtime error" {}))))')
                 if reason == 'broken':
                     (self.root / 'test/beta.clj').write_text('(ns beta) (throw (ex-info "broken" {}))')
                 names = ['alpha/passes', f'beta/{var}']
@@ -207,7 +219,9 @@ esac
     def test_fallback_drops_nothing_without_jvm_execution(self):
         self.native_census()
         self.verify('alpha', 'beta')
-        (self.root / 'test/beta.clj').write_text('(ns beta) (throw (ex-info "broken" {}))')
+        beta = self.root / 'test/beta.clj'
+        original = beta.read_text()
+        beta.write_text('(ns beta) (throw (ex-info "broken" {}))')
         names = ['alpha/passes', 'beta/passes']
         for stage, ran, checks in (('reload', [], names), ('probe', ['alpha'], names),
                                    ('probe', ['alpha', 'beta'], ['alpha/passes'])):
@@ -217,6 +231,16 @@ esac
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn('babashka failed', result.stderr)
                 self.assertFalse((self.cache / 'dropped.jsonl').exists())
+
+        beta.write_text(original)
+        names = ['alpha/runtime-error', 'beta/runtime-error']
+        self.jvm_receipt(names, ['beta'], status='fail', code=1)
+        result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', *names)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('JVM: babashka failed', result.stderr)
+        dropped = (self.cache / 'dropped.jsonl').read_text().splitlines()
+        self.assertEqual([json.loads(line)['ns'] for line in dropped], ['beta'])
+        self.assertEqual(json.loads(dropped[0])['reason'], 'bb-error')
 
     @unittest.skipUnless(NATIVE_BB, 'requires bb')
     def test_fallback_preserves_bb_test_verdict(self):

@@ -720,7 +720,7 @@
 ;; INTENT: LOOP-BB-SHRINK-043
 (defn- ran-namespaces [receipt]
   (->> (:tests receipt)
-       (group-by (comp namespace :id))
+       (group-by #(when (ident? (:id %)) (namespace (:id %))))
        (keep (fn [[ns tests]]
                (let [outcomes (set (map :outcome tests))]
                  (when (and ns (not (outcomes :error))
