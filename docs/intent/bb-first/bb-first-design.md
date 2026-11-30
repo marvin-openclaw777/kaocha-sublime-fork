@@ -104,6 +104,7 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
 
 ## Tests (first; linked from LOOP-BB-CENSUS-040)
 
+- **Python compatibility:** scan `bin/` sources for known APIs and syntax that require Python 3.11.
 - **Unit tests:**
   - classifier rules 1–7, on error texts captured from real bb 1.13.224 (keep the captured strings in the test,
     and mark which version each came from);

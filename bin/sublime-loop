@@ -1725,7 +1725,9 @@ def parse(argv):
     if any(arg in ('--help', '-h') for arg in argv):
         parser.print_help()
         parser.exit(0)
-    if argv[:1] == ['bb-shadow'] or '--jvm-receipt' in argv:
+    # Python 3.10's parse_args cannot resume collecting names after command options.
+    if (argv and argv[0] in ('bb-check', 'bb-shadow')
+            or any(arg.partition('=')[0] in ('--runtime', '--jvm-receipt') for arg in argv)):
         return parser.parse_intermixed_args(argv)
     return parser.parse_args(argv)
 
@@ -1769,6 +1771,8 @@ def main(argv=None):
         index = 0 if argv[0] == 'stats' else 2
         return sublime_stats.stats_command(argv[:index] + argv[index + 1:], resolve_root, git_toplevel)
     args = parse(argv)
+    if args.jvm_receipt is not None and args.command != 'bb-shadow':
+        raise RuntimeError('--jvm-receipt requires bb-shadow')
     # INTENT: LOOP-BB-CENSUS-040
     if args.command == 'bb-census':
         from sublime_bb import main as bb_census
@@ -1781,8 +1785,6 @@ def main(argv=None):
     if args.command == 'bb-shadow':
         from sublime_shadow import compare
         return compare(args, resolve_root, default_aliases, valid_target)
-    if args.jvm_receipt is not None:
-        raise RuntimeError('--jvm-receipt requires bb-shadow')
     if args.runtime is not None:
         raise RuntimeError('--runtime requires bb-check')
     if args.refresh or args.classpath_file is not None:
