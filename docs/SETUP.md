@@ -4,6 +4,31 @@ This guide sets up the kaocha-sublime warm test loop in a Clojure repo: one owne
 test-only JVM per project root, per checkout, that runs named test namespaces in
 seconds. It works in plain checkouts and in git worktrees, with no user-level config.
 
+## The babashka-first loop
+
+From the project root, with the loop's `bin/` on `PATH`:
+
+1. Pin the exact version in `.bb-version`, for example
+   `printf '%s\n' '1.13.224' > .bb-version`.
+2. Run `sublime-loop bb-census` to see what loads in babashka and why other
+   namespaces fail to load.
+3. Run `sublime-loop parity --yes-start-jvm`. Wait for `parity pass` before
+   opting in. Parity stores verification for this checkout and environment.
+4. Run `sublime-loop bb-opt-in shadow` to keep JVM answers and compare in the
+   background. Run `sublime-loop bb-opt-in auto` to let verified namespaces
+   use babashka. The command writes the mode to `.bb-first` and prints it.
+
+For a missing or mismatched babashka, the pin refusal prints this Bash command
+with your pinned version:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/babashka/babashka/master/install) --version 1.13.224 --dir ~/.local/share/kaocha-sublime/bb/1.13.224
+```
+
+Commit the pin and mode to share them. Keep `.dev-loop/` out of Git. Use
+`test-focus --root . --runtime jvm some.namespace-test` for Kaocha plugins,
+hooks, or CPU-heavy tests. See the [five rules and how to read the stats](../README.md#the-babashka-first-loop).
+
 ## The idle timer
 
 A warm JVM stops by itself after 15 minutes with no check. It holds about 1 GB
@@ -42,10 +67,10 @@ Three commands do the work, all in this library's `bin/`:
 | `sublime-loop` | The engine: `up`, `status`, `check NS...`, `down`, `list`, `reap`. |
 
 Starting with `warm-jvm` requires `--root DIR`. Listing and reaping run across
-roots without `--root`. Bare `test-focus` uses the current directory only
-when `.dev-loop/session.json` records a warm JVM there; otherwise it refuses with exit 2
-and starts nothing. Give `--root DIR` explicitly to allow a cold start. All three
-commands accept `--help` or `-h` without contacting a JVM.
+roots without `--root`. In the default JVM mode, bare `test-focus` uses the
+current directory if `.dev-loop/session.json` records a warm JVM there. Otherwise
+it exits with code 2. Give `--root DIR` explicitly to allow a cold start. All
+three commands accept `--help` or `-h` without contacting a JVM.
 
 ## 1. Prerequisites
 
