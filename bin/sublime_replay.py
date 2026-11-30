@@ -14,6 +14,7 @@ import uuid
 
 import sublime_bb
 import sublime_stats
+from sublime_shadow import compare_receipts as comparison
 
 
 # INTENT: LOOP-BB-REPLAY-045
@@ -73,48 +74,6 @@ def jvm_command(script, root, aliases, focus, command, *args):
         pass
     return dict(status='unknown', cause='no-receipt',
                 error=f'JVM {command} produced no valid receipt (exit {done.returncode})')
-
-
-def outcome(receipt):
-    counts = receipt.get('counts')
-    if not isinstance(counts, dict):
-        counts = {}
-    parts = [counts.get(key) for key in ('pass', 'fail', 'error')]
-    assertions = sum(parts) if all(type(part) is int for part in parts) else counts.get('assertions')
-    verdict = receipt.get('status')
-    if verdict not in ('pass', 'fail') or counts.get('error'):
-        verdict = 'error'
-    return dict(verdict=verdict, assertions=assertions, counts=counts, wall_s=receipt.get('wall_s'),
-                **{key: receipt[key] for key in ('stage', 'cause') if key in receipt})
-
-
-def membership(receipt):
-    tests = receipt.get('tests')
-    if tests is None:
-        timings = receipt.get('test-timings', receipt.get('slowest'))
-        if isinstance(timings, list) and len(timings) == (receipt.get('counts') or {}).get('tests'):
-            tests = [entry.get('test') if isinstance(entry, dict) else None for entry in timings]
-    if isinstance(tests, list) and all(isinstance(test, str) for test in tests):
-        return set(tests)
-    return None
-
-
-def complete(receipt, result):
-    tests = result['counts'].get('tests')
-    assertions = result['assertions']
-    return (receipt.get('status') in ('pass', 'fail') and type(tests) is int and tests > 0
-            and type(assertions) is int and assertions >= 0)
-
-
-def comparison(jvm, bb):
-    jvm_out, bb_out = outcome(jvm), outcome(bb)
-    pair = dict(jvm=jvm_out, bb=bb_out, agree=None, skip_reason='incomplete-evidence')
-    if complete(jvm, jvm_out) and complete(bb, bb_out):
-        jvm_tests, bb_tests = membership(jvm), membership(bb)
-        pair.update(skip_reason=None,
-                    agree=(all(jvm_out[key] == bb_out[key] for key in ('verdict', 'assertions'))
-                           and (jvm_tests is None or bb_tests is None or jvm_tests == bb_tests)))
-    return pair
 
 
 def last_jvm_step(focus):

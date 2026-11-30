@@ -81,11 +81,14 @@ def jvm_row(receipt, targets, running, started, env_key):
     root = Path(receipt['root'])
     repo = next((parent.name for parent in (root, *root.parents)
                  if (parent / '.git').exists()), root.name)
-    return dict(at=datetime.now(timezone.utc).isoformat(), root=str(root), repo=repo,
+    row = dict(at=datetime.now(timezone.utc).isoformat(), root=str(root), repo=repo,
                 runtime='jvm', route_reason=receipt.get('route_reason', 'default-jvm'),
                 targets=targets, status=receipt['status'], counts=receipt.get('counts'),
                 wall_s=receipt.get('wall_s'), jvm_running=running, jvm_started=started,
                 bb_version=None, env_key=env_key)
+    if receipt.get('wrapper_receipt'):
+        row['check_id'] = Path(receipt['wrapper_receipt']).name
+    return row
 
 
 def record_receipt(loop, command, targets, receipt):
@@ -146,19 +149,38 @@ def report_checks(checks):
     times = {runtime: [] for runtime in RUNTIMES}
     replay_times = {'bb': [], 'jvm': []}
     reasons, counts = Counter(), Counter()
-    eligible = served = disagreements = avoided = 0
+    eligible = served = disagreements = avoided = paired = 0
     namespaces = set()
     memory_minutes = 0
+    # INTENT: LOOP-BB-SHADOW-044
+    checks = list(checks)
+    jvm_ids = {(row['root'], row['check_id']) for _, row in checks
+               if row['runtime'] == 'jvm' and isinstance(row.get('check_id'), str)}
+    shadow = Counter(agree=0, disagree=0, skipped=0)
+    shadow_savings = []
     for at, row in checks:
         runtime = row['runtime']
         counts[runtime] += 1
         wall = row.get('wall_s')
         if type(wall) in (int, float) and 0 <= wall < math.inf:
             times[runtime].append(wall)
-        by_root[row['root']].append((at, row))
+        linked = (runtime == 'shadow' and isinstance(row.get('check_id'), str)
+                  and (row['root'], row['check_id']) in jvm_ids)
+        paired += linked
+        if not linked:
+            by_root[row['root']].append((at, row))
         served += runtime == 'bb'
-        eligible += (runtime == 'bb' or (runtime == 'shadow' and row.get('skip_reason') != 'incomplete-evidence')
-                     or row.get('replay_eligible') is True)
+        could_serve = runtime == 'bb' or row.get('replay_eligible') is True
+        if runtime == 'shadow':
+            agree = row.get('agree')
+            shadow['agree' if agree is True else 'disagree' if agree is False else 'skipped'] += 1
+            # Older stats lines have no skip_reason and counted all shadow runs as eligible.
+            could_serve |= 'skip_reason' not in row or agree is True
+            if agree is True and isinstance(row.get('bb'), dict):
+                bb_wall = row['bb'].get('wall_s')
+                if all(type(t) in (int, float) and 0 <= t < math.inf for t in (wall, bb_wall)):
+                    shadow_savings.append(wall - bb_wall)
+        eligible += could_serve
         if row.get('replay') is True and row.get('replay_eligible') is True:
             for side, samples in replay_times.items():
                 pair = row.get(side)
@@ -198,12 +220,13 @@ def report_checks(checks):
         samples.sort()
         runtimes[runtime] = dict(checks=counts[runtime], median_s=median(samples) if samples else None,
                                  p90_s=samples[math.ceil(.9 * len(samples)) - 1] if samples else None)
-    total = sum(counts.values())
+    total = sum(counts.values()) - paired
     return dict(runtimes=runtimes, bb_share=served / total if total else 0,
                 bb_eligible_share=eligible / total if total else 0, jvm_starts_avoided=avoided,
                 jvm_gb_minutes_not_held=round(memory_minutes, 6), jvm_gb=JVM_GB,
                 jvm_gb_source=JVM_GB_SOURCE,
                 disagreements=dict(checks=disagreements, namespaces=sorted(namespaces)),
+                shadow=dict(shadow), shadow_median_savings_s=median(shadow_savings) if shadow_savings else None,
                 jvm_route_reasons=dict(sorted(reasons.items(), key=lambda pair: (-pair[1], pair[0]))[:5]),
                 roots_without_jvm_start=sorted(no_start),
                 **({'replay_medians_s': {side: median(samples) if samples else None
@@ -223,6 +246,9 @@ def print_report(report):
     print(f"JVM starts avoided: {report['jvm_starts_avoided']}")
     print(f"GB-minutes of JVM not held: {report['jvm_gb_minutes_not_held']:.2f} "
           f"({report['jvm_gb']} GB, {report['jvm_gb_source']})")
+    shadow = report['shadow']
+    print(f"Shadow: {shadow['agree']} agree, {shadow['disagree']} disagree, {shadow['skipped']} skipped")
+    print(f"Shadow median JVM minus bb time: {seconds(report['shadow_median_savings_s'])}")
     if pairs := report.get('replay_medians_s'):
         print(f"Replay eligible medians: bb {seconds(pairs['bb'])}, JVM {seconds(pairs['jvm'])}")
     disagreement = report['disagreements']

@@ -1689,7 +1689,8 @@ class ReceiptArgumentParser(argparse.ArgumentParser):
 
 def parse(argv):
     parser = ReceiptArgumentParser(prog='sublime-loop')
-    parser.description = 'Commands include up, status, check, down, list, reap, bb-census, bb-check, stats and replay.'
+    parser.description = ('Commands include up, status, check, down, list, reap, bb-census, '
+                          'bb-check, bb-shadow, stats and replay.')
     parser.add_argument('--root', default='.', help='Clojure project root (has deps.edn)')
     parser.add_argument('--yes', action='store_true', help='reap: send signals to eligible JVMs')
     parser.add_argument('--aliases', default=None,
@@ -1717,6 +1718,7 @@ def parse(argv):
                         help='check: a test that returns while its background work is still running '
                              'fails (default: reported, verdict unchanged)')
     parser.add_argument('--runtime', choices=('bb',), help='bb-check: select babashka explicitly')
+    parser.add_argument('--jvm-receipt', help='bb-shadow: immutable JVM wrapper receipt')
     parser.add_argument('--refresh', action='store_true', help='bb-census: probe even on a cache hit')
     parser.add_argument('--classpath-file', help='bb-census: read classpath text from this file')
     parser.add_argument('command', nargs='?', default='status')
@@ -1726,7 +1728,8 @@ def parse(argv):
         parser.print_help()
         parser.exit(0)
     # Python 3.10's parse_args cannot resume collecting names after command options.
-    if argv[:1] == ['bb-check'] or any(arg == '--runtime' or arg.startswith('--runtime=') for arg in argv):
+    if (argv and argv[0] in ('bb-check', 'bb-shadow')
+            or any(arg.partition('=')[0] in ('--runtime', '--jvm-receipt') for arg in argv)):
         return parser.parse_intermixed_args(argv)
     return parser.parse_args(argv)
 
@@ -1776,6 +1779,8 @@ def main(argv=None):
         return replay_command(argv[:index] + argv[index + 1:], Path(__file__).resolve(),
                               resolve_root, git_toplevel, default_aliases, valid_target)
     args = parse(argv)
+    if args.jvm_receipt is not None and args.command != 'bb-shadow':
+        raise RuntimeError('--jvm-receipt requires bb-shadow')
     # INTENT: LOOP-BB-CENSUS-040
     if args.command == 'bb-census':
         from sublime_bb import main as bb_census
@@ -1784,6 +1789,10 @@ def main(argv=None):
     if args.command == 'bb-check':
         from sublime_bb import check as bb_check
         return bb_check(args, resolve_root, default_aliases, valid_target, render_failures)
+    # INTENT: LOOP-BB-SHADOW-044
+    if args.command == 'bb-shadow':
+        from sublime_shadow import compare
+        return compare(args, resolve_root, default_aliases, valid_target)
     if args.runtime is not None:
         raise RuntimeError('--runtime requires bb-check')
     if args.refresh or args.classpath_file is not None:

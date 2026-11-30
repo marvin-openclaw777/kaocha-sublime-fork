@@ -32,6 +32,7 @@
      :actual (when (contains? event :actual)
                (if (instance? Throwable actual) (str actual) (printed actual)))}))
 
+;; INTENT: LOOP-BB-SHADOW-044
 (defn- test-id [v]
   (let [{:keys [ns name]} (meta v)]
     (str ns "/" name)))
@@ -73,7 +74,7 @@
                        (or missing (zero? tests)) "unknown"
                        :else "pass")]
       (cond-> {:status status :counts @counts :failures @failures
-               :tests (sort (map test-id @executed))
+               :tests (vec (sort (map test-id @executed)))
                :failures-omitted (- (+ fail error) (count @failures))}
         (not= status "pass") (assoc :stage "run")
         (zero? tests) (assoc :error "No tests ran")
