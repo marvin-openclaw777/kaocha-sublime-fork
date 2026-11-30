@@ -226,7 +226,9 @@ after a JVM check reply (LOOP-RECYCLE-METASPACE-048).
 The runner samples used Metaspace inside the check and adds a recycle signal to the reply
 when the threshold is reached. For repeats the launcher uses the final run's sample and
 waits for all runs before requesting retirement. A check below the threshold requires no
-retirement request (LOOP-RECYCLE-REPLY-049).
+retirement request (LOOP-RECYCLE-REPLY-049). The launcher allows 10 seconds for the
+retirement request. If the client times out, the launcher reports it once on stderr
+and returns the completed check receipt (LOOP-RECYCLE-METASPACE-048).
 
 A stats session is the period of recorded checks selected by `--since`, or the entire available log by
 default. Per root, the summary shows the first recorded start with its time, selected namespaces and route
