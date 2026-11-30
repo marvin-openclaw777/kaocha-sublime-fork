@@ -283,3 +283,26 @@ Gene, verbatim: "how do we get some real testing done with it?  Or simulated tes
   - "no JVM started this session" per root when true.
 - **Tests:** a fixture log, then exact numbers for every line above; append from two processes at once gives
   whole lines; a logging failure leaves the check's exit code alone.
+
+## P1 source traversal contract (written after the third Codex rejection of #19, 2026-11-30)
+
+The stop rule fired on #19. The design held in every round; each rejection was a new edge case in how source
+files are found (discarded and comment forms, nested metadata, reader conditionals, symlinked directories,
+unreadable directories). This contract ends that class.
+
+- **One function** `source_files(classpath) -> (files, errors)` feeds both namespace discovery and `census_key`,
+  so the two can never disagree about which files exist.
+- **Roots:** every directory entry of the classpath, inside or outside R.
+- **Walk:** `os.walk(root, followlinks=True, onerror=errors.append)`.
+  - Each directory is visited once, identified by `(st_dev, st_ino)` from `os.stat`, which follows links. A link
+    to a directory already visited, which includes a cycle, is skipped and counted as `links_skipped`.
+  - A symlinked file is read through the link, and its key entry is the path as found plus the content hash.
+- **Errors:** any traversal error, an unreadable file, or a stat failure makes the whole census `status:
+  "unknown"` with `cause: "source-unreadable"` and the first failing paths. It is **never** `ok` with reduced
+  totals, and it is never cached.
+- **Suffixes:** `.clj`, `.cljc`, `.bb` for namespaces; the same plus `.edn` for the key.
+- **Tests:**
+  - a symlinked directory inside `src` is discovered, and editing a file under it invalidates the cache;
+  - a symlink cycle terminates, with `links_skipped` ≥ 1;
+  - an unreadable subdirectory gives unknown. Skip that test when running as root, where permissions do not apply.
+- Python 3.10 coverage in CI stays a follow-up; the reviewers are the CI today.
