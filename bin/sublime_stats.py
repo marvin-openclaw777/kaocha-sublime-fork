@@ -22,6 +22,7 @@ FOCUS_FILE = os.environ.pop('KAOCHA_SUBLIME_FOCUS_FILE', None)
 FOCUS_ROUTE_FILE = os.environ.pop('KAOCHA_SUBLIME_FOCUS_ROUTE_FILE', None)
 
 
+# INTENT: LOOP-BB-STATS-ISOLATION-052
 def stats_path():
     state = os.environ.get('KAOCHA_SUBLIME_STATE_DIR') or '~/.local/state/kaocha-sublime'
     return Path(state).expanduser() / 'stats.jsonl'
@@ -44,6 +45,7 @@ def encode_line(row):
     return payload
 
 
+# INTENT: LOOP-BB-STATS-SEAT-054
 def append_check(row):
     """Publish a complete line in one O_APPEND write. Claim pending errors by rename."""
     claims = []
@@ -56,6 +58,9 @@ def append_check(row):
                 marker.rename(claim)
                 claims.append((claim, marker))
         row = dict(row)
+        seat = os.environ.get('KAOCHA_SUBLIME_SEAT') or os.environ.get('CD_SELF_HANDLE')
+        if seat:
+            row['seat'] = seat[:64]
         if claims:
             row['log_errors'] = len(claims)
         payload = encode_line(row)
@@ -181,7 +186,7 @@ def report_checks(checks):
     by_root = defaultdict(list)
     times = {runtime: [] for runtime in RUNTIMES}
     replay_times = {'bb': [], 'jvm': []}
-    reasons, counts = Counter(), Counter()
+    reasons, counts, seats = Counter(), Counter(), Counter()
     eligible = served = disagreements = avoided = paired = 0
     namespaces = set()
     memory_minutes = 0
@@ -194,6 +199,9 @@ def report_checks(checks):
     for at, row in checks:
         runtime = row['runtime']
         counts[runtime] += 1
+        seat = row.get('seat')
+        if isinstance(seat, str) and seat:
+            seats[seat] += 1
         wall = row.get('wall_s')
         if type(wall) in (int, float) and 0 <= wall < math.inf:
             times[runtime].append(wall)
@@ -272,6 +280,7 @@ def report_checks(checks):
                 disagreements=dict(checks=disagreements, namespaces=sorted(namespaces)),
                 shadow=dict(shadow), shadow_median_savings_s=median(shadow_savings) if shadow_savings else None,
                 jvm_route_reasons=dict(sorted(reasons.items(), key=lambda pair: (-pair[1], pair[0]))[:5]),
+                by_seat=dict(sorted(seats.items())),
                 roots_without_jvm_start=no_start, jvm_starts=starts,
                 **({'replay_medians_s': {side: median(samples) if samples else None
                                          for side, samples in replay_times.items()}}
@@ -285,6 +294,13 @@ def print_report(report):
     for runtime, data in report['runtimes'].items():
         print(f"{runtime}: {data['checks']} checks, median {seconds(data['median_s'])}, "
               f"p90 {seconds(data['p90_s'])}")
+    if excluded := report.get('excluded_temp_roots'):
+        print(f"Excluded: {excluded} checks in temporary roots (the tool's own tests); "
+              "--include-temp-roots counts them")
+    if seats := report['by_seat']:
+        print('By seat:')
+        for seat, count in seats.items():
+            print(f'  {seat}: {count}')
     print(f"Served by bb: {report['bb_share']:.1%}")
     print(f"Could be served by bb: {report['bb_eligible_share']:.1%}")
     print(f"JVM starts avoided: {report['jvm_starts_avoided']}")
@@ -311,11 +327,22 @@ def print_report(report):
         print(f"{root}: JVM started at {start['at']} by {targets} ({start['route_reason']})")
 
 
+# INTENT: LOOP-BB-STATS-TEMP-053
+def temp_root_prefixes():
+    prefixes = {Path('/tmp').resolve(), Path(tempfile.gettempdir()).resolve()}
+    # A configured temp subdirectory can be filtered, but /var/tmp as a
+    # whole also holds real benchmark checkouts.
+    prefixes.discard(Path('/var/tmp').resolve())
+    return prefixes
+
+
 def stats_command(argv, resolve_root, git_toplevel):
     parser = argparse.ArgumentParser(prog='sublime-loop stats')
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument('--root', metavar='DIR')
     scope.add_argument('--all', action='store_true')
+    parser.add_argument('--include-temp-roots', action='store_true',
+                        help='include temporary roots when reporting across all roots')
     parser.add_argument('--since', metavar='24h')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
@@ -334,7 +361,19 @@ def stats_command(argv, resolve_root, git_toplevel):
         except RuntimeError:
             root = (cwd / args.root).resolve()
     try:
-        report = report_checks(read_checks(root, since, datetime.now(timezone.utc)))
+        checks = read_checks(root, since, datetime.now(timezone.utc))
+        excluded = 0
+        if args.all and not args.include_temp_roots:
+            prefixes = temp_root_prefixes()
+            kept = []
+            for at, row in checks:
+                if any(Path(row['root']).is_relative_to(prefix) for prefix in prefixes):
+                    excluded += 1
+                else:
+                    kept.append((at, row))
+            checks = kept
+        report = report_checks(checks)
+        report['excluded_temp_roots'] = excluded
     except (OSError, RuntimeError, ValueError) as exc:
         parser.exit(2, f'sublime-loop stats: {exc}\n')
     report['session_period'] = (f'--since {args.since}' if args.since is not None else 'all recorded checks')

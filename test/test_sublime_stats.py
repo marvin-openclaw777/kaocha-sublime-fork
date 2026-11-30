@@ -19,7 +19,7 @@ from test_sublime_loop import SCRIPT, cli
 class StatsTest(unittest.TestCase):
     def setUp(self):
         # Use an isolated HOME and a HOME-relative state override for every writer.
-        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ, HOME=str(home),
                                      KAOCHA_SUBLIME_STATE_DIR='~/.state-test'))
         self.log = home / '.state-test' / 'stats.jsonl'
@@ -28,8 +28,8 @@ class StatsTest(unittest.TestCase):
         self.root.mkdir()
         (self.root / 'deps.edn').write_text('{}')
 
-    def run_loop(self, *args):
-        return subprocess.run([SCRIPT, *args], cwd=self.root, capture_output=True, text=True,
+    def run_loop(self, *args, env=None):
+        return subprocess.run([SCRIPT, *args], cwd=self.root, env=env, capture_output=True, text=True,
                               timeout=20)
 
     def rows(self):
@@ -59,7 +59,7 @@ class StatsTest(unittest.TestCase):
 
     def test_stats_fixture(self):
         self.fixture()
-        result = self.run_loop('stats', '--all', '--json')
+        result = self.run_loop('stats', '--all', '--include-temp-roots', '--json')
         self.assertEqual(0, result.returncode, result.stderr + result.stdout)
         report = json.loads(result.stdout)
         self.assertEqual({'bb': {'checks': 4, 'median_s': 2.5, 'p90_s': 5},
@@ -67,6 +67,7 @@ class StatsTest(unittest.TestCase):
                           'shadow': {'checks': 1, 'median_s': 8, 'p90_s': 8}},
                          report['runtimes'])
         self.assertEqual(.5, report['bb_share'])
+        self.assertEqual({}, report['by_seat'])
         self.assertEqual(.75, report['bb_eligible_share'])
         self.assertEqual(2, report['jvm_starts_avoided'])
         self.assertEqual(20, report['jvm_gb_minutes_not_held'])
@@ -74,7 +75,8 @@ class StatsTest(unittest.TestCase):
                          report['disagreements'])
         self.assertEqual({'needs-jdbc': 2, 'forced-jvm': 1}, report['jvm_route_reasons'])
         self.assertEqual([str((self.root.parent / 'other').resolve())], report['roots_without_jvm_start'])
-        human = self.run_loop('stats', '--all').stdout
+        human = self.run_loop('stats', '--all', '--include-temp-roots').stdout
+        self.assertNotIn('By seat', human)
         for line in ('bb: 4 checks, median 2.500 s, p90 5.000 s',
                      'Served by bb: 50.0%', 'Could be served by bb: 75.0%',
                      'JVM starts avoided: 2', 'GB-minutes of JVM not held: 20.00',
@@ -93,12 +95,12 @@ class StatsTest(unittest.TestCase):
         later['targets'] = ['later.core-test']
         self.log.write_text(''.join(json.dumps(row) + '\n' for row in rows))
 
-        human = self.run_loop('stats', '--all').stdout
+        human = self.run_loop('stats', '--all', '--include-temp-roots').stdout
         self.assertIn('session is the period shown', human)
         self.assertIn(f"{self.root}: JVM started at {first['at']} by a.core-test (needs-jdbc)", human)
         self.assertIn(f"{self.root.parent / 'other'}: no JVM started this session", human)
         self.assertNotIn('later.core-test', human)
-        scoped = self.run_loop('stats', '--all', '--since', '20m').stdout
+        scoped = self.run_loop('stats', '--all', '--include-temp-roots', '--since', '20m').stdout
         self.assertIn('--since 20m', scoped)
         self.assertNotIn('JVM started at', scoped)
         self.assertIn('no JVM started this session', scoped)
@@ -109,10 +111,10 @@ class StatsTest(unittest.TestCase):
             report = json.loads(self.run_loop(*args, '--json').stdout)
             self.assertEqual(1, report['jvm_starts_avoided'])
             self.assertEqual(5, report['jvm_gb_minutes_not_held'])
-        report = json.loads(self.run_loop('stats', '--all', '--since', '20m', '--json').stdout)
+        report = json.loads(self.run_loop('stats', '--all', '--include-temp-roots', '--since', '20m', '--json').stdout)
         self.assertEqual(1, report['runtimes']['bb']['checks'])
         self.assertEqual(0, report['runtimes']['jvm']['checks'])
-        self.assertEqual(2, self.run_loop('stats', '--all', '--root', '.', '--json').returncode)
+        self.assertEqual(2, self.run_loop('stats', '--all', '--include-temp-roots', '--root', '.', '--json').returncode)
 
     def test_stats_resolves_symlinked_roots(self):
         real = self.root.resolve()
@@ -129,7 +131,7 @@ class StatsTest(unittest.TestCase):
                     ((0, stored, 'bb'), (2, queried, 'bb'), (5, queried, 'jvm'))
                 ]
                 self.log.write_text(''.join(json.dumps(row) + '\n' for row in rows))
-                for scope in (('--root', str(queried)), ('--all',)):
+                for scope in (('--root', str(queried)), ('--all', '--include-temp-roots')):
                     result = self.run_loop('stats', *scope, '--json')
                     self.assertEqual(0, result.returncode, result.stderr)
                     report = json.loads(result.stdout)
@@ -138,6 +140,89 @@ class StatsTest(unittest.TestCase):
                     self.assertEqual(1, report['jvm_starts_avoided'])
                     self.assertEqual(5, report['jvm_gb_minutes_not_held'])
                     self.assertEqual([], report['roots_without_jvm_start'])
+
+    # INTENT-TEST: LOOP-BB-STATS-TEMP-053
+    # INTENT-TEST: LOOP-BB-STATS-SEAT-054
+    def test_stats_all_excludes_temp_roots(self):
+        # Like macOS /var -> /private/var, the stored path and its
+        # canonical path have different parents.
+        alias_dir = Path(self.enterContext(tempfile.TemporaryDirectory(dir=SCRIPT.parents[1])))
+        alias = alias_dir / 'unresolved'
+        alias.symlink_to(self.root, target_is_directory=True)
+        env = dict(os.environ, TMPDIR=str(self.root.parent))
+        at = datetime.now(timezone.utc).isoformat()
+        records = [
+            dict(at=at, root=str(alias), runtime='bb', seat='fixture'),
+            dict(at=at, root='/var/tmp/ksf26-benchmark', runtime='jvm', seat='benchmark'),
+        ]
+        original = ''.join(json.dumps(row) + '\n' for row in records)
+        self.log.write_text(original)
+        result = self.run_loop('stats', '--all', '--json', env=env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(1, report['excluded_temp_roots'])
+        self.assertEqual(0, report['runtimes']['bb']['checks'])
+        self.assertEqual(1, report['runtimes']['jvm']['checks'])
+        self.assertEqual(0, report['bb_share'])
+        self.assertEqual({'benchmark': 1}, report['by_seat'])
+        human = self.run_loop('stats', '--all', env=env).stdout
+        self.assertIn("Excluded: 1 checks in temporary roots (the tool's own tests); "
+                      "--include-temp-roots counts them", human)
+        self.assertIn('By seat:\n  benchmark: 1', human)
+        self.assertNotIn('fixture:', human)
+
+        included = json.loads(self.run_loop('stats', '--all', '--include-temp-roots',
+                                            '--json', env=env).stdout)
+        self.assertEqual(0, included['excluded_temp_roots'])
+        self.assertEqual(1, included['runtimes']['bb']['checks'])
+        self.assertEqual(1, included['runtimes']['jvm']['checks'])
+        self.assertEqual(.5, included['bb_share'])
+        self.assertEqual({'benchmark': 1, 'fixture': 1}, included['by_seat'])
+
+        scoped = json.loads(self.run_loop('stats', '--root', str(self.root), '--json').stdout)
+        self.assertEqual(1, scoped['runtimes']['bb']['checks'])
+        self.assertEqual({'fixture': 1}, scoped['by_seat'])
+        self.assertEqual(original, self.log.read_text())
+
+    def test_stats_all_keeps_var_tmp_when_it_is_the_temp_base(self):
+        at = datetime.now(timezone.utc).isoformat()
+        records = [
+            dict(at=at, root='/tmp/ksf26-fixture', runtime='bb'),
+            dict(at=at, root='/var/tmp/ksf26-benchmark', runtime='jvm'),
+        ]
+        self.log.write_text(''.join(json.dumps(row) + '\n' for row in records))
+        result = self.run_loop('stats', '--all', '--json', env=dict(os.environ, TMPDIR='/var/tmp'))
+        self.assertEqual(0, result.returncode, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(1, report['excluded_temp_roots'])
+        self.assertEqual(0, report['runtimes']['bb']['checks'])
+        self.assertEqual(1, report['runtimes']['jvm']['checks'])
+
+    def test_stats_seat_environment(self):
+        cases = [
+            ('operator', 'caller', 'operator'),
+            (None, 'caller', 'caller'),
+            ('', 'caller', 'caller'),
+            (None, None, None),
+            ('', '', None),
+            ('ø' * 70, 'caller', 'ø' * 64),
+        ]
+        for override, handle, expected in cases:
+            with self.subTest(override=override, handle=handle):
+                env = os.environ.copy()
+                for key, value in (('KAOCHA_SUBLIME_SEAT', override), ('CD_SELF_HANDLE', handle)):
+                    if value is None:
+                        env.pop(key, None)
+                    else:
+                        env[key] = value
+                result = subprocess.run([SCRIPT, 'check', 'a.core-test'], cwd=self.root, env=env,
+                                        capture_output=True, text=True, timeout=20)
+                self.assertEqual(2, result.returncode, result.stderr)
+                row = self.rows()[-1]
+                if expected is None:
+                    self.assertNotIn('seat', row)
+                else:
+                    self.assertEqual(expected, row['seat'])
 
     def test_concurrent_append(self):
         script = (

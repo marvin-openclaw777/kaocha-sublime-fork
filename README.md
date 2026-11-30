@@ -115,11 +115,19 @@ the check started no JVM, the report says `no JVM started this session`.
 
 The loop writes check records to `~/.local/state/kaocha-sublime/stats.jsonl`.
 Set `KAOCHA_SUBLIME_STATE_DIR` to use a different directory. The check's receipt
-and exit code carry its result.
+and exit code carry its result. Set `KAOCHA_SUBLIME_SEAT` to identify the calling
+seat in new stats records. The loop falls back to `CD_SELF_HANDLE` and uses up
+to 64 characters. Reports group records with a seat under `By seat` in text and
+`by_seat` in JSON.
 
 Run `sublime-loop stats` from the project root. Use `--root DIR` to select
 another project, `--all --since 24h` for the last day across projects, or
-`--json` for structured output. See the
+`--json` for structured output. Across projects, the report excludes roots
+under the system temporary directory or `/tmp` and shows the exclusion count
+as `excluded_temp_roots` in JSON. It keeps `/var/tmp` benchmark checkouts outside
+the configured temporary directory. Add `--include-temp-roots` to include
+every root, including scratch checkouts inside that directory. A report scoped
+to one root includes that root's records as usual. See the
 [direction document](docs/direction/2026-11-29-babashka-first-loop.md) for the
 experiment behind the loop.
 

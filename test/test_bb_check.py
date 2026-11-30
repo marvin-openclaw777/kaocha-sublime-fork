@@ -5,6 +5,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from stats_test_support import isolate_stats as setUpModule
 
 # INTENT-TEST: LOOP-BB-AUTHORITY-039
 BIN = Path(__file__).resolve().parents[1] / 'bin'
@@ -40,6 +43,21 @@ class BbCheckTests(unittest.TestCase):
     def run_tool(self, tool, *args, env=None):
         return subprocess.run([str(tool), *args], cwd=self.root, env=env,
                               text=True, capture_output=True, timeout=15)
+
+    # INTENT-TEST: LOOP-BB-STATS-ISOLATION-052
+    def test_suite_check_uses_isolated_state(self):
+        default_home = self.root / 'home'
+        default_path = default_home / '.local/state/kaocha-sublime/stats.jsonl'
+        default_path.parent.mkdir(parents=True)
+        default_path.write_text('existing stats\n')
+        with patch.dict(os.environ, HOME=str(default_home)):
+            check = self.run_tool(BIN / 'sublime-loop', '--root', '.', 'check', 'demo-test')
+        self.assertEqual(2, check.returncode, check.stderr)
+        self.assertEqual('existing stats\n', default_path.read_text())
+        isolated_log = Path(os.environ['KAOCHA_SUBLIME_STATE_DIR']) / 'stats.jsonl'
+        last = json.loads(isolated_log.read_text().splitlines()[-1])
+        self.assertEqual(str(self.root.resolve()), last['root'])
+        self.assertEqual(['demo-test'], last['targets'])
 
     def native_census(self, *entries):
         output = subprocess.check_output(['bb', '--version'], text=True)
