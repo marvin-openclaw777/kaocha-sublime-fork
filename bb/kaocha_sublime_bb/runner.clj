@@ -1,5 +1,6 @@
 (ns kaocha-sublime-bb.runner
   (:require [cheshire.core :as json]
+            [clojure.set :as set]
             [clojure.string :as str]
             [clojure.test :as t]))
 
@@ -32,39 +33,52 @@
                (if (instance? Throwable actual) (str actual) (printed actual)))}))
 
 (defn- run-selection [groups active!]
-  (let [counts (atom {:tests 0 :assertions 0 :pass 0 :fail 0 :error 0 :pending 0})
+  (let [selected (into #{} cat (vals groups))
+        executed (atom #{})
+        counts (atom {:tests 0 :assertions 0 :pass 0 :fail 0 :error 0 :pending 0})
         failures (atom [])
         before (volatile! 0)]
-    (letfn [(report [{:keys [type var] :as event}]
+    (letfn [(report-receipt [{:keys [type var] :as event}]
               (case type
                 :begin-test-var (do (vreset! before (:assertions @counts))
                                     (swap! counts update :tests inc))
                 :end-test-var (when (= @before (:assertions @counts))
-                                (report {:type :fail :test-var var
-                                         :message "Test ran without assertions. Did you forget an (is ...)?"}))
+                                (report-receipt
+                                 {:type :fail :test-var var
+                                  :message "Test ran without assertions. Did you forget an (is ...)?"}))
                 (:pass :fail :error)
                 (do (swap! counts #(-> % (update type inc) (update :assertions inc)))
                     (when (and (not= type :pass) (< (count @failures) 10))
                       (swap! failures conj (failure event (or (:test-var event) (first t/*testing-vars*))))))
-                nil))]
-      (binding [t/*report-counters* (ref t/*initial-report-counters*)]
-        (with-redefs [t/report report]
-          (doseq [[ns vars] groups]
-            (active! ns)
-            (try (t/test-vars (distinct vars))
-                 (catch Throwable e
-                   (report {:type :error :actual e :message "Uncaught fixture exception"})))
-            (active! nil)))))
+                nil))
+            (report [{:keys [type var] :as event}]
+              (when (= :begin-test-var type)
+                (swap! executed conj var))
+              (report-receipt event))]
+      (binding [t/*report-counters* (ref t/*initial-report-counters*)
+                t/report report]
+        (doseq [[ns vars] groups]
+          (active! ns)
+          (try (t/test-vars (distinct vars))
+               (catch Throwable e
+                 (report {:type :error :actual e :message "Uncaught fixture exception"})))
+          (active! nil))))
     (let [{:keys [tests fail error]} @counts
-          empty-targets (sort (keep (fn [[n vars]] (when (empty? vars) n)) groups))
+          empty-targets (keep (fn [[n vars]] (when (empty? vars) (str n))) groups)
+          unexecuted (map (fn [v]
+                            (let [{:keys [ns name]} (meta v)]
+                              (str ns "/" name)))
+                          (set/difference selected @executed))
+          missing (seq (take 10 (sort (concat empty-targets unexecuted))))
           status (cond (pos? (+ fail error)) "fail"
-                       (or (seq empty-targets) (zero? tests)) "unknown"
+                       (or missing (zero? tests)) "unknown"
                        :else "pass")]
       (cond-> {:status status :counts @counts :failures @failures
                :failures-omitted (- (+ fail error) (count @failures))}
         (not= status "pass") (assoc :stage "run")
         (zero? tests) (assoc :error "No tests ran")
-        (seq empty-targets) (assoc :error (str "No tests ran for: " (str/join ", " empty-targets)))))))
+        missing (assoc :error (str "No tests ran for: " (str/join ", " missing)))
+        (and missing (= status "unknown")) (assoc :cause "selected-tests-not-executed")))))
 
 (defn- check [targets active!]
   (let [load-error (try
