@@ -28,6 +28,7 @@ from sublime_stats import record_bb, record_route_reason
 BB_SCHEMA = 6
 SOURCE_SUFFIXES = ('.bb', '.clj', '.cljc')
 SourceFiles = namedtuple('SourceFiles', 'paths_by_root links_skipped dangling_links')
+CensusClasspath = namedtuple('CensusClasspath', 'text entries directories jars errors dangling_links')
 LITERALS = re.compile(r'"(?:[^"\\]|\\.)*"|\\(?:[A-Za-z0-9_]+|.)|;[^\n]*', re.S)
 TEST_FORM = re.compile(r'\(\s*(?:[^\s()/]+/)?(?:deftest|defspec)(?=[\s,])')
 CAUSE_RULES = (
@@ -293,6 +294,7 @@ def write_atomic(path, text):
         temporary.write_text(text, encoding='utf-8')
         temporary.replace(path)
 
+# INTENT: LOOP-BB-DANGLING-WARN-051
 def report(root, cache_path, data, cached, links_skipped=0, dangling_links=()):
     rows = data['namespaces']
     ns_load = sum(row['loads'] for row in rows)
@@ -309,8 +311,11 @@ def report(root, cache_path, data, cached, links_skipped=0, dangling_links=()):
                f'{tests_load}/{tests_total} tests ({tests_load / max(tests_total, 1):.1%})']
     summary.extend(f'  {cause}: {count}' for cause, count in causes.items())
     if dangling_links:
-        detail = [f'dangling-link: {path}' for path in sorted(os.path.relpath(link, root) for link in dangling_links)]
+        paths = sorted({os.path.relpath(link, root) for link in dangling_links})
+        receipt['dangling_links'] = paths
+        detail = [f'dangling-link: {path}' for path in paths]
         receipt['detail'] = '\n'.join(detail)
+        summary.append('  warning: dangling symlinks skipped')
         summary.extend(f'  {line}' for line in detail)
     return receipt, '\n'.join(summary)
 
@@ -342,7 +347,7 @@ def census_classpath(root, aliases, args):
                 directories.append(entry)
             elif stat.S_ISREG(info.st_mode) and entry.suffix == '.jar':
                 jars.append(entry)
-    return classpath, entries, directories, jars, errors, dangling_links
+    return CensusClasspath(classpath, entries, directories, jars, errors, dangling_links)
 
 
 def census(root, aliases, args, *, pinned=None, only_missing=False, new_session=True):
@@ -363,19 +368,19 @@ def census(root, aliases, args, *, pinned=None, only_missing=False, new_session=
             binary = resolve_bb(pin)
             pinned = binary, bb_version(binary)
         binary, version = pinned
-        classpath, entries, directories, jars, errors, dangling_links = census_classpath(root, aliases, args)
-        env_key = environment_key(root, (root / 'deps.edn').read_bytes(), aliases, version, classpath)
-        for path, text in ((config, '{}\n'), (classpath_path, classpath)):
+        classpath = census_classpath(root, aliases, args)
+        env_key = environment_key(root, (root / 'deps.edn').read_bytes(), aliases, version, classpath.text)
+        for path, text in ((config, '{}\n'), (classpath_path, classpath.text)):
             if not path.is_file() or path.read_text() != text:
                 write_atomic(path, text)
-        sources, traversal_errors = source_files(directories, cache=cache)
-        errors.extend(traversal_errors)
+        sources, traversal_errors = source_files(classpath.directories, cache=cache)
+        errors = classpath.errors + traversal_errors
         if errors:
             raise source_unreadable(errors)
         # Use the current walk for detail even when the source contents are cached.
-        dangling_links.update(sources.dangling_links)
+        dangling_links = classpath.dangling_links | sources.dangling_links
         try:
-            key = census_key(env_key, chain.from_iterable(sources.paths_by_root.values()), jars)
+            key = census_key(env_key, chain.from_iterable(sources.paths_by_root.values()), classpath.jars)
         except OSError as exc:
             raise source_unreadable([exc]) from exc
         if not args.refresh:
@@ -391,9 +396,9 @@ def census(root, aliases, args, *, pinned=None, only_missing=False, new_session=
             rows = discover([*command, ''], root, sources.paths_by_root)
         except OSError as exc:
             raise source_unreadable([exc]) from exc
-        origin = library_lookup(root, entries, jars)
+        origin = library_lookup(root, classpath.entries, classpath.jars)
         with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 1) // 2)) as pool:
-            results = list(pool.map(lambda row: probe([*command, classpath], root, origin, row,
+            results = list(pool.map(lambda row: probe([*command, classpath.text], root, origin, row,
                                                       new_session=new_session), rows))
         data = dict(census_key=key, env_key=env_key, bb_version=version, bb_pinned=pin == version,
                     namespaces=results)

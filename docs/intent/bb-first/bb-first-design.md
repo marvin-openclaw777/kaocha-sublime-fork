@@ -367,6 +367,13 @@ traversal error (permission denied, I/O error, a link that exists but cannot be 
 unknown with cause `source-unreadable`, and never a cached partial result. The per-root visited set and
 `followlinks=True` still handle links to already visited directory inodes.
 
+LOOP-BB-DANGLING-WARN-051 covers links found while resolving classpath entries and while walking source
+directories. The receipt adds a sorted, deduplicated `dangling_links` array of paths relative to the project root
+when any are present. The stderr warning and existing `detail` lines use those same paths, even on a cache hit.
+The warning inventory is diagnostic and is excluded from `env_key` and `census_key`. A target that becomes
+available affects `census_key` when its source or jar inputs become discoverable. The environment key continues
+to bind parity to the declared classpath and runtime.
+
 ## P2a completeness contract (written after the third Codex rejection of #23, 2026-11-30)
 
 Rounds 2 and 3 each found a way for a selected test to not run while the check reports a pass: first an empty
