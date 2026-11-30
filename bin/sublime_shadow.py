@@ -137,7 +137,7 @@ def compare(args, resolve_root, default_aliases, valid_target):
             raise CensusError('jvm-selection', 'The JVM receipt is for a different selection')
         cache = cache_path(root)
         aliases = default_aliases(root) if args.aliases is None else args.aliases
-        command, version, env_key = check_command(root, cache, aliases, names)
+        command, version, env_key = check_command(root, cache, aliases, names, require_pin=True)
         row.update(bb_version=version, env_key=env_key)
         if namespaces & dropped_names(cache, env_key):
             raise CensusError('dropped', 'Selection includes a namespace dropped in this environment')

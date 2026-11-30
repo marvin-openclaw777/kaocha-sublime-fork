@@ -382,9 +382,14 @@ def check_version(binary, cache):
 
 # INTENT: ksf15
 # INTENT: LOOP-BB-PIN-042
-def pinned_bb(root, cache):
+def pinned_bb(root, cache, *, require_pin):
     pin_file = root / '.bb-version'
     pin = pin_file.read_text().strip() if pin_file.is_file() else ''
+    if not pin and not require_pin:
+        binary = resolve_bb(None)
+        if binary is None:
+            raise CensusError('no-bb', 'No bb executable found')
+        return binary, check_version(binary, cache)
     install = ('bash <(curl -fsSL https://raw.githubusercontent.com/babashka/babashka/master/install)'
                ' --version {pin} --dir ~/.local/share/kaocha-sublime/bb/{pin}')
     if not re.fullmatch(r'\d+\.\d+\.\d+', pin):
@@ -458,8 +463,8 @@ def verified_namespaces(cache, key, version):
     return set(verified['namespaces']), dropped
 
 
-def check_command(root, cache, aliases, names, auto=False):
-    binary, version = pinned_bb(root, cache)
+def check_command(root, cache, aliases, names, *, require_pin=False, auto=False):
+    binary, version = pinned_bb(root, cache, require_pin=require_pin or auto)
     deps = (root / 'deps.edn').read_bytes()
     classpath, env_key, rows = checkout_classpath(root, cache, deps, aliases, version, auto)
     verified, dropped = verified_namespaces(cache, env_key, version) if auto else ((), ())
@@ -486,11 +491,10 @@ def check_command(root, cache, aliases, names, auto=False):
     return command, version, env_key
 
 
-def run_check(command, root, names, budget, output, *, active_file=None, new_session=True):
+def run_check(command, root, names, budget, output, *, new_session=True):
     with tempfile.TemporaryDirectory() as directory:
         result = Path(directory) / 'result.json'
-        active = ['--active-file', str(active_file)] if active_file else []
-        process = subprocess.Popen([*command, '--result-file', str(result), *active, *names], cwd=root,
+        process = subprocess.Popen([*command, '--result-file', str(result), *names], cwd=root,
                                    start_new_session=new_session, stdin=subprocess.DEVNULL,
                                    stdout=output, stderr=subprocess.STDOUT)
         try:
@@ -522,6 +526,14 @@ def run_check(command, root, names, budget, output, *, active_file=None, new_ses
                                               'failures', 'failures-omitted', 'tests') if key in receipt}
 
 
+# INTENT: LOOP-BB-SHRINK-043
+def record_fallback(path, receipt, cause, detail):
+    if path:
+        event = {key: receipt[key] for key in ('root', 'checks', 'env_key')}
+        with suppress(OSError):
+            Path(path).write_text(json.dumps(dict(event, cause=cause, detail=detail)))
+
+
 def note_jvm(args, resolve_root):
     try:
         root = resolve_root(args.root, Path.cwd())
@@ -533,11 +545,14 @@ def note_jvm(args, resolve_root):
         if (receipt.get('schema') == 'dev-loop.v1' and receipt.get('root') == event['root'] == str(root)
                 and receipt.get('checks') == event['checks'] and receipt.get('stage') == 'probe'
                 and receipt.get('status') == 'pass' and receipt.get('exit') == 0 and receipt.get('path')):
-            for ns in event['namespaces']:
-                row = dict(ns=ns, env_key=event['env_key'], reason=event['reason'], at=datetime.now(timezone.utc).isoformat())
-                with (cache / 'dropped.jsonl').open('ab', buffering=0) as log:
-                    log.write((json.dumps(row) + '\n').encode())
-                print(f'test-focus: dropped {ns} from babashka ({row["reason"]})', file=sys.stderr)
+            namespaces = sorted({name.partition('/')[0] for name in event['checks']})
+            row = dict(env_key=event['env_key'], reason='bb-fallback', at=datetime.now(timezone.utc).isoformat(),
+                       cause=event['cause'], detail=event['detail'])
+            rows = ''.join(json.dumps(dict(row, ns=ns)) + '\n' for ns in namespaces)
+            with (cache / 'dropped.jsonl').open('ab', buffering=0) as log:
+                log.write(rows.encode())
+            for ns in namespaces:
+                print(f'test-focus: dropped {ns} from babashka (bb-fallback)', file=sys.stderr)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError) as exc:
         print(f'test-focus: could not record babashka fallback: {exc}', file=sys.stderr)
     return 0
@@ -565,7 +580,6 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
     receipt['failures-omitted'] = 0
     auto = args.runtime == 'auto'
     decision = cache = output = None
-    active_file = Path(args.fallback_file).with_suffix('.active') if auto and args.fallback_file else None
     with ExitStack() as resources:
         try:
             root = resolve_root(args.root, Path.cwd())
@@ -581,27 +595,22 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
             if not names or not all(map(valid_target, names)):
                 raise CensusError('usage', 'bb-check requires valid namespace or namespace/var targets')
             aliases = default_aliases(root) if args.aliases is None else args.aliases
-            command, version, env_key = check_command(root, cache, aliases, names, auto)
+            command, version, env_key = check_command(root, cache, aliases, names, require_pin=True, auto=auto)
             output = resources.enter_context(tempfile.TemporaryFile())
             receipt.update(bb_version=version, env_key=env_key)
             decision = time.monotonic()
-            receipt.update(run_check(command, root, names, args.timeout or 30, output, active_file=active_file))
+            receipt.update(run_check(command, root, names, args.timeout or 30, output))
             if auto and (receipt['status'] == 'unknown' or receipt['counts']['error']):
                 detail = next((f['actual'] for f in receipt['failures'] if f['kind'] == 'error'), None)
-                raise CensusError('run', detail or receipt.get('error') or 'babashka runtime error')
+                cause = receipt.get('cause') or receipt.get('stage') or 'run'
+                raise CensusError(cause, detail or receipt.get('error') or 'babashka runtime error')
         except Exception as exc:
             if auto:
                 reason = str(exc) or type(exc).__name__
                 if decision is not None:
                     reason = reason.splitlines()[0][:600]
                     print(f'test-focus: JVM: babashka failed ({reason})', file=sys.stderr, flush=True)
-                    if active_file:
-                        with suppress(OSError):
-                            affected = set(active_file.read_text().splitlines()) & {n.partition('/')[0] for n in names}
-                            if affected:
-                                Path(args.fallback_file).write_text(json.dumps(dict(
-                                    namespaces=sorted(affected), root=str(root), checks=names, env_key=env_key,
-                                    reason='bb-error' if receipt['counts']['error'] else reason)))
+                    record_fallback(args.fallback_file, receipt, getattr(exc, 'cause', 'bb-check'), reason)
                 else:
                     print(f'test-focus: JVM: {reason}', file=sys.stderr)
                 return 75
@@ -616,6 +625,7 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
             except OSError as exc:
                 if auto:
                     print(f'test-focus: JVM: could not save babashka receipt: {exc}', file=sys.stderr)
+                    record_fallback(args.fallback_file, receipt, 'receipt', str(exc))
                     return 75
                 receipt.pop('path')
                 receipt.update(status='unknown', stage='receipt', error=str(exc))

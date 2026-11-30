@@ -204,18 +204,14 @@ Shared by P2a and P2b:
 - **Pin:**
   - No `.bb-version`, or a bb that does not match it: `auto` gives exit 75 with the reason and the install line.
   - `--runtime bb` gives exit 2 with the install line.
-- **Fallback:** a load error, a test or fixture runtime exception, a death without a result, or a timeout in `auto` gives exit 75 with
-  `babashka failed (<reason>)`; test-focus then runs the JVM check in the same call and exits with its code.
-  - The namespace is appended to `dropped.jsonl` only when the entire same-call JVM check passes with exit 0.
-    A JVM failure or incomplete result drops nothing. The bb runner records its active namespace before each load and run so a multi-target crash
-    or timeout can be attributed. When bb returns runtime errors, the runner records each affected namespace. A
-    parity pass after a drop restores eligibility for namespaces it verifies.
+- **Fallback:** when a Babashka attempt falls back, `test-focus` runs the JVM check in the same call and exits
+  with its code. A passing same-call JVM check drops the whole selection under the fallback-drop contract below.
   - test-focus passes the decision on with `sublime-loop bb-note-jvm --root R --receipt <jvm receipt>` after the
     JVM check.
 - **Tests:**
   - every route branch, with verified, dropped and the pin written by the test;
-  - fallback with the JVM loading the namespace drops it;
-  - fallback with the JVM also failing to load drops nothing;
+  - fallback with a passing JVM check drops every namespace in the selection;
+  - fallback without a passing JVM check drops nothing;
   - exit 75 on a routing exception;
   - worktree key sharing.
 
@@ -360,3 +356,24 @@ babashka form of the JVM's `required-complete?` rule (`src/kaocha/plugin/run_rec
   - all-pass, unchanged.
 
   Each must fail before the change.
+
+## P2b fallback-drop contract (written after the third Codex rejection of #27, 2026-11-30)
+
+Rounds 1 to 3 each found a gap in working out WHICH namespaces in one selection caused a fallback: caught errors,
+JVM teardown errors, an earlier error lost behind a later crash. Most real checks name one namespace: all 13 of
+Code Director's babashka-eligible replay checks did. So the drop decision no longer tracks namespaces individually.
+
+- **The rule:** when an auto check falls back to the JVM for any reason (load failure, crash, timeout, caught runtime
+  error, incomplete selection), and that same-call JVM check passes overall, drop **every namespace in the
+  selection**, with reason `bb-fallback` and the fallback cause as a separate field. When the JVM check does not
+  pass, drop nothing.
+- **Why it is safe:** the list may shrink by itself and grows only through a passing parity run (rule 5). Dropping an
+  innocent namespace costs one later parity run, never a wrong answer. Missing a guilty namespace costs repeated
+  fallbacks.
+- **What it removes:** the runner's per-namespace runtime-error accumulation and the active-namespace file used for
+  drops. Keep the active file only if the timeout message needs it to name the stuck namespace.
+- **Tests:**
+  - an earlier runtime error, then a later crash, with the JVM passing: both namespaces dropped;
+  - the same with the JVM failing: no drop;
+  - a single-namespace error with the JVM passing: dropped;
+  - a plain assertion failure: no fallback, no drop.

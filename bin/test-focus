@@ -91,7 +91,7 @@ fi
 cleanup() {
   [ -z "$block" ] || rm -f "$block" "$block.stats"
   if [ -n "$fallback_dir" ]; then
-    rm -f "$fallback_dir/decision.json" "$fallback_dir/decision.active" || true
+    rm -f "$fallback_dir/decision.json" || true
     rmdir "$fallback_dir" || true
   fi
 }

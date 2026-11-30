@@ -37,12 +37,11 @@
   (let [{:keys [ns name]} (meta v)]
     (str ns "/" name)))
 
-(defn- run-selection [groups active!]
+(defn- run-selection [groups]
   (let [selected (into #{} cat (vals groups))
         executed (atom #{})
         counts (atom {:tests 0 :assertions 0 :pass 0 :fail 0 :error 0 :pending 0})
         failures (atom [])
-        runtime-errors (volatile! [])
         before (volatile! 0)]
     (letfn [(report-receipt [{:keys [type var] :as event}]
               (case type
@@ -63,14 +62,10 @@
               (report-receipt event))]
       (binding [t/*report-counters* (ref t/*initial-report-counters*)
                 t/report report]
-        (doseq [[ns vars] groups :let [errors (:error @counts)]]
-          (active! ns)
+        (doseq [vars (vals groups)]
           (try (t/test-vars (distinct vars))
                (catch Throwable e
-                 (report {:type :error :actual e :message "Uncaught fixture exception"})))
-          (when (> (:error @counts) errors) (vswap! runtime-errors conj ns))
-          (active! nil))))
-    (active! (str/join "\n" @runtime-errors))
+                 (report {:type :error :actual e :message "Uncaught fixture exception"}))))))
     (let [{:keys [tests fail error]} @counts
           empty-targets (keep (fn [[n vars]] (when (empty? vars) (str n))) groups)
           unexecuted (map test-id (set/difference selected @executed))
@@ -86,12 +81,10 @@
         missing (assoc :error (str "No tests ran for: " (str/join ", " missing)))
         (and missing (= status "unknown")) (assoc :cause "selected-tests-not-executed")))))
 
-(defn- check [targets active!]
+(defn- check [targets]
   (let [load-error (try
                      (doseq [n (distinct (map #(first (str/split % #"/" 2)) targets))]
-                       (active! n)
-                       (require (symbol n))
-                       (active! nil))
+                       (require (symbol n)))
                      nil
                      (catch Throwable e (str e)))]
     (if load-error
@@ -99,13 +92,8 @@
       (let [groups (selection targets)]
         (if-let [error (:error groups)]
           {:status "fail" :stage "focus" :error error}
-          (run-selection groups active!))))))
+          (run-selection groups))))))
 
 (defn -main [_ result-file & targets]
-  ;; INTENT: LOOP-BB-SHRINK-043
-  (let [[active-file targets] (if (= "--active-file" (first targets))
-                                [(second targets) (nnext targets)]
-                                [nil targets])
-        active! #(when active-file (spit active-file (str %)))
-        result (binding [*out* *err*] (check targets active!))]
+  (let [result (binding [*out* *err*] (check targets))]
     (spit result-file (json/generate-string result))))

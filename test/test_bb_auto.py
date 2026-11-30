@@ -183,16 +183,18 @@ esac
 
     # INTENT-TEST: LOOP-BB-SHRINK-043
     @unittest.skipUnless(NATIVE_BB, 'requires bb')
-    def test_fallback_records_only_the_namespace_that_ran_on_jvm(self):
+    def test_fallback_drops_whole_selection_after_jvm_pass(self):
         self.native_census()
         self.verify('alpha', 'beta')
         dropped = self.cache / 'dropped.jsonl'
-        for var, options, reason in (('crash', (), 'without a result'),
-                                      ('slow', ('--timeout', '0.5'), 'exceeded'),
-                                      ('runtime-error', (), 'runtime error'),
-                                      ('passes', (), 'fixture runtime error'),
-                                      ('passes', (), 'broken')):
-            with self.subTest(var=var):
+        for var, options, cause, reason in (
+                ('crash', (), 'crash', 'without a result'),
+                ('slow', ('--timeout', '0.5'), 'timeout', 'exceeded'),
+                ('runtime-error', (), 'run', 'runtime error'),
+                ('passes', (), 'run', 'fixture runtime error'),
+                ('passes', (), 'load', 'broken')):
+            with self.subTest(reason=reason):
+                dropped.unlink(missing_ok=True)
                 if reason == 'fixture runtime error':
                     with (self.root / 'test/beta.clj').open('a') as file:
                         file.write('(clojure.test/use-fixtures :once (fn [_] (throw (ex-info "fixture runtime error" {}))))')
@@ -206,14 +208,59 @@ esac
                 self.assertTrue(result.stderr.startswith('test-focus: JVM: babashka failed ('), result)
                 self.assertIn(reason, result.stderr)
                 events = [json.loads(line) for line in dropped.read_text().splitlines()]
-                self.assertEqual([event['ns'] for event in events], ['beta'])
-                self.assertEqual(events[0]['env_key'], self.census['env_key'])
-                self.assert_jvm(self.route('beta/passes'), 'beta: dropped')
-                self.assertEqual(self.route('alpha/passes').returncode, 0)
+                self.assertEqual([event['ns'] for event in events], ['alpha', 'beta'])
+                for event in events:
+                    self.assertEqual(event['env_key'], self.census['env_key'])
+                    self.assertEqual(event['reason'], 'bb-fallback')
+                    self.assertEqual(event['cause'], cause)
+                    self.assertIn(reason, event['detail'])
+                for ns in ('alpha', 'beta'):
+                    self.assert_jvm(self.route(f'{ns}/passes'), f'{ns}: dropped')
                 if reason == 'broken':
                     self.verify('alpha', 'beta', at=NEW)
                     self.assert_jvm(self.route('beta/passes'), 'babashka failed')
-                dropped.unlink()
+
+    @unittest.skipUnless(NATIVE_BB, 'requires bb')
+    def test_earlier_error_then_crash(self):
+        self.native_census()
+        self.verify('alpha', 'beta')
+        # The crash exit code confirms that the earlier error ran.
+        marker = self.root / 'runtime-error-ran'
+        alpha = self.root / 'test/alpha.clj'
+        alpha.write_text(alpha.read_text().replace(
+            '(throw (ex-info "runtime error"',
+            '(spit "runtime-error-ran" "yes") (throw (ex-info "runtime error"'))
+        beta = self.root / 'test/beta.clj'
+        beta.write_text(beta.read_text().replace(
+            '(System/exit 1)', '(System/exit (if (.exists (java.io.File. "runtime-error-ran")) 17 18))'))
+        names = ['alpha/runtime-error', 'beta/crash']
+        dropped = self.cache / 'dropped.jsonl'
+        for status, code in (('fail', 1), ('pass', 0)):
+            with self.subTest(status=status):
+                marker.unlink(missing_ok=True)
+                self.jvm_receipt(names, status=status, code=code)
+                result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', *names)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn('without a result (exit 17)', result.stderr)
+                self.assertEqual(marker.read_text(), 'yes')
+                if code:
+                    self.assertFalse(dropped.exists())
+                else:
+                    events = [json.loads(line) for line in dropped.read_text().splitlines()]
+                    self.assertEqual([(e['ns'], e['reason'], e['cause']) for e in events],
+                                     [('alpha', 'bb-fallback', 'crash'), ('beta', 'bb-fallback', 'crash')])
+
+    @unittest.skipUnless(NATIVE_BB, 'requires bb')
+    def test_single_namespace_runtime_error(self):
+        self.native_census()
+        self.verify('alpha')
+        names = ['alpha/runtime-error']
+        self.jvm_receipt(names)
+        result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', *names)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        event = json.loads((self.cache / 'dropped.jsonl').read_text())
+        self.assertEqual((event['ns'], event['reason'], event['cause']), ('alpha', 'bb-fallback', 'run'))
+        self.assertIn('runtime error', event['detail'])
 
     @unittest.skipUnless(NATIVE_BB, 'requires bb')
     def test_fallback_drops_nothing_without_jvm_execution(self):
@@ -260,4 +307,11 @@ esac
         result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', *names)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('No tests ran for: empty', result.stderr)
-        self.assertFalse((self.cache / 'dropped.jsonl').exists())
+        dropped = self.cache / 'dropped.jsonl'
+        self.assertFalse(dropped.exists())
+        self.jvm_receipt(names)
+        result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', *names)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events = [json.loads(line) for line in dropped.read_text().splitlines()]
+        self.assertEqual([(e['ns'], e['cause']) for e in events],
+                         [('alpha', 'selected-tests-not-executed'), ('empty', 'selected-tests-not-executed')])
