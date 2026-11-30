@@ -1,15 +1,17 @@
 """Babashka census and focused checks on the project's tools.deps classpath."""
-from collections import Counter
+from collections import Counter, namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import fcntl
 import hashlib
+from itertools import chain
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,8 +20,9 @@ import uuid
 from zipfile import BadZipFile, ZipFile
 
 # INTENT: LOOP-BB-CENSUS-040
-BB_SCHEMA = 3
+BB_SCHEMA = 4
 SOURCE_SUFFIXES = ('.bb', '.clj', '.cljc')
+SourceFiles = namedtuple('SourceFiles', 'paths_by_root links_skipped')
 LITERALS = re.compile(r'"(?:[^"\\]|\\.)*"|\\(?:[A-Za-z0-9_]+|.)|;[^\n]*', re.S)
 TEST_FORM = re.compile(r'\(\s*(?:[^\s()/]+/)?(?:deftest|defspec)(?=[\s,])')
 CAUSE_RULES = (
@@ -90,39 +93,69 @@ def digest(*parts):
         result.update(data)
     return result.hexdigest()
 
-def source_paths(directories, cache):
-    paths = set()
-    for directory in directories:
-        for parent, folders, files in os.walk(directory):
+def source_files(classpath, *, cache=None):
+    paths_by_root, errors = {}, []
+    links_skipped = 0
+
+    def visit(path):
+        nonlocal links_skipped
+        try:
+            info = path.stat()
+        except OSError as exc:
+            errors.append(exc)
+            return False
+        inode = info.st_dev, info.st_ino
+        if inode in visited:
+            links_skipped += 1
+            return False
+        visited.add(inode)
+        return True
+
+    for root in classpath:
+        visited = set()
+        if root == cache or not visit(root):
+            continue
+        paths = paths_by_root[root] = []
+        for parent, folders, files in os.walk(root, followlinks=True, onerror=errors.append):
             folder = Path(parent)
-            folders[:] = [name for name in folders if folder / name != cache]
-            paths.update(folder / name for name in files
-                         if Path(name).suffix in (*SOURCE_SUFFIXES, '.edn') and (folder / name).is_file())
-    return sorted(paths)
+            folders[:] = [name for name in sorted(folders) if folder / name != cache and visit(folder / name)]
+            for name in files:
+                path = folder / name
+                # walk can classify a link whose stat failed as a non-directory.
+                try:
+                    if stat.S_ISREG(path.stat().st_mode) and path.suffix in (*SOURCE_SUFFIXES, '.edn'):
+                        paths.append(path)
+                except OSError as exc:
+                    errors.append(exc)
+    return SourceFiles(paths_by_root, links_skipped), errors
+
+def source_unreadable(errors):
+    return CensusError('source-unreadable', '; '.join(str(error) for error in errors[:5]))
 
 def census_key(env_key, paths, jars=()):
     fingerprints = []
     for path in sorted(paths):
-        content = b'unreadable'
-        with suppress(OSError), path.open('rb') as file:
+        with path.open('rb') as file:
             source_hash = hashlib.sha256()
             for chunk in iter(lambda: file.read(1024 * 1024), b''):
                 source_hash.update(chunk)
             content = source_hash.digest()
         fingerprints.append(digest(path, content))
     for jar in sorted(jars):
-        stat = jar.stat()
-        fingerprints.append(digest(jar, stat.st_size, stat.st_mtime_ns))
+        info = jar.stat()
+        fingerprints.append(digest(jar, info.st_size, info.st_mtime_ns))
     return digest(env_key, *fingerprints)
 
-def discover(command, root, directories, paths):
+def discover(command, root, paths_by_root):
     # Within a classpath entry bb prefers .bb, then .clj, then .cljc.
-    sources = sorted((p for p in paths if p.suffix in SOURCE_SUFFIXES and p.resolve().is_relative_to(root)),
-                     key=lambda p: (SOURCE_SUFFIXES.index(p.suffix), p))
-    files = list(dict.fromkeys(str(p.relative_to(root)) for directory in directories
-                               if directory.is_relative_to(root) for p in sources if p.is_relative_to(directory)))
+    files = {}
+    for directory, paths in paths_by_root.items():
+        if directory.is_relative_to(root):
+            sources = sorted((p for p in paths if p.suffix in SOURCE_SUFFIXES),
+                             key=lambda p: (SOURCE_SUFFIXES.index(p.suffix), p))
+            files.update(dict.fromkeys(str(p.relative_to(root)) for p in sources))
     output = command_output([*command, '-e', NS_READER], 'ns-reader-failed', 30,
-                            root=root, stdin_text=json.dumps(files))
+                            root=root, stdin_text=json.dumps(list(files)))
     try:
         names = json.loads(output)
     except ValueError as exc:
@@ -133,10 +166,8 @@ def discover(command, root, directories, paths):
         ns = name if isinstance(name, str) else None
         if ns in rows:
             continue
-        tests = 0
-        with suppress(OSError):
-            source = (root / file).read_text(encoding='utf-8', errors='replace')
-            tests = len(TEST_FORM.findall(LITERALS.sub(lambda m: ' ' if m[0].startswith(';') else '""', source)))
+        source = (root / file).read_text(encoding='utf-8', errors='replace')
+        tests = len(TEST_FORM.findall(LITERALS.sub(lambda m: ' ' if m[0].startswith(';') else '""', source)))
         is_test = tests or (ns and ns.endswith('-test')) or {'test', 'tests'}.intersection(Path(file).parts[:-1])
         row = dict(ns=ns, file=file, kind='test' if is_test else 'source', tests=tests)
         if ns is None:
@@ -219,7 +250,7 @@ def write_atomic(path, text):
         temporary.write_text(text, encoding='utf-8')
         temporary.replace(path)
 
-def report(root, cache_path, data, cached):
+def report(root, cache_path, data, cached, links_skipped=0):
     rows = data['namespaces']
     ns_load = sum(row['loads'] for row in rows)
     tests_load = sum(row['tests'] for row in rows if row['loads'])
@@ -229,7 +260,7 @@ def report(root, cache_path, data, cached):
     receipt = dict(schema='dev-loop.v1', command='bb-census', status='ok', root=str(root),
                    bb_version=version, bb_pinned=pinned, cached=cached, cache_path=str(cache_path),
                    namespaces_loadable=ns_load, namespaces_total=len(rows),
-                   tests_loadable=tests_load, tests_total=tests_total, top_causes=causes)
+                   tests_loadable=tests_load, tests_total=tests_total, top_causes=causes, links_skipped=links_skipped)
     label = f'{version}, pinned' if pinned else version
     summary = [f'bb census (bb {label}): {ns_load}/{len(rows)} namespaces load ({ns_load / max(len(rows), 1):.1%}), '
                f'{tests_load}/{tests_total} tests ({tests_load / max(tests_total, 1):.1%})']
@@ -243,8 +274,22 @@ def census(root, aliases, args):
     binary = resolve_bb(pin)
     version = bb_version(binary)
     classpath = read_classpath(root, aliases, args.classpath_file)
-    entries = list(dict.fromkeys((root / entry).resolve() for entry in classpath.split(os.pathsep) if entry))
-    directories = [entry for entry in entries if entry.is_dir()]
+    entries = list(dict.fromkeys(root / entry for entry in classpath.split(os.pathsep) if entry))
+    directories, jars, errors = [], [], []
+    for entry in entries:
+        try:
+            mode = entry.stat().st_mode
+            if '..' in entry.parts:
+                entry = entry.resolve(strict=True)
+        except OSError as exc:
+            # tools.deps may include a path that has yet to be created.
+            if not isinstance(exc, FileNotFoundError) or os.path.lexists(entry):
+                errors.append(exc)
+        else:
+            if stat.S_ISDIR(mode):
+                directories.append(entry)
+            elif stat.S_ISREG(mode) and entry.suffix == '.jar':
+                jars.append(entry)
     env_key = digest((root / 'deps.edn').read_bytes(), aliases, version, classpath, BB_SCHEMA)
     cache = root / '.dev-loop/bb'
     result_path = cache / 'census.json'
@@ -255,9 +300,14 @@ def census(root, aliases, args):
         for path, text in ((config, '{}\n'), (classpath_path, classpath)):
             if not path.is_file() or path.read_text() != text:
                 write_atomic(path, text)
-        paths = source_paths(directories, cache)
-        jars = [entry for entry in entries if entry.suffix == '.jar' and entry.is_file()]
-        key = census_key(env_key, paths, jars)
+        sources, traversal_errors = source_files(directories, cache=cache)
+        errors.extend(traversal_errors)
+        if errors:
+            raise source_unreadable(errors)
+        try:
+            key = census_key(env_key, chain.from_iterable(sources.paths_by_root.values()), jars)
+        except OSError as exc:
+            raise source_unreadable([exc]) from exc
         if not args.refresh:
             with suppress(FileNotFoundError, ValueError, KeyError, TypeError):
                 previous = json.loads(result_path.read_text())
@@ -265,16 +315,19 @@ def census(root, aliases, args):
                     if previous['bb_pinned'] != (pin == version):
                         previous['bb_pinned'] = pin == version
                         write_atomic(result_path, json.dumps(previous, indent=2) + '\n')
-                    return report(root, result_path, previous, True)
+                    return report(root, result_path, previous, True, sources.links_skipped)
         command = [binary, '--config', str(config), '--classpath']
-        rows = discover([*command, ''], root, directories, paths)
+        try:
+            rows = discover([*command, ''], root, sources.paths_by_root)
+        except OSError as exc:
+            raise source_unreadable([exc]) from exc
         origin = library_lookup(root, entries, jars)
         with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 1) // 2)) as pool:
             results = list(pool.map(lambda row: probe([*command, classpath], root, origin, row), rows))
         data = dict(census_key=key, env_key=env_key, bb_version=version, bb_pinned=pin == version,
                     namespaces=results)
         write_atomic(result_path, json.dumps(data, indent=2) + '\n')
-        return report(root, result_path, data, False)
+        return report(root, result_path, data, False, sources.links_skipped)
 
 def main(args, resolve_root, default_aliases):
     cause = 'no-deps-edn'
