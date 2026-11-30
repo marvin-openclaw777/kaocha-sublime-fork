@@ -215,6 +215,19 @@ Shared by P2a and P2b:
   - exit 75 on a routing exception;
   - worktree key sharing.
 
+## P3: lazy JVM (LOOP-BB-LAZY-047)
+
+In a project with `.bb-first` set to `auto`, `warm-jvm --root R` prints that it has deferred startup.
+`warm-jvm --root R --force` starts or confirms the runner immediately. A check served by Babashka returns
+before the JVM lifecycle commands. The first JVM-routed check uses the existing `COLD START` path with the
+usual idle timer and check limit.
+
+A stats session is the period of recorded checks selected by `--since`, or the entire available log by
+default. Per root, the summary shows the first recorded start with its time, selected namespaces and route
+reason, or says that no check started a JVM when every row has `jvm_started: false`. A Babashka check with
+a session record leaves `jvm_running` unknown because the check does not probe the warm runner. A standalone
+manual boot can precede the first stats row.
+
 ## Sequence (updated 2026-11-30 for the shadow-and-replay order)
 
 P1 census → P2a runner → P2b auto → **P5 stats** (moved up: shadow writes to its log) → **S1 shadow** → **S2 replay** → P3 lazy JVM

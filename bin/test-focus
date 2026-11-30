@@ -91,10 +91,12 @@ fi
 cleanup() {
   [ -z "$block" ] || rm -f "$block" "$block.stats"
   if [ -n "$fallback_dir" ]; then
-    rm -f "$fallback_dir/decision.json" || true
+    rm -f "$fallback_dir/decision.json" "$fallback_dir/route-reason" || true
     rmdir "$fallback_dir" || true
   fi
 }
+# INTENT: LOOP-BB-LAZY-047
+# A served Babashka check returns before we look up or contact the warm runner.
 if [[ "$runtime" = bb || "$runtime" = auto ]]; then
   if [ "$runtime" = auto ]; then
     if fallback_dir="$(mktemp -d "${TMPDIR:-/tmp}/test-focus-bb.XXXXXX")"; then
@@ -103,7 +105,8 @@ if [[ "$runtime" = bb || "$runtime" = auto ]]; then
     if [ "$has_root" -eq 0 ]; then flags+=(--root "$root"); has_root=1; fi
   fi
   rc=0
-  "$LOOP" ${flags[@]+"${flags[@]}"} ${checkflags[@]+"${checkflags[@]}"} \
+  KAOCHA_SUBLIME_FOCUS_ROUTE_FILE="${fallback_dir:+"$fallback_dir/route-reason"}" \
+    "$LOOP" ${flags[@]+"${flags[@]}"} ${checkflags[@]+"${checkflags[@]}"} \
     ${fallback_dir:+"--fallback-file=$fallback_dir/decision.json"} --runtime "$runtime" bb-check ${names[@]+"${names[@]}"} || rc=$?
   [ "$rc" -eq 75 ] || exit "$rc"
 fi
@@ -128,7 +131,8 @@ trap cleanup EXIT
 # Keep intermediate checks and an optional boot together in one stats record.
 focus_loop() { KAOCHA_SUBLIME_FOCUS_FILE="$block.stats" "$LOOP" "$@"; }
 record_stats() {
-  printf '%s' "$1" | python3 "${LOOP%/*}/sublime_stats.py" "$block.stats" ${names[@]+"${names[@]}"} 2>/dev/null || true
+  printf '%s' "$1" | KAOCHA_SUBLIME_FOCUS_ROUTE_FILE="${fallback_dir:+"$fallback_dir/route-reason"}" \
+    python3 "${LOOP%/*}/sublime_stats.py" "$block.stats" ${names[@]+"${names[@]}"} 2>/dev/null || true
 }
 cold() { echo "test-focus: COLD START -- $1; starting the warm JVM (sublime-loop up)" >&2; }
 unverified() {
