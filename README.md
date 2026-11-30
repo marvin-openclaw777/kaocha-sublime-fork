@@ -45,8 +45,9 @@ Run these from the project root with the loop's `bin/` on your `PATH`.
 1. `printf '%s\n' '1.13.224' > .bb-version` writes the exact babashka version
    to use. Pick the version you want to verify. See the
    [install command](docs/SETUP.md#the-babashka-first-loop) if the pin is refused.
-2. `sublime-loop bb-census` prints the share of namespaces and tests that load,
-   up to three common causes for those that fail, and a JSON receipt.
+2. To see what loads before opting in, run `sublime-loop bb-census --root .`
+   by hand. It prints the share of namespaces and tests that load, up to
+   three common causes for those that fail, and a JSON receipt.
 3. `sublime-loop parity --yes-start-jvm` allows parity to start a warm JVM.
    Parity compares test membership, verdicts, and assertion counts in eligible
    census namespaces. It prints the result, compared and agreed namespace
@@ -59,6 +60,12 @@ Run these from the project root with the loop's `bin/` on your `PATH`.
    Commit `.bb-version` and `.bb-first` if you want to share the setting. Each
    checkout needs its own passing parity record. Without one, `bb-opt-in`
    refuses to write the mode and auto routes checks to the JVM.
+
+In an opted-in checkout without a local census, the first focused check builds
+it automatically. Shadow does this in the background after returning the JVM
+answer. Auto builds it before routing and still requires passing parity.
+If the census fails, the JVM answers and the diagnostic gives the manual census
+command. In shadow, look for the diagnostic in `.dev-loop/bb/shadow.log`.
 
 ### What does not work
 

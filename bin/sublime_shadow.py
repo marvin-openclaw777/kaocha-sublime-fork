@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from sublime_bb import CensusError, check_command, jvm_only_flag, run_check
+from sublime_bb import CensusError, check_command, ensure_census, jvm_only_flag, run_check
 from sublime_stats import append_check, jvm_row
 
 # INTENT: LOOP-BB-SHADOW-044
@@ -172,6 +172,9 @@ def compare(args, resolve_root, default_aliases, valid_target):
             raise CensusError('jvm-selection', 'The JVM receipt is for a different selection')
         cache = cache_path(root)
         aliases = default_aliases(root) if args.aliases is None else args.aliases
+        # The launcher owns this session; direct invocations give Babashka its own group.
+        new_session = os.getsid(0) != os.getpid()
+        ensure_census(root, cache, aliases, new_session=new_session)
         command, version, env_key = check_command(root, cache, aliases, names, require_pin=True)
         row.update(bb_version=version, env_key=env_key)
         if namespaces & dropped_names(cache, env_key):
@@ -179,9 +182,7 @@ def compare(args, resolve_root, default_aliases, valid_target):
         attempted = True
         remaining = RESULT_LIMIT - (time.monotonic() - started)
         budget = min(args.timeout or RESULT_LIMIT, remaining)
-        # The launcher owns this session; direct invocations give the runner its own group.
-        bb = run_check(command, root, names, budget, sys.stdout,
-                       new_session=os.getsid(0) != os.getpid())
+        bb = run_check(command, root, names, budget, sys.stdout, new_session=new_session)
     except (CensusError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         reason = getattr(exc, 'cause', 'bb-shadow')
         print(f'bb-shadow: {reason}: {exc}', file=sys.stderr)

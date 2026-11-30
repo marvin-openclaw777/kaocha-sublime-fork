@@ -521,4 +521,10 @@
    :misreadings ["Below-threshold checks need a second nREPL request." "A repeat can retire between runs." "A failed receipt consumes the previous recycle notice."]
    :boundaries ["Absent Metaspace pool" "Older replies without a recycle signal" "Failed or tainted checks" "Moved or replaced session" "Transport timeouts"]
    :tests [:metaspace-recycle-without-pool :test_recycle_requires_a_signal_from_the_final_reply :test_recycle_transport_failure_keeps_receipt :test_recycle_notice_updates_only_current_clean_session]
-   :rationale "Keep steady-state overhead inside the JVM and preserve both the completed check and session ownership across retirement."}]}
+   :rationale "Keep steady-state overhead inside the JVM and preserve both the completed check and session ownership across retirement."}
+  {:id :LOOP-BB-FIRST-CENSUS-050 :status :active
+   :ears "When a focused check routes through shadow or auto and the root has no census, the loop shall run the Babashka census once before making the Babashka route decision. In shadow it shall start after the JVM answer and shall not delay the caller. If the census is unavailable, the route shall emit a single stderr line naming the manual command and keep the JVM fallback, with a skip recorded for shadow."
+   :misreadings ["A new census authorizes auto without parity." "Shadow holds the caller open to report census errors." "Every check reruns the census."]
+   :boundaries ["Concurrent first checks share one census" "Existing stale census routing" "Missing Babashka or unknown census" "Shadow worker stderr is captured in shadow.log"]
+   :tests [:test_shadow_first_check_builds_census_after_answer :test_shadow_first_census_failure :test_shadow_stale_census_is_not_rebuilt :test_auto_first_check_builds_census_before_routing :test_auto_first_census_failure]
+   :rationale "An opted-in checkout should start collecting comparison evidence without an operator generating its local cache first."}]}

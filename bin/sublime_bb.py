@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import uuid
 from zipfile import BadZipFile, ZipFile
 
@@ -234,20 +236,23 @@ def first_cause(stderr, origin, timed_out=False):
             return cause, detail
     return 'other', detail
 
-def probe(command, root, origin, row):
+def probe(command, root, origin, row, *, new_session=True):
     if row['ns'] is None:
         return row
     marker = 'census-' + uuid.uuid4().hex
     expression = ('(let [n (symbol ' + json.dumps(row['ns']) + ')] (require n) '
                   '(println "\\n" "' + marker + '" (count (filter (comp :test meta) (vals (ns-interns n))))))')
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        process = subprocess.Popen([*command, '-e', expression], cwd=root, start_new_session=True,
+        process = subprocess.Popen([*command, '-e', expression], cwd=root, start_new_session=new_session,
                                    stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
         try:
             process.wait(timeout=30)
         except subprocess.TimeoutExpired:
             with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+                if new_session:
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
             process.wait()
             cause, detail = first_cause('', origin, timed_out=True)
         else:
@@ -291,14 +296,7 @@ def project_visible(root, entry):
     real = Path(os.path.realpath(entry))
     return root / real.relative_to(root) if real.is_relative_to(root) else entry
 
-def census(root, aliases, args, *, pinned=None):
-    pin = None
-    with suppress(FileNotFoundError):
-        pin = (root / '.bb-version').read_text().strip()
-    if pinned is None:
-        binary = resolve_bb(pin)
-        pinned = binary, bb_version(binary)
-    binary, version = pinned
+def census_classpath(root, aliases, args):
     classpath = read_classpath(root, aliases, args.classpath_file)
     entries = list(dict.fromkeys(project_visible(root, root / entry)
                                  for entry in classpath.split(os.pathsep) if entry))
@@ -317,13 +315,29 @@ def census(root, aliases, args, *, pinned=None):
                 directories.append(entry)
             elif stat.S_ISREG(mode) and entry.suffix == '.jar':
                 jars.append(entry)
-    env_key = environment_key(root, (root / 'deps.edn').read_bytes(), aliases, version, classpath)
+    return classpath, entries, directories, jars, errors
+
+
+def census(root, aliases, args, *, pinned=None, only_missing=False, new_session=True):
     cache = root / '.dev-loop/bb'
     result_path = cache / 'census.json'
     config, classpath_path = cache / 'empty-bb.edn', cache / 'classpath'
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if only_missing:
+            if census_exists(cache):
+                return None
+            pinned = pinned_bb(root, cache, require_pin=True)
+        pin = None
+        with suppress(FileNotFoundError):
+            pin = (root / '.bb-version').read_text().strip()
+        if pinned is None:
+            binary = resolve_bb(pin)
+            pinned = binary, bb_version(binary)
+        binary, version = pinned
+        classpath, entries, directories, jars, errors = census_classpath(root, aliases, args)
+        env_key = environment_key(root, (root / 'deps.edn').read_bytes(), aliases, version, classpath)
         for path, text in ((config, '{}\n'), (classpath_path, classpath)):
             if not path.is_file() or path.read_text() != text:
                 write_atomic(path, text)
@@ -350,11 +364,38 @@ def census(root, aliases, args, *, pinned=None):
             raise source_unreadable([exc]) from exc
         origin = library_lookup(root, entries, jars)
         with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 1) // 2)) as pool:
-            results = list(pool.map(lambda row: probe([*command, classpath], root, origin, row), rows))
+            results = list(pool.map(lambda row: probe([*command, classpath], root, origin, row,
+                                                      new_session=new_session), rows))
         data = dict(census_key=key, env_key=env_key, bb_version=version, bb_pinned=pin == version,
                     namespaces=results)
         write_atomic(result_path, json.dumps(data, indent=2) + '\n')
         return report(root, result_path, data, False, sources.links_skipped)
+
+
+# INTENT: LOOP-BB-FIRST-CENSUS-050
+def census_exists(cache):
+    try:
+        (cache / 'census.json').stat()
+        (cache / 'classpath').stat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def ensure_census(root, cache, aliases, *, new_session=True):
+    try:
+        if not census_exists(cache):
+            if not re.fullmatch(r'(:[A-Za-z0-9_.*+!?<>=/-]+)+', aliases):
+                raise CensusError('usage', '--aliases must look like :test:dev')
+            args = SimpleNamespace(refresh=False, classpath_file=None)
+            census(root, aliases, args, only_missing=True, new_session=new_session)
+    except (CensusError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        command = shlex.join(['sublime-loop', 'bb-census', '--root', str(root), '--aliases', aliases])
+        detail = ' '.join(str(exc).splitlines())
+        cause = getattr(exc, 'cause', None)
+        reason = cause if cause in ('no-bb', 'no-pin', 'pin-mismatch') else 'no-census'
+        raise CensusError(reason, f'could not build census ({detail}); run {command}') from exc
+
 
 def main(args, resolve_root, default_aliases):
     cause = 'no-deps-edn'
@@ -624,6 +665,8 @@ def check(args, resolve_root, default_aliases, valid_target, render_failures):
             if not names or not all(map(valid_target, names)):
                 raise CensusError('usage', 'bb-check requires valid namespace or namespace/var targets')
             aliases = default_aliases(root) if args.aliases is None else args.aliases
+            if auto:
+                ensure_census(root, cache, aliases)
             command, version, env_key = check_command(root, cache, aliases, names, require_pin=True, auto=auto)
             output = resources.enter_context(tempfile.TemporaryFile())
             receipt.update(bb_version=version, env_key=env_key)

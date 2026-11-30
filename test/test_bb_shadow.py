@@ -59,6 +59,14 @@ import json, os, sys, time
 from pathlib import Path
 if sys.argv[1:] == ['--version']:
     print('babashka v' + os.environ.get('TEST_BB_VERSION', '1.13.224'))
+elif '-e' in sys.argv:
+    assert os.getsid(0) == os.getpgrp() != os.getpid()
+    expression = sys.argv[-1]
+    if 'namespace-in' in expression:
+        print(json.dumps(dict.fromkeys(json.load(sys.stdin), '{TARGET}')))
+    else:
+        import re
+        print(re.search(r'census-[0-9a-f]+', expression)[0] + ' 1')
 else:
     assert sys.stdin.read() == ''
     assert os.nice(0) >= 10
@@ -177,6 +185,62 @@ else:
         self.assertIsNone(row['agree'])
         self.assertEqual(row['skip_reason'], 'incomplete-evidence')
         self.assertEqual(json.loads(drop_path.read_text())['reason'], 'shadow-crash')
+
+    # INTENT-TEST: LOOP-BB-FIRST-CENSUS-050
+    def first_census(self):
+        (self.cache / 'census.json').unlink()
+        (self.root / '.bb-first').write_text('shadow\n')
+        (self.root / 'test').mkdir()
+        (self.root / 'test/sample_test.clj').write_text('(ns sample-test)')
+        clojure = self.bin / 'clojure'
+        clojure.write_text(f'''#!{sys.executable}
+from pathlib import Path
+import os, sys, time
+with Path('census-calls').open('a') as log:
+    print(' '.join(sys.argv[1:]), file=log)
+if os.environ.get('TEST_CENSUS_FAIL'):
+    print('first error line\\nsecond error line', file=sys.stderr)
+    sys.exit(1)
+deadline = time.monotonic() + 5
+while not Path('release-census').exists():
+    if time.monotonic() >= deadline:
+        sys.exit('census was never released by the test')
+    time.sleep(0.02)
+print(Path('test').resolve())
+''')
+        clojure.chmod(0o755)
+
+    def test_shadow_first_check_builds_census_after_answer(self):
+        self.first_census()
+        for _ in range(2):
+            result = self.focus('--aliases', ':test:dev')
+            self.assertEqual((result.returncode, json.loads(result.stdout), result.stderr),
+                             (0, self.jvm, 'JVM diagnostics\n'))
+            self.assertFalse((self.cache / 'census.json').exists())
+        (self.root / 'release-census').touch()
+        self.assertEqual([row['agree'] for row in self.shadow_rows(2)], [True, True])
+        self.assertEqual(self.focus('--aliases', ':test:dev').returncode, 0)
+        self.assertIs(self.shadow_rows(3)[-1]['agree'], True)
+        self.assertEqual((self.root / 'census-calls').read_text(), '-Spath -M:test:dev\n')
+
+    def test_shadow_first_census_failure(self):
+        self.first_census()
+        self.env['TEST_CENSUS_FAIL'] = '1'
+        result = self.focus('--aliases', ':test:dev')
+        self.assertEqual((result.returncode, json.loads(result.stdout), result.stderr),
+                         (0, self.jvm, 'JVM diagnostics\n'))
+        row = self.shadow_rows(1)[0]
+        self.assertEqual((row['skip_reason'], row['agree']), ('no-census', None))
+        lines = (self.cache / 'shadow.log').read_text().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn(f'sublime-loop bb-census --root {self.root} --aliases :test:dev', lines[0])
+        self.assertIn('first error line second error line', lines[0])
+
+    def test_shadow_stale_census_is_not_rebuilt(self):
+        (self.root / 'deps.edn').write_text('{:paths ["src"]}')
+        self.assertEqual(self.focus('--runtime', 'shadow').returncode, 0)
+        self.assertEqual(self.shadow_rows(1)[0]['skip_reason'], 'stale-census')
+        self.assertNotIn('could not build census', (self.cache / 'shadow.log').read_text())
 
     def test_shadow_drops_disagreements(self):
         self.env['TEST_BB_MEMBER'] = TARGET + '/different'

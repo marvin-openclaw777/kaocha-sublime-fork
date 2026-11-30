@@ -10,8 +10,8 @@ From the project root, with the loop's `bin/` on `PATH`:
 
 1. Pin the exact version in `.bb-version`, for example
    `printf '%s\n' '1.13.224' > .bb-version`.
-2. Run `sublime-loop bb-census` to see what loads in babashka and why other
-   namespaces fail to load.
+2. To see what loads in babashka and why other namespaces fail to load, run
+   `sublime-loop bb-census --root .` by hand.
 3. Run `sublime-loop parity --yes-start-jvm`. Wait for `parity pass` before
    opting in. Parity stores verification for this checkout and environment.
 4. Run `sublime-loop bb-opt-in shadow` to keep JVM answers and compare in the
@@ -25,7 +25,13 @@ with your pinned version:
 bash <(curl -fsSL https://raw.githubusercontent.com/babashka/babashka/master/install) --version 1.13.224 --dir ~/.local/share/kaocha-sublime/bb/1.13.224
 ```
 
-Commit the pin and mode to share them. Keep `.dev-loop/` out of Git. In auto mode,
+Commit the pin and mode to share them. Keep `.dev-loop/` out of Git. The first
+focused check in an opted-in checkout builds a missing census automatically.
+Shadow builds it after returning the JVM answer. Auto builds it before routing
+and still needs passing parity. If the build fails, the JVM answers and the loop
+prints the manual census command, in `.dev-loop/bb/shadow.log` for shadow.
+
+In auto mode,
 `test-focus some.namespace-test` can start the JVM if the check needs it. Use
 `test-focus --root . --runtime jvm some.namespace-test` for Kaocha plugins,
 hooks, or CPU-heavy tests. See the [five rules and how to read the stats](../README.md#the-babashka-first-loop).
