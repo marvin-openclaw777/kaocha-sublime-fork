@@ -359,6 +359,14 @@ unreadable directories). This contract ends that class.
   `/external:/project/src`, where `/project/src` is a symlink to `/external`, in both orders; namespaces are found and
   `status` is `ok` in both.
 
+### Dangling symlinks (ks-6bu)
+
+A symlink whose target does not exist is ABSENT, as it is to the JVM: the walk skips it and the census records it
+in its detail as `dangling-link: <path relative to root>`. It never makes the census unknown. Every other
+traversal error (permission denied, I/O error, a link that exists but cannot be read, a link loop) still gives
+unknown with cause `source-unreadable`, and never a cached partial result. The per-root visited set and
+`followlinks=True` still handle links to already visited directory inodes.
+
 ## P2a completeness contract (written after the third Codex rejection of #23, 2026-11-30)
 
 Rounds 2 and 3 each found a way for a selected test to not run while the check reports a pass: first an empty

@@ -27,7 +27,7 @@ from sublime_stats import record_bb, record_route_reason
 # INTENT: LOOP-BB-CENSUS-040
 BB_SCHEMA = 6
 SOURCE_SUFFIXES = ('.bb', '.clj', '.cljc')
-SourceFiles = namedtuple('SourceFiles', 'paths_by_root links_skipped')
+SourceFiles = namedtuple('SourceFiles', 'paths_by_root links_skipped dangling_links')
 LITERALS = re.compile(r'"(?:[^"\\]|\\.)*"|\\(?:[A-Za-z0-9_]+|.)|;[^\n]*', re.S)
 TEST_FORM = re.compile(r'\(\s*(?:[^\s()/]+/)?(?:deftest|defspec)(?=[\s,])')
 CAUSE_RULES = (
@@ -111,16 +111,37 @@ def verified_path(root, key):
     return Path.home() / '.local/state/kaocha-sublime/bb/verified' / project / (key + '.json')
 
 
+# INTENT: ksf25
+# INTENT: LOOP-BB-CENSUS-040
+def source_stat(path, dangling_links, *, allow_missing=False):
+    try:
+        return path.stat()
+    except FileNotFoundError:
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            if allow_missing:  # tools.deps may list a path that has yet to be created.
+                return None
+        else:
+            if stat.S_ISLNK(mode):
+                dangling_links.add(path)
+                return None
+        raise
+
+
 def source_files(classpath, *, cache=None):
     paths_by_root, errors = {}, []
+    dangling_links = set()
     links_skipped = 0
 
     def visit(path):
         nonlocal links_skipped
         try:
-            info = path.stat()
+            info = source_stat(path, dangling_links)
         except OSError as exc:
             errors.append(exc)
+            return False
+        if info is None:
             return False
         inode = info.st_dev, info.st_ino
         if inode in visited:
@@ -141,11 +162,12 @@ def source_files(classpath, *, cache=None):
                 path = folder / name
                 # walk can classify a link whose stat failed as a non-directory.
                 try:
-                    if stat.S_ISREG(path.stat().st_mode) and path.suffix in (*SOURCE_SUFFIXES, '.edn'):
+                    info = source_stat(path, dangling_links)
+                    if info is not None and stat.S_ISREG(info.st_mode) and path.suffix in (*SOURCE_SUFFIXES, '.edn'):
                         paths.append(path)
                 except OSError as exc:
                     errors.append(exc)
-    return SourceFiles(paths_by_root, links_skipped), errors
+    return SourceFiles(paths_by_root, links_skipped, dangling_links), errors
 
 def source_unreadable(errors):
     return CensusError('source-unreadable', '; '.join(str(error) for error in errors[:5]))
@@ -271,7 +293,7 @@ def write_atomic(path, text):
         temporary.write_text(text, encoding='utf-8')
         temporary.replace(path)
 
-def report(root, cache_path, data, cached, links_skipped=0):
+def report(root, cache_path, data, cached, links_skipped=0, dangling_links=()):
     rows = data['namespaces']
     ns_load = sum(row['loads'] for row in rows)
     tests_load = sum(row['tests'] for row in rows if row['loads'])
@@ -286,6 +308,10 @@ def report(root, cache_path, data, cached, links_skipped=0):
     summary = [f'bb census (bb {label}): {ns_load}/{len(rows)} namespaces load ({ns_load / max(len(rows), 1):.1%}), '
                f'{tests_load}/{tests_total} tests ({tests_load / max(tests_total, 1):.1%})']
     summary.extend(f'  {cause}: {count}' for cause, count in causes.items())
+    if dangling_links:
+        detail = [f'dangling-link: {path}' for path in sorted(os.path.relpath(link, root) for link in dangling_links)]
+        receipt['detail'] = '\n'.join(detail)
+        summary.extend(f'  {line}' for line in detail)
     return receipt, '\n'.join(summary)
 
 def project_visible(root, entry):
@@ -301,19 +327,20 @@ def census_classpath(root, aliases, args):
     entries = list(dict.fromkeys(project_visible(root, root / entry)
                                  for entry in classpath.split(os.pathsep) if entry))
     directories, jars, errors = [], [], []
+    dangling_links = set()
     for entry in entries:
         try:
-            mode = entry.stat().st_mode
+            info = source_stat(entry, dangling_links, allow_missing=True)
+            if info is None:
+                continue
             if '..' in entry.parts:
                 entry = entry.resolve(strict=True)
         except OSError as exc:
-            # tools.deps may include a path that has yet to be created.
-            if not isinstance(exc, FileNotFoundError) or os.path.lexists(entry):
-                errors.append(exc)
+            errors.append(exc)
         else:
-            if stat.S_ISDIR(mode):
+            if stat.S_ISDIR(info.st_mode):
                 directories.append(entry)
-            elif stat.S_ISREG(mode) and entry.suffix == '.jar':
+            elif stat.S_ISREG(info.st_mode) and entry.suffix == '.jar':
                 jars.append(entry)
     return classpath, entries, directories, jars, errors
 
@@ -345,6 +372,8 @@ def census(root, aliases, args, *, pinned=None, only_missing=False, new_session=
         errors.extend(traversal_errors)
         if errors:
             raise source_unreadable(errors)
+        # Use the current walk for detail even when the source contents are cached.
+        dangling_links.update(sources.dangling_links)
         try:
             key = census_key(env_key, chain.from_iterable(sources.paths_by_root.values()), jars)
         except OSError as exc:
@@ -356,7 +385,7 @@ def census(root, aliases, args, *, pinned=None, only_missing=False, new_session=
                     if previous['bb_pinned'] != (pin == version):
                         previous['bb_pinned'] = pin == version
                         write_atomic(result_path, json.dumps(previous, indent=2) + '\n')
-                    return report(root, result_path, previous, True, sources.links_skipped)
+                    return report(root, result_path, previous, True, sources.links_skipped, dangling_links)
         command = [binary, '--config', str(config), '--classpath']
         try:
             rows = discover([*command, ''], root, sources.paths_by_root)
@@ -369,7 +398,7 @@ def census(root, aliases, args, *, pinned=None, only_missing=False, new_session=
         data = dict(census_key=key, env_key=env_key, bb_version=version, bb_pinned=pin == version,
                     namespaces=results)
         write_atomic(result_path, json.dumps(data, indent=2) + '\n')
-        return report(root, result_path, data, False, sources.links_skipped)
+        return report(root, result_path, data, False, sources.links_skipped, dangling_links)
 
 
 # INTENT: LOOP-BB-FIRST-CENSUS-050
