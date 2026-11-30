@@ -214,7 +214,7 @@ class CensusTest(unittest.TestCase):
         alias = self.base / 'alias'
         alias.symlink_to(self.root, target_is_directory=True)
         self.pathfile.write_text(str(alias / 'src'))
-        done = self.call(root=alias)
+        done = self.call()
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
         receipt = json.loads(done.stdout)
         self.assertEqual(('ok', 1), (receipt['status'], receipt['namespaces_loadable']))
@@ -269,6 +269,10 @@ class CensusTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which('bb'), 'bb is required')
     def test_dangling_source_links(self):
         self.write('src/core.clj', '(ns core)')
+        # Like macOS /var, this project root reaches the files through a symlink.
+        alias = self.base / 'alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.pathfile.write_text(str(alias / 'src'))
         directory = self.root / 'src/missing-dir'
         file = self.root / 'src/missing_file.clj'
         directory.symlink_to('../shared', target_is_directory=True)
@@ -276,7 +280,7 @@ class CensusTest(unittest.TestCase):
         expected = ['dangling-link: src/missing-dir', 'dangling-link: src/missing_file.clj']
 
         for cached in (False, True):
-            done = self.call()
+            done = self.call(root=alias)
             self.assertEqual(0, done.returncode, done.stdout + done.stderr)
             receipt = json.loads(done.stdout)
             self.assertEqual(('ok', 1, 1, cached), tuple(receipt[key] for key in
@@ -286,11 +290,19 @@ class CensusTest(unittest.TestCase):
                                         if line.strip().startswith('dangling-link:')])
 
         file.unlink()
-        done = self.call()
+        done = self.call(root=alias)
         self.assertEqual(0, done.returncode, done.stdout + done.stderr)
         receipt = json.loads(done.stdout)
         self.assertTrue(receipt['cached'])
         self.assertEqual(expected[0], receipt['detail'])
+
+        self.write('shared/core.clj', '(ns missing-dir.core)')
+        done = self.call(root=alias)
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        receipt = json.loads(done.stdout)
+        self.assertEqual(2, receipt['namespaces_total'])
+        self.assertFalse(receipt['cached'])
+        self.assertNotIn('detail', receipt)
 
     @unittest.skipUnless(shutil.which('bb'), 'bb is required')
     def test_dangling_classpath_entry(self):

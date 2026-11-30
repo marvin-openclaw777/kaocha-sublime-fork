@@ -358,6 +358,7 @@ def census(root, aliases, args, *, pinned=None):
         errors.extend(traversal_errors)
         if errors:
             raise source_unreadable(errors)
+        # Use the current walk for detail even when the source contents are cached.
         dangling_links.update(sources.dangling_links)
         try:
             key = census_key(env_key, chain.from_iterable(sources.paths_by_root.values()), jars)
