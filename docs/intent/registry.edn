@@ -478,5 +478,5 @@
    :ears "When asked to replay focused checks from a TSV, the loop shall select history for the project, route each kept check, compare both runtimes for every Babashka candidate selection, append replay-tagged stats, and summarize only this invocation. Replay shall never edit project source or configuration or drop a namespace."
    :misreadings ["Replay needs a verified or opted-in checkout." "Every logged comparison is a check served by Babashka." "Historical working directories may select projects to run in."]
    :boundaries ["Root and git-toplevel basenames" "Unattributed and stale history" "Route-only mode" "Explicit JVM startup consent" "Overlapping invocations"]
-   :tests [:test_replay_fixture :test_dry_run_and_limit :test_warm_jvm_consent :test_invalid_history_fails_before_work :test_missing_census_routes_jvm_and_leaves_stale_unknown :test_replay_honors_existing_pin :test_comparison_membership]
+   :tests [:test_replay_fixture :test_dry_run_and_limit :test_replay_accepts_unresolved_root_and_history_alias :test_warm_jvm_consent :test_invalid_history_fails_before_work :test_missing_census_routes_jvm_and_leaves_stale_unknown :test_replay_honors_existing_pin :test_comparison_membership]
    :rationale "docs/intent/bb-first/bb-first-design.md: measure Babashka parity against a real historical workload without opting a checkout into live routing."}]}

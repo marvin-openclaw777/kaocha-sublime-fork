@@ -71,11 +71,11 @@ class ReplayTest(unittest.TestCase):
             return dict(root=str(root), status='unknown', stage='load', wall_s=1)
         return self.receipt(root=str(root), wall_s=1, **{'test-timings': [{'test': 'x.ok-test/foo'}]})
 
-    def run_replay(self, *args):
+    def run_replay(self, *args, root=None):
         output, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(stderr):
             result = self.replay.replay_command(
-                ['--root', str(self.root), '--from', str(self.history), *args],
+                ['--root', str(root if root is not None else self.root), '--from', str(self.history), *args],
                 SCRIPT, cli.resolve_root, lambda _: self.home / 'repo',
                 cli.default_aliases, cli.valid_target)
         return result, output.getvalue(), stderr.getvalue()
@@ -116,6 +116,17 @@ class ReplayTest(unittest.TestCase):
         self.jvm.assert_not_called()
         self.bb.assert_not_called()
         self.assertFalse(self.log.exists())
+
+    def test_replay_accepts_unresolved_root_and_history_alias(self):
+        alias = self.home / 'project-alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.history.write_text(f'timestamp\tcwd\tnamespaces\n\t{alias}\tx.ok-test/foo\n')
+
+        code, output, _ = self.run_replay(root=alias)
+        self.assertEqual(code, 0)
+        self.assertIn('Lines kept: 1, skipped (other repo): 0, unattributed: 0', output)
+        self.assertIn('BB eligible: 1, agree: 1, disagree: 0', output)
+        self.assertEqual(json.loads(self.log.read_text())['root'], str(self.root))
 
     def test_warm_jvm_consent(self):
         self.ready = False

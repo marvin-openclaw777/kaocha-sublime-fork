@@ -20,7 +20,9 @@ import sublime_stats
 ROUTE_ERRORS = (sublime_bb.CensusError, OSError, ValueError, RuntimeError, KeyError, TypeError)
 
 
-def select_lines(path, basenames, all_lines, limit, valid_target):
+def select_lines(path, root, top, all_lines, limit, valid_target):
+    project_paths = {root, top}
+    basenames = {path.name for path in project_paths}
     totals = dict(kept=0, skipped=0, unattributed=0, stale=0, limited=0)
     selected = []
     with path.open(encoding='utf-8') as history:
@@ -33,9 +35,12 @@ def select_lines(path, basenames, all_lines, limit, valid_target):
             _, cwd, targets = fields
             if not cwd:
                 totals['unattributed'] += 1
-            if not all_lines and (not cwd or Path(cwd).name not in basenames):
-                totals['skipped'] += bool(cwd)
-                continue
+            if not all_lines:
+                matches = cwd and (Path(cwd).name in basenames
+                                   or Path(os.path.realpath(os.path.expanduser(cwd))) in project_paths)
+                if not matches:
+                    totals['skipped'] += bool(cwd)
+                    continue
             if limit is not None and len(selected) >= limit:
                 totals['limited'] += 1
                 continue
@@ -200,7 +205,7 @@ def replay_command(argv, script, resolve_root, git_toplevel, default_aliases, va
         aliases = default_aliases(root) if args.aliases is None else args.aliases
         if not re.fullmatch(r'(:[A-Za-z0-9_.*+!?<>=/-]+)+', aliases):
             raise ValueError('--aliases must look like :test:dev')
-        selected, totals = select_lines(args.history, {root.name, top.name}, args.all_lines, args.limit, valid_target)
+        selected, totals = select_lines(args.history, root, top, args.all_lines, args.limit, valid_target)
         results = replay_lines(args, script, root, aliases, selected, totals, replay_id) if selected else Counter()
         print('Lines kept: {kept}, skipped (other repo): {skipped}, unattributed: {unattributed}, '
               'stale: {stale}, limited: {limited}'.format(**totals))

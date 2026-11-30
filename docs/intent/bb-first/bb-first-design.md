@@ -246,7 +246,8 @@ Gene, verbatim: "how do we get some real testing done with it?  Or simulated tes
 `sublime-loop replay --root R --from FILE` reads a TSV headed
 `timestamp<TAB>cwd<TAB>namespaces`. The timestamp and working directory can be empty. Each line names a
 space-separated selection of namespaces or test vars. Replay runs against R. Historical directories match by
-the basename of R or its Git top level. `--all-lines` includes other repositories and unattributed rows.
+the basename of R or its Git top level. Existing symlink aliases to either directory also match.
+`--all-lines` includes other repositories and unattributed rows.
 `--limit N` takes the first N matching rows in file order.
 
 Replay refreshes the census for the selected aliases and reports lines naming namespaces absent from it as
