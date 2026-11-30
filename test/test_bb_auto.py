@@ -38,7 +38,7 @@ esac
     def scratch_path(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        return Path(scratch.name)
+        return Path(scratch.name).resolve()
 
     def script(self, name, script):
         file = self.tools / name
@@ -150,7 +150,9 @@ esac
                 shutil.copytree(path, other / source)
             else:
                 shutil.copy2(path, other / source)
-        self.script('clojure', 'printf "%s/test\\n" "$PWD"\n')
+        alias = self.root / 'other-worktree'
+        alias.symlink_to(other, target_is_directory=True)
+        self.script('clojure', f'printf "%s/test\\n" {shlex.quote(str(alias))}\n')
         result = self.route('alpha/passes', cwd=other)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['env_key'], self.census['env_key'])

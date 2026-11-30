@@ -34,7 +34,8 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
    - `dropped.jsonl` (append-only, P2/P4; appending needs no runner lock). The verified list is per user (decision 6).
 4. **Two keys.**
    - `env_key`: sha256 over deps.edn bytes, the alias string, the bb version number, the classpath with in-root entries relative to R, and
-     `BB_SCHEMA` (a constant bumped whenever the census or parity logic changes).
+     `BB_SCHEMA` (a constant bumped whenever the census or parity logic changes). Absolute entries reached
+     through a symlink to R are relative to R as well.
      It gates **verified** and the **opt-in**.
    - `census_key`: `env_key` plus the sorted (path, sha256) of every `.clj`/`.cljc`/`.bb`/`.edn` file under every
      **directory** entry of the classpath, including `:local/root` directories outside R; jar entries are covered

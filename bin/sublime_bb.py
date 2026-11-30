@@ -98,6 +98,10 @@ def environment_key(root, deps, aliases, version, classpath):
     normalized = []
     for entry in classpath.split(os.pathsep):
         path = Path(os.path.abspath(root / entry))
+        if not path.is_relative_to(root):
+            real = Path(os.path.realpath(path))
+            if real.is_relative_to(root):
+                path = real
         normalized.append(str(path.relative_to(root) if path.is_relative_to(root) else path))
     return digest(deps, aliases, version, os.pathsep.join(normalized), BB_SCHEMA)
 
