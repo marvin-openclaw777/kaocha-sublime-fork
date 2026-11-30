@@ -1,0 +1,223 @@
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+BIN = Path(__file__).resolve().parents[1] / 'bin'
+NATIVE_BB = shutil.which('bb')
+OLD = '2025-01-01T00:00:00Z'
+NEW = '2099-01-01T00:00:00Z'
+
+
+class BbAutoTests(unittest.TestCase):
+    def setUp(self):
+        self.root = self.scratch_path()
+        self.cache = self.root / '.dev-loop/bb'
+        self.home = self.root / 'home'
+        self.tools = self.root / 'bin'
+        self.tools.mkdir()
+        self.env = dict(os.environ, HOME=str(self.home), PATH=f'{self.tools}:{os.environ["PATH"]}')
+        (self.root / 'deps.edn').write_text('{}')
+        self.pin = self.root / '.bb-version'
+        self.focus = self.tools / 'test-focus'
+        shutil.copy2(BIN / 'test-focus', self.focus)
+        self.script('sublime-loop', f'''
+printf '%s\n' "$*" >> calls
+case " $* " in
+  *' bb-check '*|*' bb-note-jvm '*) exec {shlex.quote(str(BIN / 'sublime-loop'))} "$@" ;;
+  *' status '*) echo '{{"status": "ready"}}' ;;
+  *' check '*) cat jvm.json; exit "$(cat jvm-code)" ;;
+  *) exit 9 ;;
+esac
+''')
+
+    def scratch_path(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        return Path(scratch.name)
+
+    def script(self, name, script):
+        file = self.tools / name
+        file.write_text('#!/bin/sh\n' + script)
+        file.chmod(0o755)
+        return file
+
+    def invoke(self, tool, *args, cwd=None, env=None):
+        return subprocess.run([str(tool), *args], cwd=cwd or self.root, env=env or self.env,
+                              text=True, capture_output=True, timeout=15)
+
+    def route(self, *names, runtime='auto', env=None, cwd=None):
+        return self.invoke(BIN / 'sublime-loop', 'bb-check', '--runtime', runtime, *names, env=env, cwd=cwd)
+
+    def assert_jvm(self, result, reason):
+        self.assertEqual((result.returncode, result.stdout), (75, ''), result)
+        self.assertTrue(result.stderr.startswith('test-focus: JVM: '), result)
+        self.assertIn(reason, result.stderr)
+
+    def native_census(self):
+        version = subprocess.check_output([NATIVE_BB, '--version'], text=True).strip().split(' v')[1]
+        self.pin.write_text(version + '\n')
+        tests = self.root / 'test'
+        tests.mkdir()
+        for ns in ('alpha', 'beta'):
+            (tests / f'{ns}.clj').write_text(f'''
+(ns {ns} (:require [clojure.test :refer [deftest is]]))
+(deftest passes (is true))
+(deftest red (is false))
+(deftest crash (System/exit 1))
+(deftest slow (Thread/sleep 10000))
+''')
+        (tests / 'jvm_only.clj').write_text('(ns jvm-only (:import [java.awt.image BufferedImage]))')
+        classpath = self.root / 'classpath'
+        classpath.write_text(str(tests))
+        result = self.invoke(BIN / 'sublime-loop', 'bb-census', '--classpath-file', str(classpath))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.census = json.loads((self.cache / 'census.json').read_text())
+        env_key = self.census['env_key']
+        self.verified = self.home / f'.local/state/kaocha-sublime/bb/verified/{env_key}.json'
+        self.verified.parent.mkdir(parents=True)
+
+    def verify(self, *namespaces, at=OLD):
+        self.verified.write_text(json.dumps(dict(env_key=self.census['env_key'], at=at,
+                                                 bb_version=self.census['bb_version'], namespaces=namespaces)))
+
+    def jvm_receipt(self, names, ran, *, status='pass', stage='probe', code=0):
+        (self.root / 'jvm.json').write_text(json.dumps(dict(
+            schema='dev-loop.v1', root=str(self.root), status=status, stage=stage, checks=names,
+            ran_namespaces=ran, counts={'tests': len(ran)}, path='/same-call-jvm-receipt.edn')) + '\n')
+        (self.root / 'jvm-code').write_text(str(code))
+
+    # INTENT-TEST: LOOP-BB-PIN-042
+    def test_pin_refusals(self):
+        self.assert_jvm(self.route('alpha'), '.bb-version')
+        self.pin.write_text('1.13.224\n')
+        bb = self.script('bb', "echo 'babashka v1.13.219'\n")
+        expected = ('bash <(curl -fsSL https://raw.githubusercontent.com/babashka/babashka/master/install)'
+                    ' --version 1.13.224 --dir ~/.local/share/kaocha-sublime/bb/1.13.224')
+        self.assert_jvm(self.route('alpha'), '1.13.219')
+        denied = self.route('alpha', runtime='bb')
+        self.assertEqual(denied.returncode, 2)
+        self.assertIn(expected, denied.stderr)
+        self.assertIn(expected, json.loads(denied.stdout)['error'])
+        bb.unlink()
+        (self.tools / 'python3').symlink_to(shutil.which('python3'))
+        self.assert_jvm(self.route('alpha', env=dict(self.env, PATH=str(self.tools))), expected)
+
+    def test_exact_pin_resolution(self):
+        self.pin.write_text('1.13.224')
+        pinned = self.home / '.local/share/kaocha-sublime/bb/1.13.224/bb'
+        pinned.parent.mkdir(parents=True)
+        wrong = self.script('wrong', "echo 'babashka v1.13.219'\n")
+        pinned.symlink_to(wrong)
+        self.script('bb', "echo 'babashka v1.13.218'\n")
+        self.assert_jvm(self.route('alpha'), '1.13.224')
+        self.script('bb', "echo 'babashka v1.13.224'\n")
+        self.assert_jvm(self.route('alpha'), 'verified list')
+
+    @unittest.skipUnless(NATIVE_BB, 'requires bb')
+    def test_auto_routes(self):
+        self.native_census()
+        self.assert_jvm(self.route('alpha'), 'verified list')
+        self.verify('alpha')
+        self.assert_jvm(self.route('alpha/passes', 'jvm-only'), 'jvm-only: java-class')
+        self.assert_jvm(self.route('alpha/passes', 'beta'), 'beta: not verified')
+        self.assert_jvm(self.route('--perf'), '--perf')
+        self.jvm_receipt(['alpha/passes'], ['alpha'])
+        plain = self.invoke(self.focus, '--root', '.', 'alpha/passes')
+        self.assertEqual(plain.stdout, (self.root / 'jvm.json').read_text())
+        (self.root / '.bb-first').write_text('auto\n')
+        for options in ((), ('--runtime', 'auto')):
+            (self.root / 'calls').unlink()
+            served = self.invoke(self.focus, *options, 'alpha/passes')
+            self.assertEqual(served.returncode, 0, served.stderr)
+            self.assertEqual(json.loads(served.stdout)['runtime'], 'bb')
+            self.assertEqual(len((self.root / 'calls').read_text().splitlines()), 1)
+        forced = self.invoke(self.focus, '--root', '.', '--runtime', 'jvm', 'alpha/passes')
+        self.assertEqual((forced.stdout, forced.stderr), (plain.stdout, plain.stderr))
+
+    @unittest.skipUnless(NATIVE_BB, 'requires bb')
+    def test_auto_uses_worktree_verification(self):
+        self.native_census()
+        self.verify('alpha')
+        other = self.scratch_path()
+        for source in ('deps.edn', '.bb-version', 'test'):
+            path = self.root / source
+            if path.is_dir():
+                shutil.copytree(path, other / source)
+            else:
+                shutil.copy2(path, other / source)
+        self.script('clojure', 'printf "%s/test\\n" "$PWD"\n')
+        result = self.route('alpha/passes', cwd=other)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['env_key'], self.census['env_key'])
+        self.script('clojure', 'exit 1\n')
+        cached = self.route('alpha/passes', cwd=other)
+        self.assertEqual(cached.returncode, 0, cached.stderr)
+        (other / 'deps.edn').write_text('{:paths ["test"]}')
+        self.assert_jvm(self.route('alpha/passes', cwd=other), 'classpath')
+
+    def test_auto_routing_exception(self):
+        self.pin.write_text('1.13.224')
+        self.script('bb', "echo 'babashka v1.13.224'\n")
+        self.cache.mkdir(parents=True)
+        (self.cache / 'census.json').write_text('[]')
+        (self.cache / 'classpath').write_text(str(self.root))
+        self.assert_jvm(self.route('alpha'), 'census')
+
+    # INTENT-TEST: LOOP-BB-SHRINK-043
+    @unittest.skipUnless(NATIVE_BB, 'requires bb')
+    def test_fallback_records_only_the_namespace_that_ran_on_jvm(self):
+        self.native_census()
+        self.verify('alpha', 'beta')
+        dropped = self.cache / 'dropped.jsonl'
+        for var, options, reason in (('crash', (), 'without a result'),
+                                      ('slow', ('--timeout', '0.5'), 'exceeded'),
+                                      ('passes', (), 'broken')):
+            with self.subTest(var=var):
+                if reason == 'broken':
+                    (self.root / 'test/beta.clj').write_text('(ns beta) (throw (ex-info "broken" {}))')
+                names = ['alpha/passes', f'beta/{var}']
+                self.jvm_receipt(names, ['alpha', 'beta'], status='fail', code=1)
+                result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', *options, *names)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['status'], 'fail')
+                self.assertTrue(result.stderr.startswith('test-focus: JVM: babashka failed ('), result)
+                self.assertIn(reason, result.stderr)
+                events = [json.loads(line) for line in dropped.read_text().splitlines()]
+                self.assertEqual([event['ns'] for event in events], ['beta'])
+                self.assertEqual(events[0]['env_key'], self.census['env_key'])
+                self.assert_jvm(self.route('beta/passes'), 'beta: dropped')
+                self.assertEqual(self.route('alpha/passes').returncode, 0)
+                if reason == 'broken':
+                    self.verify('alpha', 'beta', at=NEW)
+                    self.assert_jvm(self.route('beta/passes'), 'babashka failed')
+                dropped.unlink()
+
+    @unittest.skipUnless(NATIVE_BB, 'requires bb')
+    def test_fallback_drops_nothing_without_jvm_execution(self):
+        self.native_census()
+        self.verify('alpha', 'beta')
+        (self.root / 'test/beta.clj').write_text('(ns beta) (throw (ex-info "broken" {}))')
+        names = ['alpha/passes', 'beta/passes']
+        for stage, ran, checks in (('reload', [], names), ('probe', ['alpha'], names),
+                                   ('probe', ['alpha', 'beta'], ['alpha/passes'])):
+            with self.subTest(stage=stage, ran=ran, checks=checks):
+                self.jvm_receipt(checks, ran, stage=stage, status='fail', code=1)
+                result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', *names)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('babashka failed', result.stderr)
+                self.assertFalse((self.cache / 'dropped.jsonl').exists())
+
+    @unittest.skipUnless(NATIVE_BB, 'requires bb')
+    def test_fallback_preserves_bb_test_verdict(self):
+        self.native_census()
+        self.verify('alpha')
+        result = self.invoke(self.focus, '--root', '.', '--runtime', 'auto', 'alpha/red')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['runtime'], 'bb')
+        self.assertFalse((self.cache / 'dropped.jsonl').exists())
+        self.assertNotIn(' status', (self.root / 'calls').read_text())

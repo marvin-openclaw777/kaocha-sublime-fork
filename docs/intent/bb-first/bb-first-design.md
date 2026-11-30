@@ -2,6 +2,7 @@
 
 Cites: new LOOP-BB-CENSUS-040 (P1). Later pieces add LOOP-BB-PIN (rule 4, lands with P2), LOOP-BB-AUTHORITY
 (rule 2, P2) and LOOP-BB-SHRINK (rule 5, P2/P4); numbers are assigned when they land.
+P2b cites LOOP-BB-PIN-042 and LOOP-BB-SHRINK-043.
 Order: `~/.local/state/watch-seat/orders/kao0-bb-first-loop.md`. Gene, verbatim: "go!  holy cow!!!"
 Pre-review (Fable, 2026-11-30): CHANGES, 12 findings, all folded in below; experiments on bb 1.12.209.
 
@@ -30,9 +31,9 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
    - `classpath`: the exact text;
    - `empty-bb.edn`;
    - `census.json`;
-   - later `verified.json` (P4) and `dropped.jsonl` (append-only, P2/P4; appending needs no runner lock).
+   - `dropped.jsonl` (append-only, P2/P4; appending needs no runner lock). The verified list is per user (decision 6).
 4. **Two keys.**
-   - `env_key`: sha256 over deps.edn bytes, the alias string, the bb version number, the classpath text, and
+   - `env_key`: sha256 over deps.edn bytes, the alias string, the bb version number, the classpath with in-root entries relative to R, and
      `BB_SCHEMA` (a constant bumped whenever the census or parity logic changes).
      It gates **verified** and the **opt-in**.
    - `census_key`: `env_key` plus the sorted (path, sha256) of every `.clj`/`.cljc`/`.bb`/`.edn` file under every
@@ -51,7 +52,8 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
    - P1 only records `bb_version` and `bb_pinned` and allows a version mismatch. Refusal lands in P2 (LOOP-BB-PIN).
 6. **Lists (rule 5)** — candidates, verified and dropped:
    - **candidates** = the namespaces that loaded in the census.
-   - **verified** = written only by a passing parity run (P4) for the current `env_key`. Schema:
+   - **verified** = written only by a passing parity run (P4) to
+     `~/.local/state/kaocha-sublime/bb/verified/<env_key>.json`. Schema:
      `{"env_key": "...", "bb_version": "...", "namespaces": ["a.b-test", ...], "at": "..."}`.
    - **dropped** = one JSON line per event: `{"ns", "reason", "at", "env_key"}`.
    - `auto` serves verified minus dropped. `--runtime bb` serves any candidate with the banner. Parity's input is all
@@ -140,7 +142,7 @@ Shared by P2a and P2b:
   - Exit **75** means "use the JVM": stdout is empty and the reason is on stderr.
   - Exit 2 is reserved for an explicit `--runtime bb` refusal.
   - In `auto`, any exception inside routing means exit 75 with the reason, never 2.
-  - bb's version comes from the pin directory name, and PATH bb's version is cached by realpath, mtime and size.
+  - The version of a resolved binary is cached by realpath, mtime and size, including for a binary in the pin directory.
   - Target for the whole decision: under 100 ms with the cache warm; report it in the PR.
 - **test-focus** calls `bb-check` immediately after argument parsing, **before** the `status` call, and only when
   the runtime is not `jvm`. Exit 75 continues into today's flow unchanged. No `status` and no `up` run on a bb
@@ -202,8 +204,9 @@ Shared by P2a and P2b:
   - `--runtime bb` gives exit 2 with the install line.
 - **Fallback:** a load error, a death without a result, or a timeout in `auto` gives exit 75 with
   `babashka failed (<reason>)`; test-focus then runs the JVM check in the same call and exits with its code.
-  - The namespace is appended to `dropped.jsonl` **only** when that JVM check loads and runs it, which is a real
-    disagreement (rule 5). A mid-edit syntax error that also fails on the JVM drops nothing.
+  - The namespace is appended to `dropped.jsonl` **only** when that JVM receipt confirms that namespace ran without a JVM runtime error. A syntax error that also fails on the JVM
+    drops nothing. The bb runner records its active namespace before each load and run so a multi-target crash
+    or timeout can be attributed. A parity pass after a drop restores eligibility for namespaces it verifies.
   - test-focus passes the decision on with `sublime-loop bb-note-jvm --root R --receipt <jvm receipt>` after the
     JVM check.
 - **Tests:**

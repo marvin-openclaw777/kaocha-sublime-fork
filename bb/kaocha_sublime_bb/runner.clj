@@ -33,7 +33,7 @@
      :actual (when (contains? event :actual)
                (if (instance? Throwable actual) (str actual) (printed actual)))}))
 
-(defn- run-selection [groups]
+(defn- run-selection [groups active!]
   (let [counts (atom {:tests 0 :assertions 0 :pass 0 :fail 0 :error 0 :pending 0})
         failures (atom [])
         before (volatile! 0)]
@@ -51,10 +51,12 @@
                 nil))]
       (binding [t/*report-counters* (ref t/*initial-report-counters*)]
         (with-redefs [t/report report]
-          (doseq [vars (vals groups)]
+          (doseq [[ns vars] groups]
+            (active! ns)
             (try (t/test-vars (distinct vars))
                  (catch Throwable e
-                   (report {:type :error :actual e :message "Uncaught fixture exception"})))))))
+                   (report {:type :error :actual e :message "Uncaught fixture exception"})))
+            (active! nil)))))
     (let [{:keys [tests fail error]} @counts
           failed? (or (zero? tests) (pos? (+ fail error)))]
       (cond-> {:status (if failed? "fail" "pass") :counts @counts :failures @failures
@@ -62,10 +64,12 @@
         failed? (assoc :stage "run")
         (zero? tests) (assoc :error "No tests ran")))))
 
-(defn- check [targets]
+(defn- check [targets active!]
   (let [load-error (try
                      (doseq [n (distinct (map #(first (str/split % #"/" 2)) targets))]
-                       (require (symbol n)))
+                       (active! n)
+                       (require (symbol n))
+                       (active! nil))
                      nil
                      (catch Throwable e (str e)))]
     (if load-error
@@ -73,8 +77,13 @@
       (let [groups (selection targets)]
         (if-let [error (:error groups)]
           {:status "fail" :stage "focus" :error error}
-          (run-selection groups))))))
+          (run-selection groups active!))))))
 
 (defn -main [_ result-file & targets]
-  (let [result (binding [*out* *err*] (check targets))]
+  ;; INTENT: LOOP-BB-SHRINK-043
+  (let [[active-file targets] (if (= "--active-file" (first targets))
+                                [(second targets) (nnext targets)]
+                                [nil targets])
+        active! #(when active-file (spit active-file (str %)))
+        result (binding [*out* *err*] (check targets active!))]
     (spit result-file (json/generate-string result))))

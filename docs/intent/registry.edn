@@ -467,4 +467,16 @@
    :misreadings ["An explicit babashka pass can authorize a merge."]
    :boundaries ["Explicit bb selection" "JVM-only flags" "Runner failures" "Separate receipt paths"]
    :tests [:test_native_bb_receipts_and_banner :test_native_bb_focus_and_fixtures :test_native_bb_runner_failures :test_bb_jvm_routing :test_bb_candidate_and_timeout_refusals]
-   :rationale "docs/intent/bb-first/bb-first-design.md: only JVM receipts can provide merge authority."}]}
+   :rationale "docs/intent/bb-first/bb-first-design.md: only JVM receipts can provide merge authority."}
+  {:id :LOOP-BB-PIN-042 :status :active
+   :ears "When a repository pins a babashka version, the loop shall use only a babashka of exactly that version, and shall refuse an explicit babashka check, or route an automatic one to the JVM, with the exact install line, when the resolved babashka differs or is absent."
+   :misreadings ["A binary in a version-named directory is always the right version."]
+   :boundaries ["Absent pin or executable" "Version mismatch" "Verified worktrees" "JVM-only flags"]
+   :tests [:test_pin_refusals :test_exact_pin_resolution :test_auto_routes :test_auto_uses_worktree_verification :test_auto_routing_exception]
+   :rationale "docs/intent/bb-first/bb-first-design.md: make the babashka environment reproducible and keep auto opt-in."}
+  {:id :LOOP-BB-SHRINK-043 :status :active
+   :ears "A namespace shall leave the babashka list when babashka fails to load or run it while the JVM loads and runs it in the same call; it shall return only through a passing parity run, and an error that also fails on the JVM shall drop nothing."
+   :misreadings ["A bb-only failure is enough to drop." "A successful JVM test in a different namespace proves a disagreement."]
+   :boundaries ["Load failure" "Crash and timeout" "Multiple targets" "Incomplete JVM check" "Later parity verification"]
+   :tests [:test_fallback_records_only_the_namespace_that_ran_on_jvm :test_fallback_drops_nothing_without_jvm_execution :test_fallback_preserves_bb_test_verdict]
+   :rationale "docs/intent/bb-first/bb-first-design.md: shrink the verified set only when the JVM confirms a runtime disagreement."}]}

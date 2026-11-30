@@ -9,6 +9,7 @@
 #   test-focus --root . --perf my.app.render-test --slowest 10
 #
 # With --runtime bb, run census candidates in babashka for non-authoritative feedback.
+# With --runtime auto or .bb-first containing auto, use babashka for verified namespaces.
 # By default, use sublime-loop check. When no warm JVM is up, it is tainted, or its
 # dependencies/runner/aliases changed, it says so LOUDLY on stderr ("COLD START"), starts
 # or restarts the warm JVM, and then runs the check. Every cold start is visible: one per
@@ -39,7 +40,7 @@ set -euo pipefail
 # INTENT: LOOP-USAGE-015
 for arg in "$@"; do
   case "$arg" in --help|-h)
-    echo "Usage: test-focus [--root DIR] [--aliases :a:b] [--runtime bb|jvm] [--timeout SECONDS] [--max-check-minutes N] [flags] NS|NS/VAR..."
+    echo "Usage: test-focus [--root DIR] [--aliases :a:b] [--runtime auto|bb|jvm] [--timeout SECONDS] [--max-check-minutes N] [flags] NS|NS/VAR..."
     # This header, from line 2 to the `set` line, with the comment marker stripped. POSIX
     # awk, not a one-line sed block: BSD sed (macOS) rejects `{...;}` on one line, and under
     # `set -e` that would make --help exit non-zero instead of printing the usage.
@@ -48,17 +49,17 @@ for arg in "$@"; do
   esac
 done
 LOOP="$(cd "$(dirname "$0")" && pwd)/sublime-loop"
-flags=(); checkflags=(); names=(); perf=0; has_root=0; runtime=jvm
+flags=(); checkflags=(); names=(); perf=0; has_root=0; root=.; runtime=; fallback_dir=; block=
 while [ $# -gt 0 ]; do
   case "$1" in
     --runtime)
       case "${2-}" in
-        bb|jvm) runtime="$2"; shift 2 ;;
-        *) echo "test-focus: --runtime must be bb or jvm" >&2; exit 2 ;;
+        auto|bb|jvm) runtime="$2"; shift 2 ;;
+        *) echo "test-focus: --runtime must be auto, bb or jvm" >&2; exit 2 ;;
       esac ;;
     --root|--aliases|--env|--max-check-minutes)
       [ $# -ge 2 ] || { echo "test-focus: $1 needs a value" >&2; exit 2; }
-      [ "$1" != --root ] || has_root=1
+      if [ "$1" = --root ]; then has_root=1; root="${2:-.}"; fi
       flags+=("$1" "$2"); shift 2 ;;
     --repeat|--slowest|--timeout)
       [ $# -ge 2 ] || { echo "test-focus: $1 needs a value" >&2; exit 2; }
@@ -73,10 +74,37 @@ while [ $# -gt 0 ]; do
     *) names+=("$1"); shift ;;
   esac
 done
+# INTENT: LOOP-BB-PIN-042
+if [ -z "$runtime" ]; then
+  marker="$root/.bb-first"
+  if [[ "$root" != /* && ! -f "$root/deps.edn" ]]; then
+    if top="$(git rev-parse --show-toplevel 2>/dev/null)" && [ -f "$top/$root/deps.edn" ]; then
+      marker="$top/$root/.bb-first"
+    fi
+  fi
+  if [[ -r "$marker" && -f "$marker" && $(<"$marker") =~ ^[[:space:]]*auto[[:space:]]*$ ]]; then
+    runtime=auto
+  fi
+fi
 # INTENT: LOOP-BB-AUTHORITY-039
-if [ "$runtime" = bb ]; then
+# INTENT: LOOP-BB-SHRINK-043
+cleanup() {
+  [ -z "$block" ] || rm -f "$block"
+  if [ -n "$fallback_dir" ]; then
+    rm -f "$fallback_dir/decision.json" "$fallback_dir/decision.active"
+    rmdir "$fallback_dir"
+  fi
+}
+if [[ "$runtime" = bb || "$runtime" = auto ]]; then
+  if [ "$runtime" = auto ]; then
+    if fallback_dir="$(mktemp -d "${TMPDIR:-/tmp}/test-focus-bb.XXXXXX")"; then
+      trap cleanup EXIT
+    fi
+    if [ "$has_root" -eq 0 ]; then flags+=(--root "$root"); has_root=1; fi
+  fi
   rc=0
-  "$LOOP" ${flags[@]+"${flags[@]}"} ${checkflags[@]+"${checkflags[@]}"} --runtime bb bb-check ${names[@]+"${names[@]}"} || rc=$?
+  "$LOOP" ${flags[@]+"${flags[@]}"} ${checkflags[@]+"${checkflags[@]}"} \
+    ${fallback_dir:+"--fallback-file=$fallback_dir/decision.json"} --runtime "$runtime" bb-check ${names[@]+"${names[@]}"} || rc=$?
   [ "$rc" -eq 75 ] || exit "$rc"
 fi
 if [ "$has_root" -eq 0 ]; then
@@ -96,7 +124,7 @@ fi
 # The check's human-readable failure block (stderr) is held until after the JSON line, so it
 # is the last thing on screen rather than buried above one long line.
 block="$(mktemp "${TMPDIR:-/tmp}/test-focus.XXXXXX")"
-trap 'rm -f "$block"' EXIT
+trap cleanup EXIT
 cold() { echo "test-focus: COLD START -- $1; starting the warm JVM (sublime-loop up)" >&2; }
 unverified() {
   echo "test-focus: UNVERIFIED -- the warm JVM for this root is alive but did not answer nREPL" \
@@ -203,6 +231,10 @@ print("test-focus: COLD START: " + previous["error"], file=sys.stderr)
     down; up
     out="$(check)" && rc=0 || rc=$? ;;
 esac
+if [[ -n "$fallback_dir" && -f "$fallback_dir/decision.json" ]]; then
+  printf '%s' "$out" | "$LOOP" ${flags[@]+"${flags[@]}"} --fallback-file "$fallback_dir/decision.json" \
+    --receipt - bb-note-jvm || true
+fi
 # INTENT: LOOP-RUNNER-VERSION-017
 # A drift note is a note: it may never cost the receipt or turn a pass into a failure. The
 # receipt goes in on stdin (an argument can exceed the kernel's single-argument limit), any

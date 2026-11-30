@@ -39,6 +39,8 @@ class BbCheckTests(unittest.TestCase):
                               text=True, capture_output=True, timeout=15)
 
     def native_census(self):
+        output = subprocess.check_output(['bb', '--version'], text=True)
+        (self.root / '.bb-version').write_text(output.strip().split(' v')[1] + '\n')
         classpath = self.root / 'classpath.txt'
         classpath.write_text(str(self.root))
         done = self.run_tool(BIN / 'sublime-loop', 'bb-census', '--classpath-file', str(classpath))

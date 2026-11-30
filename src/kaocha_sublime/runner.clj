@@ -717,6 +717,17 @@
           (pos? (n :kaocha.result/pending)) "pending"
           :else "pass")))
 
+;; INTENT: LOOP-BB-SHRINK-043
+(defn- ran-namespaces [receipt]
+  (->> (:tests receipt)
+       (group-by (comp namespace :id))
+       (keep (fn [[ns tests]]
+               (let [outcomes (set (map :outcome tests))]
+                 (when (and ns (not (outcomes :error))
+                            (or (outcomes :pass) (outcomes :fail)))
+                   ns))))
+       sort vec))
+
 ;; INTENT: LOOP-RECEIPT-LOAD-SLOWEST-006
 (defn test-timings
   "Every test var that ran in a Kaocha result tree, in run order:
@@ -934,6 +945,7 @@
                                   :status (case (:exit result) 0 "pass" 1 "fail" "unknown")
                                   :stage "probe" :exit (:exit result) :path (:path result)
                                   :events (:events result) :counts counts
+                                  :ran_namespaces (ran-namespaces receipt)
                                   :reload-targets (mapv str targets)
                                   :slowest (slowest (or timed []) slowest-n)
                                   :error probe-error)
