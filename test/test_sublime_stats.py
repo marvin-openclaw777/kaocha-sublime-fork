@@ -73,7 +73,7 @@ class StatsTest(unittest.TestCase):
         self.assertEqual({'checks': 1, 'namespaces': ['a.core-test', 'z.test']},
                          report['disagreements'])
         self.assertEqual({'needs-jdbc': 2, 'forced-jvm': 1}, report['jvm_route_reasons'])
-        self.assertEqual([str(self.root.parent / 'other')], report['roots_without_jvm_start'])
+        self.assertEqual([str((self.root.parent / 'other').resolve())], report['roots_without_jvm_start'])
         human = self.run_loop('stats', '--all').stdout
         for line in ('bb: 4 checks, median 2.500 s, p90 5.000 s',
                      'Served by bb: 50.0%', 'Could be served by bb: 75.0%',
@@ -92,6 +92,31 @@ class StatsTest(unittest.TestCase):
         self.assertEqual(1, report['runtimes']['bb']['checks'])
         self.assertEqual(0, report['runtimes']['jvm']['checks'])
         self.assertEqual(2, self.run_loop('stats', '--all', '--root', '.', '--json').returncode)
+
+    def test_stats_resolves_symlinked_roots(self):
+        real = self.root.resolve()
+        alias = self.root.parent / 'project-link'
+        alias.symlink_to(real, target_is_directory=True)
+        start = datetime.now(timezone.utc) - timedelta(minutes=10)
+
+        for stored, queried in ((alias, real), (real, alias)):
+            with self.subTest(stored=stored, queried=queried):
+                rows = [
+                    dict(at=(start + timedelta(minutes=minute)).isoformat(), root=str(root),
+                         runtime=runtime, jvm_running=False, jvm_started=runtime == 'jvm')
+                    for minute, root, runtime in
+                    ((0, stored, 'bb'), (2, queried, 'bb'), (5, queried, 'jvm'))
+                ]
+                self.log.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                for scope in (('--root', str(queried)), ('--all',)):
+                    result = self.run_loop('stats', *scope, '--json')
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(2, report['runtimes']['bb']['checks'])
+                    self.assertEqual(1, report['runtimes']['jvm']['checks'])
+                    self.assertEqual(1, report['jvm_starts_avoided'])
+                    self.assertEqual(5, report['jvm_gb_minutes_not_held'])
+                    self.assertEqual([], report['roots_without_jvm_start'])
 
     def test_concurrent_append(self):
         script = (

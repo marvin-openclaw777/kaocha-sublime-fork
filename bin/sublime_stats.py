@@ -125,6 +125,7 @@ def duration(value):
 
 
 def read_checks(root, since, now):
+    scoped_root = os.path.realpath(root) if root is not None else None
     with suppress(FileNotFoundError):
         with stats_path().open(encoding='utf-8', errors='replace') as lines:
             for line in lines:
@@ -132,9 +133,10 @@ def read_checks(root, since, now):
                     row = json.loads(line)
                     at = datetime.fromisoformat(row['at'])
                     if (isinstance(row['root'], str) and row['runtime'] in RUNTIMES
-                            and (root is None or row['root'] == str(root))
                             and at.tzinfo is not None and (since is None or now - at <= since)):
-                        yield at, row
+                        row['root'] = os.path.realpath(row['root'])
+                        if scoped_root is None or row['root'] == scoped_root:
+                            yield at, row
 
 
 def report_checks(checks):
