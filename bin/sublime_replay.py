@@ -62,9 +62,10 @@ def prepare_catalog(root, aliases, cache):
 
 def jvm_command(script, root, aliases, focus, command, *args):
     # Use the existing focus bookkeeping so the replay row is the only stats row.
+    env = None if focus is None else dict(os.environ, KAOCHA_SUBLIME_FOCUS_FILE=str(focus),
+                                         KAOCHA_SUBLIME_REPLAY_CHECK='1')
     done = subprocess.run([str(script), '--root', str(root), '--aliases', aliases, command, *args],
-                          cwd=root, env=dict(os.environ, KAOCHA_SUBLIME_FOCUS_FILE=str(focus),
-                                             KAOCHA_SUBLIME_REPLAY_CHECK='1'),
+                          cwd=root, env=env,
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
     try:
         receipt = json.loads(done.stdout)

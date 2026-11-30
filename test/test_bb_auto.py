@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -78,13 +79,15 @@ esac
         result = self.invoke(BIN / 'sublime-loop', 'bb-census', '--classpath-file', str(classpath))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.census = json.loads((self.cache / 'census.json').read_text())
-        env_key = self.census['env_key']
-        self.verified = self.home / f'.local/state/kaocha-sublime/bb/verified/{env_key}.json'
-        self.verified.parent.mkdir(parents=True)
 
-    def verify(self, *namespaces, at=OLD):
-        self.verified.write_text(json.dumps(dict(env_key=self.census['env_key'], at=at,
-                                                 bb_version=self.census['bb_version'], namespaces=namespaces)))
+    def verify(self, *namespaces, at=OLD, root=None):
+        root = (root or self.root).resolve()
+        project = hashlib.sha256(bytes(root)).hexdigest()[:16]
+        env_key = self.census['env_key']
+        path = self.home / f'.local/state/kaocha-sublime/bb/verified/{project}/{env_key}.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(root=str(root), env_key=env_key, at=at,
+                                        bb_version=self.census['bb_version'], namespaces=namespaces)))
 
     def jvm_receipt(self, names, *, status='pass', stage='probe', code=0, errors=0):
         (self.root / 'jvm.json').write_text(json.dumps(dict(
@@ -164,6 +167,8 @@ esac
         alias = self.root / 'other-worktree'
         alias.symlink_to(other, target_is_directory=True)
         self.script('clojure', f'printf "%s/test\\n" {shlex.quote(str(alias))}\n')
+        self.assert_jvm(self.route('alpha/passes', cwd=other), 'sublime-loop parity')
+        self.verify('alpha', root=other)
         result = self.route('alpha/passes', cwd=other)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['env_key'], self.census['env_key'])

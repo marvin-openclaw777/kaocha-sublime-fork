@@ -21,7 +21,7 @@ import uuid
 from zipfile import BadZipFile, ZipFile
 
 # INTENT: LOOP-BB-CENSUS-040
-BB_SCHEMA = 5
+BB_SCHEMA = 6
 SOURCE_SUFFIXES = ('.bb', '.clj', '.cljc')
 SourceFiles = namedtuple('SourceFiles', 'paths_by_root links_skipped')
 LITERALS = re.compile(r'"(?:[^"\\]|\\.)*"|\\(?:[A-Za-z0-9_]+|.)|;[^\n]*', re.S)
@@ -100,6 +100,11 @@ def environment_key(root, deps, aliases, version, classpath):
         path = project_visible(root, Path(os.path.abspath(root / entry)))
         normalized.append(str(path.relative_to(root) if path.is_relative_to(root) else path))
     return digest(deps, aliases, version, os.pathsep.join(normalized), BB_SCHEMA)
+
+
+def verified_path(root, key):
+    project = hashlib.sha256(bytes(root.resolve())).hexdigest()[:16]
+    return Path.home() / '.local/state/kaocha-sublime/bb/verified' / project / (key + '.json')
 
 
 def source_files(classpath, *, cache=None):
@@ -284,12 +289,14 @@ def project_visible(root, entry):
     real = Path(os.path.realpath(entry))
     return root / real.relative_to(root) if real.is_relative_to(root) else entry
 
-def census(root, aliases, args):
+def census(root, aliases, args, *, pinned=None):
     pin = None
     with suppress(FileNotFoundError):
         pin = (root / '.bb-version').read_text().strip()
-    binary = resolve_bb(pin)
-    version = bb_version(binary)
+    if pinned is None:
+        binary = resolve_bb(pin)
+        pinned = binary, bb_version(binary)
+    binary, version = pinned
     classpath = read_classpath(root, aliases, args.classpath_file)
     entries = list(dict.fromkeys(project_visible(root, root / entry)
                                  for entry in classpath.split(os.pathsep) if entry))
@@ -426,7 +433,7 @@ def checkout_classpath(root, cache, deps, aliases, version, auto):
         if not auto:
             raise CensusError('stale-census', 'Census environment changed; rerun sublime-loop bb-census')
 
-    # A fresh worktree can reuse verification with its own tools.deps classpath.
+    # Recover the classpath if the checked out project has lost the census cache.
     path = cache / 'route-classpath.json'
     inputs = digest(deps, aliases, BB_SCHEMA)
     with suppress(FileNotFoundError, ValueError, TypeError):
@@ -442,17 +449,19 @@ def checkout_classpath(root, cache, deps, aliases, version, auto):
 
 
 # INTENT: LOOP-BB-SHRINK-043
-def verified_namespaces(cache, key, version):
-    verified_path = Path.home() / '.local/state/kaocha-sublime/bb/verified' / (key + '.json')
+def verified_namespaces(root, cache, key, version):
     try:
-        verified = json.loads(verified_path.read_text())
-    except FileNotFoundError:
-        raise CensusError('not-verified', 'No verified list for this babashka environment') from None
-    if (verified['env_key'] != key or verified['bb_version'] != version or
-            not isinstance(verified['namespaces'], list) or
-            not all(isinstance(ns, str) for ns in verified['namespaces'])):
-        raise CensusError('not-verified', 'Invalid verified list for this babashka environment')
-    verified_at = datetime.fromisoformat(verified['at'].replace('Z', '+00:00'))
+        verified = json.loads(verified_path(root, key).read_text())
+        names = verified['namespaces']
+        verified_at = datetime.fromisoformat(verified['at'].replace('Z', '+00:00'))
+        if (verified['root'] != str(root.resolve()) or verified['env_key'] != key
+                or verified['bb_version'] != version or not isinstance(names, list)
+                or not names or not all(isinstance(ns, str) and ns for ns in names)
+                or verified_at.tzinfo is None):
+            raise ValueError('invalid verified record')
+    except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
+        raise CensusError('not-verified', 'No valid verified list for this project and environment. '
+                          'Run sublime-loop parity.') from None
     dropped = set()
     with suppress(FileNotFoundError), (cache / 'dropped.jsonl').open() as log:
         for line in log:
@@ -460,14 +469,14 @@ def verified_namespaces(cache, key, version):
             if (event['env_key'] == key and
                     datetime.fromisoformat(event['at'].replace('Z', '+00:00')) >= verified_at):
                 dropped.add(event['ns'])
-    return set(verified['namespaces']), dropped
+    return set(names), dropped
 
 
 def check_command(root, cache, aliases, names, *, require_pin=False, auto=False):
     binary, version = pinned_bb(root, cache, require_pin=require_pin or auto)
     deps = (root / 'deps.edn').read_bytes()
     classpath, env_key, rows = checkout_classpath(root, cache, deps, aliases, version, auto)
-    verified, dropped = verified_namespaces(cache, env_key, version) if auto else ((), ())
+    verified, dropped = verified_namespaces(root, cache, env_key, version) if auto else ((), ())
     for name in names:
         ns = name.partition('/')[0]
         row = rows.get(ns)
@@ -485,10 +494,13 @@ def check_command(root, cache, aliases, names, *, require_pin=False, auto=False)
     config = cache / 'empty-bb.edn'
     if not config.is_file() or config.read_text() != '{}\n':
         write_atomic(config, '{}\n')
+    return runner_command(binary, cache, classpath), version, env_key
+
+
+def runner_command(binary, cache, classpath):
     library_bb = Path(__file__).resolve().parent.parent / 'bb'
-    command = [str(Path(binary).absolute()), '--config', str(cache / 'empty-bb.edn'),
-               '--classpath', os.pathsep.join((str(library_bb), classpath)), '-m', 'kaocha-sublime-bb.runner']
-    return command, version, env_key
+    return [str(Path(binary).absolute()), '--config', str(cache / 'empty-bb.edn'),
+            '--classpath', os.pathsep.join((str(library_bb), classpath)), '-m', 'kaocha-sublime-bb.runner']
 
 
 def run_check(command, root, names, budget, output, *, new_session=True):
@@ -523,7 +535,8 @@ def run_check(command, root, names, budget, output, *, new_session=True):
                     line = failure.get('line')
                     failure.update(file=relative, at=relative if line is None else f'{relative}:{line}')
         return {key: receipt[key] for key in ('status', 'stage', 'cause', 'error', 'counts',
-                                              'failures', 'failures-omitted', 'tests') if key in receipt}
+                                              'failures', 'failures-omitted', 'tests',
+                                              'test-evidence', 'test-evidence-complete') if key in receipt}
 
 
 # INTENT: LOOP-BB-SHRINK-043

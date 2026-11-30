@@ -42,15 +42,25 @@
         executed (atom #{})
         counts (atom {:tests 0 :assertions 0 :pass 0 :fail 0 :error 0 :pending 0})
         failures (atom [])
-        before (volatile! 0)]
+        ;; INTENT: LOOP-BB-PARITY-046
+        evidence (atom [])
+        before (volatile! {})]
     (letfn [(report-receipt [{:keys [type var] :as event}]
               (case type
-                :begin-test-var (do (vreset! before (:assertions @counts))
+                :begin-test-var (do (vreset! before @counts)
                                     (swap! counts update :tests inc))
-                :end-test-var (when (= @before (:assertions @counts))
-                                (report-receipt
-                                 {:type :fail :test-var var
-                                  :message "Test ran without assertions. Did you forget an (is ...)?"}))
+                :end-test-var
+                (do
+                  (when (= (:assertions @before) (:assertions @counts))
+                    (report-receipt
+                     {:type :fail :test-var var
+                      :message "Test ran without assertions. Did you forget an (is ...)?"}))
+                  (let [delta #(- (% @counts) (% @before))]
+                    (swap! evidence conj
+                           {:test (test-id var) :assertions (delta :assertions)
+                            :verdict (cond (pos? (delta :error)) "error"
+                                           (pos? (delta :fail)) "fail"
+                                           :else "pass")})))
                 (:pass :fail :error)
                 (do (swap! counts #(-> % (update type inc) (update :assertions inc)))
                     (when (and (not= type :pass) (< (count @failures) 10))
@@ -75,6 +85,8 @@
                        :else "pass")]
       (cond-> {:status status :counts @counts :failures @failures
                :tests (vec (sort (map test-id @executed)))
+               :test-evidence @evidence
+               :test-evidence-complete (and (not missing) (= tests (count selected) (count @evidence)))
                :failures-omitted (- (+ fail error) (count @failures))}
         (not= status "pass") (assoc :stage "run")
         (zero? tests) (assoc :error "No tests ran")
