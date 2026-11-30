@@ -266,6 +266,14 @@ def report(root, cache_path, data, cached, links_skipped=0):
     summary.extend(f'  {cause}: {count}' for cause, count in causes.items())
     return receipt, '\n'.join(summary)
 
+def project_visible(root, entry):
+    """An absolute classpath entry that reaches the project through a link, named under `root`."""
+    # INTENT: LOOP-BB-CENSUS-040
+    if entry.is_relative_to(root):
+        return entry
+    real = Path(os.path.realpath(entry))
+    return root / real.relative_to(root) if real.is_relative_to(root) else entry
+
 def census(root, aliases, args):
     pin = None
     with suppress(FileNotFoundError):
@@ -273,7 +281,8 @@ def census(root, aliases, args):
     binary = resolve_bb(pin)
     version = bb_version(binary)
     classpath = read_classpath(root, aliases, args.classpath_file)
-    entries = list(dict.fromkeys(root / entry for entry in classpath.split(os.pathsep) if entry))
+    entries = list(dict.fromkeys(project_visible(root, root / entry)
+                                 for entry in classpath.split(os.pathsep) if entry))
     directories, jars, errors = [], [], []
     for entry in entries:
         try:
