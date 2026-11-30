@@ -20,6 +20,18 @@ the JVM stopped when it cold-starts.
 
 See the [reload memory observations](docs/observations/2026-11-29-reload-growth-is-clojure-classcache.md).
 
+## The run limit
+
+A warm JVM stops a single check that reaches 15 minutes, including time spent
+scanning and reloading. Each run in a repeat has its own limit. The check reports
+`stage: run-limit`, `cause: timeout`, and the targets it was running. The next
+`test-focus` with an explicit root starts a fresh JVM and prints the reason.
+
+Set `--max-check-minutes N` when starting the JVM. Use `--max-check-minutes 0`
+to disable the run limit. With the default client wait, the launcher allows time
+for the runner to report a run-limit exit. `--timeout SECONDS` sets the client's
+wait budget independently.
+
 Experimental plugins for **Kaocha 1.91.1392**, Clojure 1.12, Java 17+:
 atomic run receipts, conservative affected namespace selection, and an agent reporter
 with content-bound status. Exact agent image attestation currently requires Linux

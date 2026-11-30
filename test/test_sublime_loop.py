@@ -236,11 +236,59 @@ class RunnerLifetimeTest(Workspace):
                 code = cli.main(['--root', str(self.root), 'up', '--idle-minutes', '0'])
             receipt = json.loads(out.getvalue())
         self.assertIn('This warm JVM has no idle timer (--idle-minutes 0).', err.getvalue())
+        self.assertIn('A single check is stopped after 15 minutes.', err.getvalue())
         self.assertIn('-J-Ddev.loop.idle-minutes=0', launch.call_args.args[0])
         self.assertEqual(('ready', 0, owner), (receipt['status'], code, receipt['owner']))
         session = json.loads((self.run_dir / 'session.json').read_text())
         self.assertEqual(owner, session['owner'])
         self.assertEqual(15, cli.parse(['up']).idle_minutes)
+
+    # INTENT-TEST: LOOP-RUN-LIMIT-034
+    def test_run_limit_launch_option(self):
+        self.assertIn('-J-Ddev.loop.max-check-minutes=15',
+                      cli.runner_command(self.root, ':test', GEN))
+        self.assertIn('-J-Ddev.loop.max-check-minutes=0',
+                      cli.runner_command(self.root, ':test', GEN, max_check_minutes=0))
+        self.assertEqual(3, cli.parse(['up', '--max-check-minutes', '3']).max_check_minutes)
+
+    # INTENT-TEST: LOOP-RUN-LIMIT-034
+    def test_run_limit_returns_typed_receipt_and_retires_its_generation(self):
+        session = dict(record(self.root, dead_pid()), max_check_minutes=15,
+                       environment=cli.environment_fingerprint(self.root, ':test'))
+        self.write_session(session)
+        error = 'check exceeded 15 minutes: stopped; runner restarted (running: sample.core-test)'
+        exit_receipt = dict(status='unknown', stage='run-limit', cause='timeout', reason='run-limit',
+                            exit=2, generation=GEN, running=['sample.core-test'], error=error,
+                            max_check_minutes=15, at='2026-11-29T06:16:00Z')
+
+        def dropped_transport(*args, budget):
+            self.assertEqual(905, budget['seconds'])
+            (self.run_dir / 'exit.json').write_text(json.dumps(exit_receipt))
+            raise cli.NoReceipt('socket closed')
+
+        with mock.patch.object(cli.Loop, 'load_session', return_value=(session, None)), \
+                mock.patch.object(cli.Loop, 'evaluate', side_effect=dropped_transport):
+            receipt, code = self.invoke('check', 'sample.core-test')
+        self.assertEqual((2, 'unknown', 'run-limit', 'timeout', error),
+                         (code, receipt['status'], receipt['stage'], receipt['cause'], receipt['error']))
+        self.assertIn(error, cli.render_check(receipt))
+        status, code = self.invoke('status')
+        self.assertEqual((0, 'stopped', exit_receipt), (code, status['status'], status['previous_exit']))
+        self.assertFalse((self.run_dir / 'session.json').exists())
+        self.assertEqual(session, json.loads((self.run_dir / 'session.exited.json').read_text()))
+
+    # INTENT-TEST: LOOP-RUN-LIMIT-034
+    def test_run_limit_takes_precedence_over_an_earlier_repeat_failure(self):
+        loop = cli.Loop(self.root, ':test', {})
+        failure = {'status': 'fail', 'stage': 'probe', 'test-timings': []}
+        timeout = {'status': 'unknown', 'stage': 'run-limit', 'cause': 'timeout'}
+        with mock.patch.object(loop, 'run_once', side_effect=[
+                (failure, 'fingerprint', 'fingerprint', True),
+                (timeout, 'fingerprint', 'fingerprint', False)]):
+            receipt, _ = loop.repeat({}, ['sample.core-test'], 3, False, 5)
+        self.assertEqual(('unknown', 'run-limit', 'timeout', 'incomplete', 2),
+                         (receipt['status'], receipt['stage'], receipt['cause'],
+                          receipt['repeat']['verdict'], receipt['repeat']['runs']))
 
     # INTENT-TEST: LOOP-IDLE-USAGE-029
     def test_invalid_idle_minutes_are_refused_before_boot(self):
@@ -1281,6 +1329,33 @@ class TestFocusStatusRoutingTest(unittest.TestCase):
                       'Booting a new one.', done.stderr)
         self.assertNotIn('no warm JVM for this root', done.stderr)
         self.assertIn('up', calls)
+
+    # INTENT-TEST: LOOP-RUN-LIMIT-034
+    def test_focus_names_run_limit_retirement(self):
+        done, calls = self.run_focus(json.dumps({
+            'status': 'stopped', 'previous_exit': {'reason': 'run-limit', 'max_check_minutes': 15,
+                                                  'running': ['a.core-test']},
+        }))
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertIn('COLD START: the warm JVM stopped a check that exceeded 15 minutes '
+                      '(running: a.core-test). Booting a new one.', done.stderr)
+        self.assertIn('up', calls)
+
+    # INTENT-TEST: LOOP-RUN-LIMIT-034
+    def test_run_limit_between_status_and_check_names_the_timeout(self):
+        reason = 'check exceeded 15 minutes: stopped; runner restarted (running: a.core-test)'
+        receipt = json.dumps({'status': 'unknown',
+                              'error': 'no owned test process; run sublime-loop up',
+                              'previous_exit': {'reason': 'run-limit', 'error': reason}})
+        with tempfile.TemporaryDirectory() as tmp:
+            focus, log = fake_focus(tmp, '{"status": "ready"}')
+            loop = Path(focus).with_name('sublime-loop')
+            loop.write_text(loop.read_text().replace("  *' check '*)", "  *' check '*) "
+                f"if ! grep -q ' up$' {log}; then echo '{receipt}'; exit 2; fi; "))
+            done = subprocess.run([focus, '--root', '.', 'a.core-test'], capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertIn('COLD START: ' + reason, done.stderr)
+        self.assertEqual('pass', json.loads(done.stdout)['status'])
 
     # INTENT-TEST: LOOP-BOOT-FAILED-019
     def test_a_failed_boot_prints_its_cause_on_stderr(self):

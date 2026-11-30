@@ -19,11 +19,23 @@ flight. After an idle exit, `sublime-loop --root DIR status` shows `previous_exi
 until the next boot archives it. With an explicit root, `test-focus` reports why
 the JVM stopped when it cold-starts.
 
+## The run limit
+
+A warm JVM stops a single check that reaches 15 minutes, including time spent
+scanning and reloading. Each run in a repeat has its own limit. The check reports
+`stage: run-limit`, `cause: timeout`, and the targets it was running. The next
+`test-focus` with an explicit root starts a fresh JVM and prints the reason.
+
+Set `--max-check-minutes N` when starting the JVM. Use `--max-check-minutes 0`
+to disable the run limit. With the default client wait, the launcher allows time
+for the runner to report a run-limit exit. `--timeout SECONDS` sets the client's
+wait budget independently.
+
 Three commands do the work, all in this library's `bin/`:
 
 | Command | What it does |
 |---|---|
-| `warm-jvm --root DIR [--idle-minutes N]` | Starts (or confirms) the warm JVM for a project root. Same as `sublime-loop up`. |
+| `warm-jvm --root DIR [--idle-minutes N] [--max-check-minutes N]` | Starts (or confirms) the warm JVM for a project root. Same as `sublime-loop up`. |
 | `warm-jvm --list` | Shows warm JVMs across roots. Same as `sublime-loop list`. |
 | `warm-jvm --reap [--yes]` | Previews cleanup across roots. Add `--yes` to signal eligible JVMs. Same as `sublime-loop reap [--yes]`. |
 | `test-focus NS...` | Runs the named test namespaces in that JVM. Starts or restarts the JVM if needed, with a loud `COLD START` line. |
@@ -651,7 +663,7 @@ Note the load average beside every timing you report. On a laptop with large swa
 
 ```sh
 KS=~/src.local/kaocha-sublime
-$KS/bin/warm-jvm     --root R [--aliases :a:b] [--idle-minutes N]
+$KS/bin/warm-jvm     --root R [--aliases :a:b] [--idle-minutes N] [--max-check-minutes N]
 $KS/bin/warm-jvm     --list                            # list runners across roots
 $KS/bin/warm-jvm     --reap [--yes]                    # preview or perform cleanup
 $KS/bin/test-focus   --root R [--aliases :a:b] NS|NS/VAR... # focused check
