@@ -415,7 +415,7 @@ def check_command(root, cache, aliases, names, auto):
             reason = f"{row['cause']}: {row['detail']}"
         raise CensusError('not-verified' if auto else 'not-a-candidate', f'{ns}: {reason}')
     config = cache / 'empty-bb.edn'
-    if not config.is_file():
+    if not config.is_file() or config.read_text() != '{}\n':
         write_atomic(config, '{}\n')
     library_bb = Path(__file__).resolve().parent.parent / 'bb'
     command = [str(Path(binary).absolute()), '--config', str(cache / 'empty-bb.edn'),

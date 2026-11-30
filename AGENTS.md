@@ -14,6 +14,8 @@ the design root is `docs/high-level-design.md`.
   `bin/test-focus <test namespaces or ns/var>`. Never start, stop or query warm JVMs of
   other roots; other repos use them.
 - Python suite: `python3 -m unittest discover -s test -p 'test_*.py'` (Python 3.11+).
+  It starts no JVM. Tests that boot real Clojure or a JVM run only with
+  `KAOCHA_SUBLIME_NATIVE_CLOJURE=1` (set it on Anvil, not on the laptop).
 - Cold gate before a commit: `clojure -J-Xms64m -J-Xmx512m -M:test`.
 - Receipts and the JSON line are read by other programs: change them additively only.
 - Track work in `bd` (beads).

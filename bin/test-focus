@@ -89,7 +89,7 @@ fi
 # INTENT: LOOP-BB-AUTHORITY-039
 # INTENT: LOOP-BB-SHRINK-043
 cleanup() {
-  [ -z "$block" ] || rm -f "$block"
+  [ -z "$block" ] || rm -f "$block" "$block.stats"
   if [ -n "$fallback_dir" ]; then
     rm -f "$fallback_dir/decision.json" "$fallback_dir/decision.active"
     rmdir "$fallback_dir"
@@ -125,10 +125,16 @@ fi
 # is the last thing on screen rather than buried above one long line.
 block="$(mktemp "${TMPDIR:-/tmp}/test-focus.XXXXXX")"
 trap cleanup EXIT
+# Keep intermediate checks and an optional boot together in one stats record.
+focus_loop() { KAOCHA_SUBLIME_FOCUS_FILE="$block.stats" "$LOOP" "$@"; }
+record_stats() {
+  printf '%s' "$1" | python3 "${LOOP%/*}/sublime_stats.py" "$block.stats" ${names[@]+"${names[@]}"} 2>/dev/null || true
+}
 cold() { echo "test-focus: COLD START -- $1; starting the warm JVM (sublime-loop up)" >&2; }
 unverified() {
   echo "test-focus: UNVERIFIED -- the warm JVM for this root is alive but did not answer nREPL" \
        "in time (machine under load?); not starting a second JVM. Evidence is in the receipt." >&2
+  record_stats "$1"
   printf '%s\n' "$1"; exit 2
 }
 # Start/restart receipts go to stderr so stdout carries exactly one receipt: the check's.
@@ -136,7 +142,7 @@ unverified() {
 # an unverified one (a JVM started but its answer did not arrive in time) says so.
 up() {
   local r rc=0
-  r="$("$LOOP" ${flags[@]+"${flags[@]}"} up)" || rc=$?
+  r="$(focus_loop ${flags[@]+"${flags[@]}"} up)" || rc=$?
   if [ "$rc" -eq 0 ]; then printf '%s\n' "$r" >&2; return 0; fi
   case "$r" in *'"status": "unverified"'*) unverified "$r" ;; esac
   # INTENT: LOOP-BOOT-FAILED-019
@@ -154,10 +160,11 @@ if isinstance(r, dict) and r.get("error_detail"):
 else:
     print("test-focus: the warm JVM did not start; see the receipt", file=sys.stderr)
 ' || echo "test-focus: the warm JVM did not start; see the receipt" >&2
+  record_stats "$r"
   printf '%s\n' "$r"; exit "$rc"
 }
 down() { "$LOOP" ${flags[@]+"${flags[@]}"} down >&2 || true; }
-status="$("$LOOP" ${flags[@]+"${flags[@]}"} status 2>/dev/null || true)"
+status="$(focus_loop ${flags[@]+"${flags[@]}"} status 2>/dev/null || true)"
 # A wrong --root is a usage error, never a cold start: say so and spend no JVM.
 case "$status" in
   *'not a Clojure project root'*)
@@ -197,6 +204,7 @@ except (AttributeError, KeyError, ValueError, TypeError, OverflowError, OSError)
 ' || cold "no warm JVM for this root"
     up ;;
   *) echo "test-focus: the loop could not report on the warm JVM (no JVM started); see the receipt" >&2
+     record_stats "$status"
      printf '%s\n' "$status"; exit 2 ;;
 esac
 check() {
@@ -204,7 +212,7 @@ check() {
   # The progress line is matched by its literal prefix, written by run_with_progress in
   # sublime-loop ('test-focus: check still running;'). The two must stay in step: a change
   # on either side only buries the line in the held block, it never loses it.
-  "$LOOP" ${flags[@]+"${flags[@]}"} ${checkflags[@]+"${checkflags[@]}"} check ${names[@]+"${names[@]}"} 2>&1 1>&3 |
+  focus_loop ${flags[@]+"${flags[@]}"} ${checkflags[@]+"${checkflags[@]}"} check ${names[@]+"${names[@]}"} 2>&1 1>&3 |
     while IFS= read -r line || [ -n "$line" ]; do
       case "$line" in
         'test-focus: check still running;'*) printf '%s\n' "$line" >&2 ;;
@@ -252,6 +260,7 @@ if runner.get("drift"):
     print("test-focus: warm JVM started at %s; scripts are at %s. Run sublime-loop down then up to restart on the current code." %
           (runner.get("jvm_commit"), runner.get("commit")), file=sys.stderr)
 ' || true
+record_stats "$out"
 printf '%s\n' "$out"
 cat "$block" >&2
 exit "$rc"

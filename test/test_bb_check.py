@@ -127,6 +127,9 @@ class BbCheckTests(unittest.TestCase):
                                       *flags, 'demo-test')
                 self.assertEqual((route.returncode, route.stdout, route.stderr),
                                  (75, '', f'test-focus: JVM: {flag}\n'))
+        direct = self.run_tool(BIN / 'sublime-loop', '--root', '.', 'bb-check', '--runtime=bb', 'demo-test/one')
+        self.assertEqual(direct.returncode, 0, direct.stdout + direct.stderr)
+        self.assertEqual(json.loads(direct.stdout)['counts']['assertions'], 1)
         timeout, _ = self.check('demo-test/sleeping', code=2, options=('--timeout', '0.2'))
         self.assertEqual(timeout['cause'], 'timeout')
 
