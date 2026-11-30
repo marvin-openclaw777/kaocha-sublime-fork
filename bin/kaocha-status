@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
-repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# INTENT: LOOP-WRAPPER-SYMLINKS-055
+script=${BASH_SOURCE[0]}
+while [ -L "$script" ]; do
+  link_dir=$(CDPATH= cd -P -- "$(dirname -- "$script")" && pwd -P)
+  script=$(readlink "$link_dir/${script##*/}")
+  [[ "$script" = /* ]] || script="$link_dir/$script"
+done
+repo_dir=$(CDPATH= cd -P -- "$(dirname -- "$script")/.." && pwd -P)
 exec bb --config "$repo_dir/bb.edn" --classpath "$repo_dir/src" -m kaocha-sublime.status "$@"
