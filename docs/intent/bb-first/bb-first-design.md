@@ -30,7 +30,7 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
    - `classpath`: the exact text;
    - `empty-bb.edn`;
    - `census.json`;
-   - later `verified.json` (P4) and `dropped.jsonl` (append-only, P2/P4; appending needs no runner lock).
+   - `dropped.jsonl` (append-only, P2/P4; appending needs no runner lock).
 4. **Two keys.**
    - `env_key`: sha256 over deps.edn bytes, the alias string, the bb version number, the classpath text, and
      `BB_SCHEMA` (a constant bumped whenever the census or parity logic changes).
@@ -54,9 +54,9 @@ those namespaces to babashka and start a JVM only for the rest. The JVM stays th
    - **verified** = written only by a passing parity run (P4) for the current `env_key`. Schema:
      `{"env_key": "...", "bb_version": "...", "namespaces": ["a.b-test", ...], "at": "..."}`.
    - **dropped** = one JSON line per event: `{"ns", "reason", "at", "env_key"}`.
-   - `auto` serves verified minus dropped. `--runtime bb` serves any candidate with the banner. Parity's input is all
-     candidates, dropped included, and only a parity pass for a namespace clears its drop.
-   - **opt-in:** the committed file `<root>/.bb-first` holding `auto`, written by `sublime-loop bb-opt-in` (P4), which
+   - `auto` serves verified minus dropped. `--runtime bb` serves any candidate with the banner.
+     Parity excludes drops for the current environment.
+   - **opt-in:** the untracked file `<root>/.bb-first` holding `shadow` or `auto`, written by `sublime-loop bb-opt-in` (P4), which
      refuses without a verified list for the current `env_key`.
 7. **Authority banner (rule 2):** any result served by bb says so on its first line, and its receipt carries
    `"runtime": "bb"` and `"authority": false`. Merge gates read only JVM receipts.
@@ -355,3 +355,16 @@ babashka form of the JVM's `required-complete?` rule (`src/kaocha/plugin/run_rec
   - all-pass, unchanged.
 
   Each must fail before the change.
+
+## P4 parity and opt-in (LOOP-BB-PARITY-046)
+
+Parity refreshes the census for the pinned environment and checks each loadable
+test namespace once on each runtime, excluding current-environment drops.
+It requires complete per-test membership, verdict and assertion evidence from
+both runtimes. A difference reports the test and drops its namespace. A limit
+that leaves candidates unchecked cannot publish verification. A run with no
+eligible candidates is unknown.
+
+The untracked `.bb-first` marker defaults to `shadow` when no mode is specified.
+Writing either `shadow` or `auto` requires a passing record for the current
+environment. Both runtimes still use their existing focused test runners.

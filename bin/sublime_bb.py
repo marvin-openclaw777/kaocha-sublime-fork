@@ -20,7 +20,7 @@ import uuid
 from zipfile import BadZipFile, ZipFile
 
 # INTENT: LOOP-BB-CENSUS-040
-BB_SCHEMA = 4
+BB_SCHEMA = 5
 SOURCE_SUFFIXES = ('.bb', '.clj', '.cljc')
 SourceFiles = namedtuple('SourceFiles', 'paths_by_root links_skipped')
 LITERALS = re.compile(r'"(?:[^"\\]|\\.)*"|\\(?:[A-Za-z0-9_]+|.)|;[^\n]*', re.S)
@@ -92,6 +92,14 @@ def digest(*parts):
         result.update(len(data).to_bytes(8, 'big'))
         result.update(data)
     return result.hexdigest()
+
+def environment_key(root, deps, aliases, version, classpath):
+    normalized = []
+    for entry in classpath.split(os.pathsep):
+        path = project_visible(root, root / entry) if entry else Path()
+        normalized.append(str(path.relative_to(root)) if path.is_relative_to(root) else entry)
+    return digest(deps, aliases, version, os.pathsep.join(normalized), BB_SCHEMA)
+
 
 def source_files(classpath, *, cache=None):
     paths_by_root, errors = {}, []
@@ -299,7 +307,7 @@ def census(root, aliases, args):
                 directories.append(entry)
             elif stat.S_ISREG(mode) and entry.suffix == '.jar':
                 jars.append(entry)
-    env_key = digest((root / 'deps.edn').read_bytes(), aliases, version, classpath, BB_SCHEMA)
+    env_key = environment_key(root, (root / 'deps.edn').read_bytes(), aliases, version, classpath)
     cache = root / '.dev-loop/bb'
     result_path = cache / 'census.json'
     config, classpath_path = cache / 'empty-bb.edn', cache / 'classpath'
@@ -388,7 +396,7 @@ def check_command(root, cache, aliases, names, *, require_pin=False):
         classpath = (cache / 'classpath').read_text()
     except FileNotFoundError as exc:
         raise CensusError('no-census', 'Run sublime-loop bb-census for this root and aliases first') from exc
-    env_key = digest((root / 'deps.edn').read_bytes(), aliases, version, classpath, BB_SCHEMA)
+    env_key = environment_key(root, (root / 'deps.edn').read_bytes(), aliases, version, classpath)
     if data['env_key'] != env_key:
         raise CensusError('stale-census', 'Census environment changed; rerun sublime-loop bb-census')
     rows = {row['ns']: row for row in data['namespaces']}
@@ -398,10 +406,13 @@ def check_command(root, cache, aliases, names, *, require_pin=False):
         if not row or not row['loads']:
             reason = f"{row['cause']}: {row['detail']}" if row else 'absent from the census'
             raise CensusError('not-a-candidate', f'{ns}: {reason}')
+    return runner_command(binary, cache, classpath), version, env_key
+
+
+def runner_command(binary, cache, classpath):
     library_bb = Path(__file__).resolve().parent.parent / 'bb'
-    command = [str(Path(binary).absolute()), '--config', str(cache / 'empty-bb.edn'),
-               '--classpath', os.pathsep.join((str(library_bb), classpath)), '-m', 'kaocha-sublime-bb.runner']
-    return command, version, env_key
+    return [str(Path(binary).absolute()), '--config', str(cache / 'empty-bb.edn'),
+            '--classpath', os.pathsep.join((str(library_bb), classpath)), '-m', 'kaocha-sublime-bb.runner']
 
 
 def run_check(command, root, names, budget, output, *, new_session=True):
@@ -436,7 +447,8 @@ def run_check(command, root, names, budget, output, *, new_session=True):
                     line = failure.get('line')
                     failure.update(file=relative, at=relative if line is None else f'{relative}:{line}')
         return {key: receipt[key] for key in ('status', 'stage', 'cause', 'error', 'counts',
-                                              'failures', 'failures-omitted', 'tests') if key in receipt}
+                                              'failures', 'failures-omitted', 'tests',
+                                              'test-evidence', 'test-evidence-complete') if key in receipt}
 
 
 def jvm_only_flag(args):

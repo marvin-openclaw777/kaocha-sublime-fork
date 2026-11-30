@@ -101,10 +101,45 @@ def membership(receipt):
     return None
 
 
-def compare_receipts(jvm, bb):
+# INTENT: LOOP-BB-PARITY-046
+def per_test(receipt, result, ns):
+    rows = receipt.get('test-evidence')
+    if receipt.get('test-evidence-complete') is not True or not isinstance(rows, list):
+        return None
+    tests = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        test, verdict, assertions = (row.get(field) for field in ('test', 'verdict', 'assertions'))
+        if (not isinstance(test, str) or not test.startswith(ns + '/') or test == ns + '/'
+                or verdict not in ('pass', 'fail', 'error') or type(assertions) is not int
+                or assertions < 0 or test in tests):
+            return None
+        tests[test] = dict(membership=True, verdict=verdict, assertions=assertions)
+    if (len(tests) != result['counts']['tests']
+            or sum(row['assertions'] for row in tests.values()) != result['assertions']):
+        return None
+    return tests
+
+
+def compare_receipts(jvm, bb, *, ns=None):
     jvm_result, bb_result = outcome(jvm), outcome(bb)
     pair = dict(jvm=jvm_result, bb=bb_result, agree=None, skip_reason='incomplete-evidence')
-    if has_test_evidence(jvm, jvm_result) and has_test_evidence(bb, bb_result):
+    if not (has_test_evidence(jvm, jvm_result) and has_test_evidence(bb, bb_result)):
+        return pair
+    if ns is not None:
+        jvm_rows, bb_rows = per_test(jvm, jvm_result, ns), per_test(bb, bb_result, ns)
+        if jvm_rows is None or bb_rows is None:
+            return pair
+        differed = []
+        for test in sorted(jvm_rows.keys() | bb_rows.keys()):
+            left = bb_rows.get(test, dict(membership=False))
+            right = jvm_rows.get(test, dict(membership=False))
+            fields = ('verdict', 'assertions') if left['membership'] and right['membership'] else ('membership',)
+            differed.extend(dict(ns=ns, test=test, field=field, bb=left[field], jvm=right[field])
+                            for field in fields if left[field] != right[field])
+        pair.update(agree=not differed, skip_reason=None, differed=differed)
+    else:
         jvm_tests, bb_tests = membership(jvm), membership(bb)
         pair.update(skip_reason=None,
                     agree=(jvm_result['verdict'] == bb_result['verdict']

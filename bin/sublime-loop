@@ -1530,12 +1530,14 @@ class Loop:
             return self.check(session, names, **(options or {}))
         raise RuntimeError('use up, status, check or down')
 
-    def run_once(self, session, names, reload, perf, slowest, timings, repair_stale=False, fail_on_leak=False):
+    def run_once(self, session, names, reload, perf, slowest, timings, repair_stale=False, fail_on_leak=False, test_evidence=False):
         """One runner check!: taint while in flight, untaint on a terminal result."""
         before = fingerprint(self.root)
         self.taint.write_text('check in flight; terminal result not yet received\n')
         options = '{:reload %s :perf %s :slowest %d :timings %s}' % (
             'true' if reload else 'false', 'true' if perf else 'false', slowest, 'true' if timings else 'false')
+        if test_evidence:
+            options = options[:-1] + ' :test-evidence true}'
         if repair_stale:
             # INTENT: LOOP-STALE-REPAIR-012
             options = options[:-1] + ' :repair-stale true}'
@@ -1587,7 +1589,7 @@ class Loop:
         return receipt, before, after, terminal
 
     def check(self, session, names, repeat=1, perf=False, slowest=SLOWEST_DEFAULT, repair_stale=False,
-              fail_on_leak=False, timeout=None):
+              fail_on_leak=False, timeout=None, test_evidence=False):
         if self.run_budget is None:
             self.run_budget = run_budget(self.load()['per_core'], timeout)
         elif timeout is not None:
@@ -1606,7 +1608,7 @@ class Loop:
         self.require_aliases(session)
         if repeat == 1:
             receipt, before, _, _ = self.run_once(session, names, True, perf, slowest, REPLAY_CHECK,
-                                                  repair_stale, fail_on_leak)
+                                                  repair_stale, fail_on_leak, test_evidence)
         else:
             receipt, before = self.repeat(session, names, repeat, perf, slowest, repair_stale, fail_on_leak)
         receipt.update(source=before, generation=session['generation'],
@@ -1690,7 +1692,7 @@ class ReceiptArgumentParser(argparse.ArgumentParser):
 def parse(argv):
     parser = ReceiptArgumentParser(prog='sublime-loop')
     parser.description = ('Commands include up, status, check, down, list, reap, bb-census, '
-                          'bb-check, bb-shadow, stats and replay.')
+                          'bb-check, bb-shadow, stats, replay, parity and bb-opt-in.')
     parser.add_argument('--root', default='.', help='Clojure project root (has deps.edn)')
     parser.add_argument('--yes', action='store_true', help='reap: send signals to eligible JVMs')
     parser.add_argument('--aliases', default=None,
@@ -1718,6 +1720,7 @@ def parse(argv):
                         help='check: a test that returns while its background work is still running '
                              'fails (default: reported, verdict unchanged)')
     parser.add_argument('--runtime', choices=('bb',), help='bb-check: select babashka explicitly')
+    parser.add_argument('--test-evidence', action='store_true', help='check: include per-test parity evidence')
     parser.add_argument('--jvm-receipt', help='bb-shadow: immutable JVM wrapper receipt')
     parser.add_argument('--refresh', action='store_true', help='bb-census: probe even on a cache hit')
     parser.add_argument('--classpath-file', help='bb-census: read classpath text from this file')
@@ -1744,6 +1747,10 @@ def check_options(args):
     out['perf'] = bool(args.perf)
     if args.timeout is not None:
         out['timeout'] = args.timeout
+    if args.test_evidence:
+        if out['repeat'] != 1:
+            raise RuntimeError('--test-evidence requires a single check')
+        out['test_evidence'] = True
     if args.repair_stale:
         out['repair_stale'] = True
     if args.fail_on_leak:
@@ -1778,6 +1785,12 @@ def main(argv=None):
         index = 0 if argv[0] == 'replay' else 2
         return replay_command(argv[:index] + argv[index + 1:], Path(__file__).resolve(),
                               resolve_root, git_toplevel, default_aliases, valid_target)
+    # INTENT: LOOP-BB-PARITY-046
+    for index in (0, 2) if argv[:1] == ['--root'] else (0,):
+        if argv[index:index + 1] in (['parity'], ['bb-opt-in']):
+            from sublime_parity import main as bb_parity
+            return bb_parity(argv[index], argv[:index] + argv[index + 1:],
+                             Path(__file__).resolve(), resolve_root, default_aliases)
     args = parse(argv)
     if args.jvm_receipt is not None and args.command != 'bb-shadow':
         raise RuntimeError('--jvm-receipt requires bb-shadow')
