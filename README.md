@@ -111,6 +111,12 @@ another project, `--all --since 24h` for the last day across projects, or
 [direction document](docs/direction/2026-11-29-babashka-first-loop.md) for the
 experiment behind the loop.
 
+The report treats the selected period as the session and shows each project's first recorded JVM
+start or says `no JVM started this session`. The default period covers all recorded checks.
+
+For a project with `.bb-first` set to `auto`, `warm-jvm --root DIR` defers startup until a check needs
+the JVM. Run `warm-jvm --root DIR --force` to start it immediately.
+
 ## The idle timer
 
 A warm JVM stops by itself after 15 minutes with no check. It holds about 1 GB

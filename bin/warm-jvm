@@ -31,4 +31,36 @@ has_root=0
 for arg in "$@"; do [ "$arg" != --root ] || has_root=1; done
 [ "$has_root" -eq 1 ] || {
   echo "warm-jvm: --root DIR is required (current directory: $PWD)" >&2; exit 2; }
-exec "$loop" "$@" up
+# INTENT: LOOP-BB-LAZY-047
+# Inspect only launch options. Pass other arguments through for the loop's usual diagnostics.
+args=(); root=.; force=0; launch=1
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --force) force=1; shift; continue ;;
+    --root|--aliases|--env|--idle-minutes|--max-check-minutes)
+      if [ "$#" -ge 2 ] && [[ "$2" != --* ]]; then
+        [ "$1" != --root ] || root="${2:-.}"
+        args+=("$1" "$2"); shift 2; continue
+      fi
+      launch=0 ;;
+    --root=*) root="${1#*=}"; root="${root:-.}" ;;
+    --aliases=*|--env=*|--idle-minutes=*|--max-check-minutes=*) ;;
+    *) launch=0 ;;
+  esac
+  args+=("$1"); shift
+done
+if [ "$force" -eq 0 ] && [ "$launch" -eq 1 ]; then
+  if [[ "$root" != /* && ! -f "$root/deps.edn" ]]; then
+    if top="$(git rev-parse --show-toplevel 2>/dev/null)" && [ -f "$top/$root/deps.edn" ]; then
+      root="$top/$root"
+    fi
+  fi
+  if [ -f "$root/deps.edn" ] && root="$(CDPATH= cd -P -- "$root" 2>/dev/null && pwd -P)"; then
+    marker="$root/.bb-first"
+    if [[ -r "$marker" && -f "$marker" && $(<"$marker") =~ ^[[:space:]]*auto[[:space:]]*$ ]]; then
+      printf 'warm-jvm: bb-first auto in %s: the warm JVM starts at the first check that needs it (warm-jvm --force to start it now)\n' "$root"
+      exit 0
+    fi
+  fi
+fi
+exec "$loop" ${args[@]+"${args[@]}"} up
