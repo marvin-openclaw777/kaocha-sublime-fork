@@ -3,30 +3,118 @@
 **Adopting the warm test loop (`warm-jvm`, `test-focus`) in a repo or worktree:
 see [docs/SETUP.md](docs/SETUP.md).**
 
-**A direction being tried (2026-11-29):** route each check to babashka when its namespace loads
-there, and start a warm JVM only when a check needs one. The JVM stays the only authority, and
-nothing changes for a repository until it opts in. See
-[docs/direction/2026-11-29-babashka-first-loop.md](docs/direction/2026-11-29-babashka-first-loop.md).
+## The babashka-first loop
 
-## Focused check statistics
+```text
+test-focus some.namespace-test  (.bb-first set to auto)
+          |
+   verified in babashka?  (the list comes from parity)
+      |            |
+     yes           no
+      |            |
+ babashka, cold    warm JVM
+      +---- parity compares both runtimes. The JVM decides merges. ----+
+```
 
-`test-focus` and `sublime-loop check` append a per-user record to
-`~/.local/state/kaocha-sublime/stats.jsonl`. Set `KAOCHA_SUBLIME_STATE_DIR` to use a
-different directory. The check's usual JSON receipt, diagnostics and exit code
-remain authoritative.
+With `.bb-first` set to `auto`, `warm-jvm --root DIR` defers startup until a
+check needs the JVM. Run `warm-jvm --root DIR --force` to start it immediately.
+Lazy startup shipped in [#30](https://github.com/realgenekim/kaocha-sublime/pull/30).
 
-Run `sublime-loop stats` from a project to see its recorded checks, or
-`sublime-loop stats --all --since 24h` for the last day across projects. Add
-`--root DIR` to select a project explicitly and `--json` for structured output.
-The report uses the check receipt's wall time and the nearest-rank 90th
-percentile. It estimates memory saved at 1 GB per avoided warm JVM for up to
-15 minutes, ending earlier if that project runs a JVM check.
+1. **Keep the project as it is.** Leave `deps.edn`, Kaocha config, and test
+   files as they are. The loop reads the classpath from `clojure -Spath` with
+   the selected aliases and runs babashka with an empty config. Keep the
+   generated files under `.dev-loop/` out of Git.
+2. **The JVM decides merges.** A babashka check says so on its first line and
+   marks its receipt `authority: false`.
+   [LOOP-BB-AUTHORITY-039](docs/intent/registry.edn#L471) · [runner tests](test/test_bb_check.py)
+3. **Off by default.** The JVM serves checks by default. Opt in for this project
+   after parity passes for its current environment.
+4. **Pin one babashka version.** A missing or wrong version produces an install
+   command. In auto mode the check falls back to the JVM.
+   [LOOP-BB-PIN-042](docs/intent/registry.edn#L489) · [pin tests](test/test_bb_auto.py#L107)
+5. **Let the verified list shrink.** A disagreement in parity or shadow drops
+   the namespace. When an automatic babashka check fails to run and the same
+   JVM check passes, the selected namespaces are dropped too. Only passing
+   parity can grow the list.
+   [LOOP-BB-SHRINK-043](docs/intent/registry.edn#L495) · [fallback tests](test/test_bb_auto.py#L222)
 
-The report treats the selected period as the session and shows each project's first recorded JVM
-start or says `no JVM started this session`. The default period covers all recorded checks.
+### How a repository opts in
 
-For a project with `.bb-first` set to `auto`, `warm-jvm --root DIR` defers startup until a check needs
-the JVM. Run `warm-jvm --root DIR --force` to start it immediately.
+Run these from the project root with the loop's `bin/` on your `PATH`.
+
+1. `printf '%s\n' '1.13.224' > .bb-version` writes the exact babashka version
+   to use. Pick the version you want to verify. See the
+   [install command](docs/SETUP.md#the-babashka-first-loop) if the pin is refused.
+2. `sublime-loop bb-census` prints the share of namespaces and tests that load,
+   up to three common causes for those that fail, and a JSON receipt.
+3. `sublime-loop parity --yes-start-jvm` allows parity to start a warm JVM.
+   Parity compares test membership, verdicts, and assertion counts in eligible
+   census namespaces. It prints the result, compared and agreed namespace
+   counts, elapsed time, and any differences or unverified namespaces.
+4. `sublime-loop bb-opt-in shadow` writes `shadow` to `.bb-first` and prints
+   `Enabled Babashka shadow in …`. The JVM answers and babashka compares in the
+   background. Use `sublime-loop bb-opt-in auto` to write `auto` and print
+   `Enabled Babashka auto in …`. Auto uses babashka when every requested
+   namespace is verified and eligible. It sends other checks to the JVM.
+   Commit `.bb-version` and `.bb-first` if you want to share the setting. Each
+   checkout needs its own passing parity record. Without one, `bb-opt-in`
+   refuses to write the mode and auto routes checks to the JVM.
+
+### What does not work
+
+Babashka runs plain `clojure.test`. Use the JVM for Kaocha plugins and hooks.
+CPU-heavy tests can be slower in babashka. Use
+`test-focus --root . --runtime jvm some.namespace-test` for those.
+
+### Reading the stats
+
+A scratch project ran three auto checks after parity passed and its setup JVM
+stopped. The report path is shortened.
+
+```text
+$ sublime-loop stats
+bb: 3 checks, median 0.069 s, p90 0.127 s
+jvm: 0 checks, median n/a, p90 n/a
+shadow: 0 checks, median n/a, p90 n/a
+Served by bb: 100.0%
+Could be served by bb: 100.0%
+JVM starts avoided: 1
+GB-minutes of JVM not held: 15.00 (1 GB, Part A (Anvil, 978 MiB idle PSS after 20 checks))
+Shadow: 0 agree, 0 disagree, 0 skipped
+Shadow median JVM minus bb time: n/a
+Disagreements: 0
+Top JVM route reasons: none
+A session is the period shown (all recorded checks).
+~/…/bb-first-example: no JVM started this session
+```
+
+Median and p90 use the wall time recorded in each check. P90 is the
+nearest-rank 90th percentile. `Served by bb` counts checks answered by
+babashka. `Could be served by bb` also uses eligibility from shadow or replay.
+A shadow comparison with a matching JVM record counts once in those shares.
+The shadow breakdown shows comparisons that agreed, disagreed, or were skipped.
+
+The report counts an avoided JVM start when a babashka check begins without
+a running JVM and outside an existing avoidance window. It estimates 1 GB
+saved for up to 15 minutes or until the next recorded JVM check for that
+project. Three nearby checks count as one window in this example. In the
+same run, checking a JVM-only namespace then lowered the estimate to
+0.09 GB-minutes.
+
+The selected period is the session. The default covers all recorded checks.
+A JVM start line shows when the first start was recorded, which namespaces
+needed it, and the route reason. Otherwise, when every record shows that
+the check started no JVM, the report says `no JVM started this session`.
+
+The loop writes check records to `~/.local/state/kaocha-sublime/stats.jsonl`.
+Set `KAOCHA_SUBLIME_STATE_DIR` to use a different directory. The check's receipt
+and exit code carry its result.
+
+Run `sublime-loop stats` from the project root. Use `--root DIR` to select
+another project, `--all --since 24h` for the last day across projects, or
+`--json` for structured output. See the
+[direction document](docs/direction/2026-11-29-babashka-first-loop.md) for the
+experiment behind the loop.
 
 ## The idle timer
 

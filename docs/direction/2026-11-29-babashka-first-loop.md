@@ -45,17 +45,17 @@ test-focus some.namespace-test
       |            |
  babashka, cold    warm JVM, started only when first needed
    0.17 s            about 2 s, about 1 GB held
-      +---- a parity run compares every shared test. The JVM is the authority. ----+
+      +---- a parity run compares eligible tests. The JVM is the authority. ----+
 ```
 
-A session whose checks all load in babashka never starts a JVM.
+With lazy JVM startup, an auto session whose checks all use babashka can skip JVM startup.
 
 ## Five rules
 
 1. **No rewriting.** A project's `deps.edn`, its Kaocha config and its test files are not edited.
-   What babashka needs (a `bb.edn` that points at the project's own `deps.edn`; the list of loadable
-   namespaces) is generated into a cache folder that is not committed. A project commits two things
-   only: a pinned babashka version and an opt-in setting.
+   The loop reads the project's classpath from `clojure -Spath` with the selected aliases
+   and runs babashka with an empty config. It stores the config and namespace lists under
+   `.dev-loop/`. Commit the pinned version and the opt-in setting.
 2. **The JVM is the only authority.** A check answered by babashka says so on its first line. No merge
    gate may accept a babashka-only result.
 3. **Off by default.** A repository opts in, and only after its parity run passes.
@@ -73,12 +73,12 @@ and hooks exist only on the JVM path.
 | Piece | What | Pull request |
 |---|---|---|
 | Census | Per repository: which namespaces and tests load, and the first cause for each that does not | merged: #19, with a fix in #24 |
-| Router | `test-focus --runtime auto\|bb\|jvm\|shadow`; the first line names the runtime and why | in review: #23 (running a check in babashka); auto routing next |
-| Lazy JVM | No warm JVM until a check needs one | not started |
-| Parity | Both runtimes on every listed test; any difference in membership, verdict or assertion count fails | not started |
-| Shadow mode | The JVM answers as today; babashka runs the same check in the background and the comparison is logged. Real testing with no risk. | built, opens after #23 |
-| Replay | Past real checks run through the router, to measure on a real workload | built, opens after #23 |
-| Stats | Checks served by each runtime, JVM starts avoided, memory not held, disagreements | merged: #22 |
+| Router | `test-focus --runtime auto\|bb\|jvm\|shadow` selects the runtime or enables background comparison | merged in #23 and #27 |
+| Lazy JVM | In auto mode, `warm-jvm` defers startup until a check needs the JVM | merged in #30 |
+| Parity | Compare membership, verdict and assertion counts for eligible census namespaces before opt-in | merged in #29 |
+| Shadow mode | The JVM answers, then babashka runs the same check in the background and logs the comparison | merged in #26 |
+| Replay | Run past checks through the router to measure a real workload | merged in #28 |
+| Stats | Recorded checks by runtime, estimated JVM savings, and disagreements | merged: #22 |
 
 Already merged or landing with this: warm JVMs stop after 15 idle minutes (any use resets the timer;
 a running check is never interrupted); one check is stopped after 15 minutes; the soft-reference
