@@ -1,0 +1,253 @@
+"""Best-effort focused-check statistics and the stats CLI."""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import suppress
+from datetime import datetime, timedelta, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+from statistics import median
+import sys
+import tempfile
+
+
+# INTENT: LOOP-BB-STATS-041
+RUNTIMES = ('bb', 'jvm', 'shadow')
+JVM_GB = 1
+JVM_GB_SOURCE = 'Part A (Anvil, 978 MiB idle PSS after 20 checks)'
+IDLE_WINDOW = timedelta(minutes=15)
+FOCUS_FILE = os.environ.pop('KAOCHA_SUBLIME_FOCUS_FILE', None)
+
+
+def stats_path():
+    state = os.environ.get('KAOCHA_SUBLIME_STATE_DIR') or '~/.local/state/kaocha-sublime'
+    return Path(state).expanduser() / 'stats.jsonl'
+
+
+def encode_line(row):
+    def encode(data):
+        return (json.dumps(data, separators=(',', ':'), ensure_ascii=False,
+                           allow_nan=False) + '\n').encode('utf-8', 'backslashreplace')
+
+    payload = encode(row)
+    if len(payload) >= 4096:
+        shortened = {key: value[:256] if isinstance(value, str) else value
+                     for key, value in row.items()}
+        shortened['targets'] = [target[:128] for target in row.get('targets', [])[:4]]
+        shortened['truncated'] = True
+        payload = encode(shortened)
+        if len(payload) >= 4096:
+            raise ValueError('stats line is too large')
+    return payload
+
+
+def append_check(row):
+    """Publish a complete line in one O_APPEND write. Claim pending errors by rename."""
+    claims = []
+    try:
+        path = stats_path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for marker in path.parent.glob('stats-error-*'):
+            claim = marker.with_name('.' + marker.name)
+            with suppress(FileNotFoundError):
+                marker.rename(claim)
+                claims.append((claim, marker))
+        row = dict(row)
+        if claims:
+            row['log_errors'] = len(claims)
+        payload = encode_line(row)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK, 0o600)
+        try:
+            if os.write(fd, payload) != len(payload):
+                raise OSError('short stats write')
+        finally:
+            os.close(fd)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        for claim, marker in claims:
+            with suppress(OSError):
+                claim.rename(marker)
+        with suppress(OSError, RuntimeError):
+            fd, _ = tempfile.mkstemp(prefix='stats-error-', dir=stats_path().parent)
+            os.close(fd)
+    else:
+        for claim, _ in claims:
+            with suppress(OSError):
+                claim.unlink()
+
+
+def jvm_row(receipt, targets, running, started, env_key):
+    root = Path(receipt['root'])
+    repo = next((parent.name for parent in (root, *root.parents)
+                 if (parent / '.git').exists()), root.name)
+    return dict(at=datetime.now(timezone.utc).isoformat(), root=str(root), repo=repo,
+                runtime='jvm', route_reason=receipt.get('route_reason', 'default-jvm'),
+                targets=targets, status=receipt['status'], counts=receipt.get('counts'),
+                wall_s=receipt.get('wall_s'), jvm_running=running, jvm_started=started,
+                bb_version=None, env_key=env_key)
+
+
+def record_receipt(loop, command, targets, receipt):
+    """Called after publishing the regular receipt. test-focus includes retries and boot."""
+    if command not in ('status', 'up', 'check') or (command != 'check' and not FOCUS_FILE):
+        return
+    with suppress(OSError, RuntimeError, TypeError, ValueError, KeyError):
+        if FOCUS_FILE:
+            with open(FOCUS_FILE, 'a') as state:
+                state.write(json.dumps(dict(command=command, root=str(loop.root),
+                                            running=loop.stats_running, started=loop.stats_started,
+                                            env_key=loop.stats_env_key, targets=targets)) + '\n')
+        else:
+            append_check(jvm_row(receipt, targets, loop.stats_running, False, loop.stats_env_key))
+
+
+def record_focus(state_path, args):
+    with open(state_path) as state:
+        steps = [json.loads(line) for line in state]
+    receipt = json.load(sys.stdin)
+    if not steps:
+        return
+    receipt.setdefault('root', steps[0]['root'])
+    last = steps[-1]
+    targets = last['targets'] if last['command'] == 'check' else [
+        target for arg in args for target in arg.split(',') if target]
+    append_check(jvm_row(receipt, targets, steps[0]['running'],
+                         any(step['started'] for step in steps), last['env_key']))
+
+
+def duration(value):
+    match = re.fullmatch(r'([1-9][0-9]{0,6})([smhdw])', value)
+    if not match:
+        raise argparse.ArgumentTypeError('expected a positive duration such as 24h')
+    return timedelta(**{dict(s='seconds', m='minutes', h='hours', d='days', w='weeks')
+                        [match[2]]: int(match[1])})
+
+
+def read_checks(root, since, now):
+    with suppress(FileNotFoundError):
+        with stats_path().open(encoding='utf-8', errors='replace') as lines:
+            for line in lines:
+                with suppress(ValueError, TypeError, KeyError, OverflowError):
+                    row = json.loads(line)
+                    at = datetime.fromisoformat(row['at'])
+                    if (isinstance(row['root'], str) and row['runtime'] in RUNTIMES
+                            and (root is None or row['root'] == str(root))
+                            and at.tzinfo is not None and (since is None or now - at <= since)):
+                        yield at, row
+
+
+def report_checks(checks):
+    by_root = defaultdict(list)
+    times = {runtime: [] for runtime in RUNTIMES}
+    reasons, counts = Counter(), Counter()
+    eligible = served = disagreements = avoided = 0
+    namespaces = set()
+    memory_minutes = 0
+    for at, row in checks:
+        runtime = row['runtime']
+        counts[runtime] += 1
+        wall = row.get('wall_s')
+        if type(wall) in (int, float) and 0 <= wall < math.inf:
+            times[runtime].append(wall)
+        by_root[row['root']].append((at, row))
+        served += runtime == 'bb'
+        eligible += runtime in ('bb', 'shadow') or row.get('replay_eligible') is True
+        if runtime == 'shadow' and row.get('agree') is False:
+            disagreements += 1
+            targets = row.get('targets')
+            if isinstance(targets, list):
+                namespaces.update(t.split('/', 1)[0] for t in targets if isinstance(t, str))
+        reason = row.get('route_reason')
+        if runtime == 'jvm' and isinstance(reason, str) and reason:
+            reasons[reason] += 1
+
+    no_start = []
+    for root, rows in by_root.items():
+        if all(row.get('jvm_started') is False for _, row in rows):
+            no_start.append(root)
+        # Reverse scan finds each candidate's next JVM check in one pass.
+        next_jvm = None
+        candidates = []
+        for at, row in sorted(rows, key=lambda item: item[0], reverse=True):
+            if row['runtime'] in ('jvm', 'shadow'):
+                next_jvm = at
+            elif row.get('jvm_running') is False and row.get('jvm_started') is False:
+                candidates.append((at, min(at + IDLE_WINDOW, next_jvm or at + IDLE_WINDOW)))
+        until = None
+        for at, end in reversed(candidates):
+            if until is None or at >= until:
+                avoided += 1
+                memory_minutes += JVM_GB * (end - at).total_seconds() / 60
+                until = end
+
+    runtimes = {}
+    for runtime, samples in times.items():
+        samples.sort()
+        runtimes[runtime] = dict(checks=counts[runtime], median_s=median(samples) if samples else None,
+                                 p90_s=samples[math.ceil(.9 * len(samples)) - 1] if samples else None)
+    total = sum(counts.values())
+    return dict(runtimes=runtimes, bb_share=served / total if total else 0,
+                bb_eligible_share=eligible / total if total else 0, jvm_starts_avoided=avoided,
+                jvm_gb_minutes_not_held=round(memory_minutes, 6), jvm_gb=JVM_GB,
+                jvm_gb_source=JVM_GB_SOURCE,
+                disagreements=dict(checks=disagreements, namespaces=sorted(namespaces)),
+                jvm_route_reasons=dict(sorted(reasons.items(), key=lambda pair: (-pair[1], pair[0]))[:5]),
+                roots_without_jvm_start=sorted(no_start))
+
+
+def print_report(report):
+    def seconds(value):
+        return 'n/a' if value is None else f'{value:.3f} s'
+
+    for runtime, data in report['runtimes'].items():
+        print(f"{runtime}: {data['checks']} checks, median {seconds(data['median_s'])}, "
+              f"p90 {seconds(data['p90_s'])}")
+    print(f"Served by bb: {report['bb_share']:.1%}")
+    print(f"Could be served by bb: {report['bb_eligible_share']:.1%}")
+    print(f"JVM starts avoided: {report['jvm_starts_avoided']}")
+    print(f"GB-minutes of JVM not held: {report['jvm_gb_minutes_not_held']:.2f} "
+          f"({report['jvm_gb']} GB, {report['jvm_gb_source']})")
+    disagreement = report['disagreements']
+    names = ', '.join(disagreement['namespaces'])
+    print(f"Disagreements: {disagreement['checks']}" + (f' ({names})' if names else ''))
+    reasons = report['jvm_route_reasons']
+    print('Top JVM route reasons:' + ('' if reasons else ' none'))
+    for reason, count in reasons.items():
+        print(f'  {reason}: {count}')
+    for root in report['roots_without_jvm_start']:
+        print(f'{root}: no JVM started this session')
+
+
+def stats_command(argv, resolve_root, git_toplevel):
+    parser = argparse.ArgumentParser(prog='sublime-loop stats')
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument('--root', metavar='DIR')
+    scope.add_argument('--all', action='store_true')
+    parser.add_argument('--since', type=duration, metavar='24h')
+    parser.add_argument('--json', action='store_true')
+    args = parser.parse_args(argv)
+    cwd = Path.cwd()
+    if args.all:
+        root = None
+    elif args.root is None:
+        root = cwd if (cwd / 'deps.edn').is_file() else git_toplevel(cwd) or cwd
+    else:
+        try:
+            root = resolve_root(args.root, cwd)
+        except RuntimeError:
+            root = (cwd / args.root).resolve()
+    try:
+        report = report_checks(read_checks(root, args.since, datetime.now(timezone.utc)))
+    except (OSError, RuntimeError, ValueError) as exc:
+        parser.exit(2, f'sublime-loop stats: {exc}\n')
+    if args.json:
+        print(json.dumps(report))
+    else:
+        print_report(report)
+    return 0
+
+
+if __name__ == '__main__':
+    with suppress(OSError, RuntimeError, TypeError, ValueError, KeyError):
+        record_focus(sys.argv[1], sys.argv[2:])

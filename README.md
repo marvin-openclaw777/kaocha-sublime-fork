@@ -8,6 +8,20 @@ there, and start a warm JVM only when a check needs one. The JVM stays the only 
 nothing changes for a repository until it opts in. See
 [docs/direction/2026-11-29-babashka-first-loop.md](docs/direction/2026-11-29-babashka-first-loop.md).
 
+## Focused check statistics
+
+`test-focus` and `sublime-loop check` append a per-user record to
+`~/.local/state/kaocha-sublime/stats.jsonl`. Set `KAOCHA_SUBLIME_STATE_DIR` to use a
+different directory. The check's usual JSON receipt, diagnostics and exit code
+remain authoritative.
+
+Run `sublime-loop stats` from a project to see its recorded checks, or
+`sublime-loop stats --all --since 24h` for the last day across projects. Add
+`--root DIR` to select a project explicitly and `--json` for structured output.
+The report uses the check receipt's wall time and the nearest-rank 90th
+percentile. It estimates memory saved at 1 GB per avoided warm JVM for up to
+15 minutes, ending earlier if that project runs a JVM check.
+
 ## The idle timer
 
 A warm JVM stops by itself after 15 minutes with no check. It holds about 1 GB
