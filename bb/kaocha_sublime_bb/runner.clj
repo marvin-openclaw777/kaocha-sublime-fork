@@ -56,11 +56,15 @@
                  (catch Throwable e
                    (report {:type :error :actual e :message "Uncaught fixture exception"})))))))
     (let [{:keys [tests fail error]} @counts
-          failed? (or (zero? tests) (pos? (+ fail error)))]
-      (cond-> {:status (if failed? "fail" "pass") :counts @counts :failures @failures :tests @tests-run
+          empty-targets (sort (keep (fn [[n vars]] (when (empty? vars) n)) groups))
+          status (cond (pos? (+ fail error)) "fail"
+                       (or (seq empty-targets) (zero? tests)) "unknown"
+                       :else "pass")]
+      (cond-> {:status status :counts @counts :failures @failures :tests @tests-run
                :failures-omitted (- (+ fail error) (count @failures))}
-        failed? (assoc :stage "run")
-        (zero? tests) (assoc :error "No tests ran")))))
+        (not= status "pass") (assoc :stage "run")
+        (zero? tests) (assoc :error "No tests ran")
+        (seq empty-targets) (assoc :error (str "No tests ran for: " (str/join ", " empty-targets)))))))
 
 (defn- check [targets]
   (let [load-error (try
