@@ -139,13 +139,11 @@ class NativeRecycleTest(unittest.TestCase):
             started.append(old)
             self.assertEqual('ready', old['status'], old)
 
-            start = time.monotonic()
             result = run('test-focus', 'sample-test')
-            elapsed = time.monotonic() - start
             first = passing(result)
             self.assertEqual(old['generation'], first['generation'])
             self.assertIs(first['recycle_due'], True)
-            self.assertLess(elapsed, 10, result.stderr)
+            self.assertLess(first['recycle_retire_s'], 10, result.stderr)
 
             deadline = time.monotonic() + 5
             while True:
@@ -167,6 +165,7 @@ class NativeRecycleTest(unittest.TestCase):
             second = passing(run('test-focus', '--recycle-metaspace-mib', '0', 'sample-test'))
             self.assertNotEqual(old['generation'], second['generation'])
             self.assertEqual(previous, second['previous_exit'])
+            self.assertNotIn('recycle_retire_s', second)
             third = passing(run('test-focus', 'sample-test'))
             self.assertEqual(second['generation'], third['generation'])
             self.assertNotIn('previous_exit', third)
@@ -369,20 +368,25 @@ class RunnerLifetimeTest(Workspace):
                                                     if signal else {})), 'same', 'same', True)
                     for status, signal in zip(('fail', 'pass'), signals)
                 ]
+                # Each check run advances the clock by 12 s and retirement takes 0.125 s.
                 with mock.patch.object(loop, 'load_session', return_value=(session, None)), \
                         mock.patch.object(loop, 'run_once', side_effect=runs) as run, \
-                        mock.patch.object(loop, 'evaluate') as evaluate:
+                        mock.patch.object(loop, 'evaluate') as evaluate, \
+                        mock.patch.object(loop, 'clock',
+                                          side_effect=lambda: 12 * run.call_count + 0.125 * evaluate.call_count):
                     receipt = loop.command('check', ['a.core-test'], {'repeat': 2})
                 self.assertEqual(2, run.call_count)
                 self.assertEqual(2, receipt['repeat']['runs'])
                 self.assertEqual(signals[-1], receipt.get('recycle_due', False))
                 if signals[-1]:
                     self.assertEqual(302, receipt['metaspace_mib'])
+                    self.assertEqual(0.125, receipt['recycle_retire_s'])
                     evaluate.assert_called_once_with(
                         session, '(' + cli.RUNNER_NS + '/recycle-after-check!)', timeout=10, margin=0)
                 else:
                     evaluate.assert_not_called()
                     self.assertNotIn('metaspace_mib', receipt)
+                    self.assertNotIn('recycle_retire_s', receipt)
 
     # INTENT-TEST: LOOP-RECYCLE-REPLY-049
     def test_recycle_transport_failure_keeps_receipt(self):
@@ -392,9 +396,10 @@ class RunnerLifetimeTest(Workspace):
         for error in (cli.Unverified('identity unavailable', {}), subprocess.TimeoutExpired('eval', 1)):
             with self.subTest(error=error), \
                     mock.patch.object(loop, 'load_session', return_value=(session, None)), \
-                    mock.patch.object(loop, 'check', return_value=receipt), \
-                    mock.patch.object(loop, 'evaluate', side_effect=error), redirect_stderr(io.StringIO()):
-                self.assertEqual(receipt, loop.command('check', ['a.core-test']))
+                    mock.patch.object(loop, 'check', return_value=receipt.copy()), \
+                    mock.patch.object(loop, 'evaluate', side_effect=error), \
+                    mock.patch.object(loop, 'clock', side_effect=[0, 0.25]), redirect_stderr(io.StringIO()):
+                self.assertEqual(dict(receipt, recycle_retire_s=0.25), loop.command('check', ['a.core-test']))
 
     # INTENT-TEST: LOOP-RECYCLE-METASPACE-048
     def test_recycle_timeout_warns_once_and_keeps_receipt(self):
@@ -407,11 +412,12 @@ class RunnerLifetimeTest(Workspace):
                     (self.run_dir / 'exit.json').write_text(json.dumps(
                         {'generation': GEN, 'reason': 'recycle-metaspace'}))
                 with mock.patch.object(loop, 'load_session', return_value=(session, None)), \
-                        mock.patch.object(loop, 'check', return_value=receipt), \
+                        mock.patch.object(loop, 'check', return_value=receipt.copy()), \
                         mock.patch.object(cli.subprocess, 'run',
                                           side_effect=subprocess.TimeoutExpired('eval', 10)) as client, \
+                        mock.patch.object(loop, 'clock', side_effect=[0, 10]), \
                         redirect_stderr(io.StringIO()) as stderr:
-                    self.assertEqual(receipt, loop.command('check', ['a.core-test']))
+                    self.assertEqual(dict(receipt, recycle_retire_s=10), loop.command('check', ['a.core-test']))
                 self.assertEqual(10, client.call_args.kwargs['timeout'])
                 command = client.call_args.args[0]
                 self.assertEqual('10000', command[command.index('--timeout') + 1])

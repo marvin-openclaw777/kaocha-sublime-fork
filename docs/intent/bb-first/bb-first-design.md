@@ -228,7 +228,9 @@ when the threshold is reached. For repeats the launcher uses the final run's sam
 waits for all runs before requesting retirement. A check below the threshold requires no
 retirement request (LOOP-RECYCLE-REPLY-049). The launcher allows 10 seconds for the
 retirement request. If the client times out, the launcher reports it once on stderr
-and returns the completed check receipt (LOOP-RECYCLE-METASPACE-048).
+and returns the completed check receipt. For each attempted retirement request, the
+receipt includes `recycle_retire_s`, the elapsed seconds spent on that request
+(LOOP-RECYCLE-METASPACE-048).
 
 A stats session is the period of recorded checks selected by `--since`, or the entire available log by
 default. Per root, the summary shows the first recorded start with its time, selected namespaces and route

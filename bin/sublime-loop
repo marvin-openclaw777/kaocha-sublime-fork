@@ -1577,9 +1577,13 @@ class Loop:
                 # The transport reply (including every run in a repeat) arrived while we
                 # held the CLI lock. The runner may now retire before the next check.
                 # INTENT: LOOP-RECYCLE-METASPACE-048
+                retire_started = self.clock()
                 try:
-                    self.evaluate(session, '(' + RUNNER_NS + '/recycle-after-check!)',
-                                  timeout=RECYCLE_RETIRE_TIMEOUT_S, margin=0)
+                    try:
+                        self.evaluate(session, '(' + RUNNER_NS + '/recycle-after-check!)',
+                                      timeout=RECYCLE_RETIRE_TIMEOUT_S, margin=0)
+                    finally:
+                        receipt['recycle_retire_s'] = self.clock() - retire_started
                 except Exception as exc:
                     if isinstance(exc.__cause__, subprocess.TimeoutExpired):
                         print(f'sublime-loop: metaspace retirement request timed out after '
