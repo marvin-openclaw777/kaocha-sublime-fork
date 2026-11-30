@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import fcntl
 import hashlib
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ from zipfile import BadZipFile, ZipFile
 # INTENT: LOOP-BB-CENSUS-040
 BB_SCHEMA = 4
 SOURCE_SUFFIXES = ('.bb', '.clj', '.cljc')
-SourceFiles = namedtuple('SourceFiles', 'paths links_skipped')
+SourceFiles = namedtuple('SourceFiles', 'paths_by_root links_skipped')
 LITERALS = re.compile(r'"(?:[^"\\]|\\.)*"|\\(?:[A-Za-z0-9_]+|.)|;[^\n]*', re.S)
 TEST_FORM = re.compile(r'\(\s*(?:[^\s()/]+/)?(?:deftest|defspec)(?=[\s,])')
 CAUSE_RULES = (
@@ -92,7 +93,7 @@ def digest(*parts):
     return result.hexdigest()
 
 def source_files(classpath, *, cache=None):
-    paths, errors, visited = [], [], set()
+    paths_by_root, errors = {}, []
     links_skipped = 0
 
     def visit(path):
@@ -110,8 +111,10 @@ def source_files(classpath, *, cache=None):
         return True
 
     for root in classpath:
+        visited = set()
         if root == cache or not visit(root):
             continue
+        paths = paths_by_root[root] = []
         for parent, folders, files in os.walk(root, followlinks=True, onerror=errors.append):
             folder = Path(parent)
             folders[:] = [name for name in sorted(folders) if folder / name != cache and visit(folder / name)]
@@ -123,7 +126,7 @@ def source_files(classpath, *, cache=None):
                         paths.append(path)
                 except OSError as exc:
                     errors.append(exc)
-    return SourceFiles(paths, links_skipped), errors
+    return SourceFiles(paths_by_root, links_skipped), errors
 
 def source_unreadable(errors):
     return CensusError('source-unreadable', '; '.join(str(error) for error in errors[:5]))
@@ -142,14 +145,16 @@ def census_key(env_key, paths, jars=()):
         fingerprints.append(digest(jar, info.st_size, info.st_mtime_ns))
     return digest(env_key, *fingerprints)
 
-def discover(command, root, directories, paths):
+def discover(command, root, paths_by_root):
     # Within a classpath entry bb prefers .bb, then .clj, then .cljc.
-    sources = sorted((p for p in paths if p.suffix in SOURCE_SUFFIXES),
-                     key=lambda p: (SOURCE_SUFFIXES.index(p.suffix), p))
-    files = list(dict.fromkeys(str(p.relative_to(root)) for directory in directories
-                               if directory.is_relative_to(root) for p in sources if p.is_relative_to(directory)))
+    files = {}
+    for directory, paths in paths_by_root.items():
+        if directory.is_relative_to(root):
+            sources = sorted((p for p in paths if p.suffix in SOURCE_SUFFIXES),
+                             key=lambda p: (SOURCE_SUFFIXES.index(p.suffix), p))
+            files.update(dict.fromkeys(str(p.relative_to(root)) for p in sources))
     output = command_output([*command, '-e', NS_READER], 'ns-reader-failed', 30,
-                            root=root, stdin_text=json.dumps(files))
+                            root=root, stdin_text=json.dumps(list(files)))
     try:
         names = json.loads(output)
     except ValueError as exc:
@@ -299,7 +304,7 @@ def census(root, aliases, args):
         if errors:
             raise source_unreadable(errors)
         try:
-            key = census_key(env_key, sources.paths, jars)
+            key = census_key(env_key, chain.from_iterable(sources.paths_by_root.values()), jars)
         except OSError as exc:
             raise source_unreadable([exc]) from exc
         if not args.refresh:
@@ -312,7 +317,7 @@ def census(root, aliases, args):
                     return report(root, result_path, previous, True, sources.links_skipped)
         command = [binary, '--config', str(config), '--classpath']
         try:
-            rows = discover([*command, ''], root, directories, sources.paths)
+            rows = discover([*command, ''], root, sources.paths_by_root)
         except OSError as exc:
             raise source_unreadable([exc]) from exc
         origin = library_lookup(root, entries, jars)

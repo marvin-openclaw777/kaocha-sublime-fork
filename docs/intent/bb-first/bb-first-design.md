@@ -155,3 +155,9 @@ unreadable directories). This contract ends that class.
   - a symlink cycle terminates, with `links_skipped` ≥ 1;
   - an unreadable subdirectory gives unknown. Skip that test when running as root, where permissions do not apply.
 - Python 3.10 coverage in CI stays a follow-up; the reviewers are the CI today.
+- **Amendment (round 6, after a Codex finding on 7851556):** the visited set is **per classpath root**, not global. Each
+  root is walked in full under its own path, as the classpath names it, and `(st_dev, st_ino)` stops cycles only inside
+  that root. Two roots that reach the same files both report them: discovery dedupes by namespace name, keeping the
+  first project-visible path in classpath order, and the key lists each path as found. Regression test: classpath
+  `/external:/project/src`, where `/project/src` is a symlink to `/external`, in both orders; namespaces are found and
+  `status` is `ok` in both.
