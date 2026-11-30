@@ -376,15 +376,20 @@ class RunnerLifetimeTest(Workspace):
     # INTENT-TEST: LOOP-RUNNER-LIFETIME-023
     def test_cli_record_lock_is_in_the_runner_state_dir(self):
         lock_paths = []
-        lockf = cli.fcntl.lockf
+        real = {name: getattr(cli.fcntl, name) for name in ('flock', 'lockf')}
 
-        def capture(lock, operation):
-            lock_paths.append(Path(lock.name))
-            return lockf(lock, operation)
+        def capture(name):
+            def lock_call(lock, operation):
+                lock_paths.append(Path(lock.name))
+                return real[name](lock, operation)
+            return lock_call
 
-        with mock.patch.object(cli.fcntl, 'lockf', side_effect=capture):
+        # macOS takes flock alone (LOOP-MAC-LOCK-037), Linux both: every call must name the state-dir lock.
+        with mock.patch.object(cli.fcntl, 'flock', side_effect=capture('flock')), \
+                mock.patch.object(cli.fcntl, 'lockf', side_effect=capture('lockf')):
             self.invoke('status')
-        self.assertEqual([self.run_dir / 'lock'], lock_paths)
+        self.assertTrue(lock_paths)
+        self.assertEqual({self.run_dir / 'lock'}, set(lock_paths))
 
 
 class FingerprintTest(Workspace):
@@ -978,6 +983,51 @@ class BootBudgetTest(Workspace):
             receipt, code = self.invoke('down')
             self.assertEqual(('stopped', 0, 479), (receipt['status'], code, receipt['queue_s']))
 
+    # INTENT-TEST: LOOP-MAC-LOCK-037
+    def test_native_exclusive_runner_lock_is_obtainable(self):
+        lock_path = self.run_dir / 'lock'
+        lock_path.touch()
+        with lock_path.open('r+') as lock:
+            cli.lock_runner_exclusive(lock)
+
+    # INTENT-TEST: LOOP-MAC-LOCK-037
+    def test_native_exclusive_runner_lock_excludes_both_lock_kinds(self):
+        lock_path = self.run_dir / 'lock'
+        lock_path.touch()
+        for kind in ('flock', 'lockf'):
+            with self.subTest(holder=kind):
+                holder = subprocess.Popen(
+                    [sys.executable, '-c',
+                     'import fcntl, sys, time\n'
+                     f'f = open({str(lock_path)!r}, "r+")\n'
+                     f'fcntl.{kind}(f, fcntl.LOCK_EX)\n'
+                     'print("held", flush=True)\n'
+                     'sys.stdin.read()\n'],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                try:
+                    self.assertEqual('held', holder.stdout.readline().strip())
+                    with lock_path.open('r+') as lock, self.assertRaises(BlockingIOError):
+                        cli.lock_runner_exclusive(lock)
+                finally:
+                    holder.stdin.close()
+                    holder.wait(10)
+                    holder.stdout.close()
+
+    # INTENT-TEST: LOOP-MAC-LOCK-037
+    def test_macos_exclusive_runner_lock_takes_flock_alone(self):
+        calls = []
+        with mock.patch.object(cli.sys, 'platform', 'darwin'), \
+                mock.patch.object(cli.fcntl, 'flock', lambda f, op: calls.append(('flock', op))), \
+                mock.patch.object(cli.fcntl, 'lockf', lambda f, op: calls.append(('lockf', op))):
+            cli.lock_runner_exclusive(object())
+        self.assertEqual([('flock', cli.fcntl.LOCK_EX | cli.fcntl.LOCK_NB)], calls)
+        calls.clear()
+        with mock.patch.object(cli.sys, 'platform', 'linux'), \
+                mock.patch.object(cli.fcntl, 'flock', lambda f, op: calls.append(('flock', op))), \
+                mock.patch.object(cli.fcntl, 'lockf', lambda f, op: calls.append(('lockf', op))):
+            cli.lock_runner_exclusive(object())
+        self.assertEqual(['flock', 'lockf'], [name for name, _ in calls])
+
     # INTENT-TEST: LOOP-LOCK-TIMEOUT-028
     def test_a_lock_timeout_emits_an_unknown_receipt(self):
         latest = self.run_dir / 'last-result.json'
@@ -995,7 +1045,8 @@ class BootBudgetTest(Workspace):
                     self.assertLess(now, 500)
                     now += 1
 
-                with mock.patch.object(cli.fcntl, busy_lock, side_effect=busy), \
+                with mock.patch.object(cli.sys, 'platform', 'linux'), \
+                        mock.patch.object(cli.fcntl, busy_lock, side_effect=busy), \
                         mock.patch.object(cli.time, 'monotonic', side_effect=lambda: now), \
                         mock.patch.object(cli.time, 'sleep', side_effect=sleep), \
                         mock.patch.object(cli.Loop, 'command') as command:

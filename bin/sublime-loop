@@ -796,6 +796,16 @@ def runner_disposition(row, now, *, locked=False):
                 disposition='idle-past-ttl' if expired else 'live')
 
 
+def lock_runner_exclusive(file):
+    """Take the runner lock exclusively, without blocking; raise BlockingIOError when held."""
+    # INTENT: LOOP-MAC-LOCK-037
+    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if sys.platform != 'darwin':
+        # Linux keeps flock and fcntl locks separate, so hold both. On macOS they are one lock:
+        # a second exclusive call from this process fails, and flock already excludes both kinds.
+        fcntl.lockf(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 @contextmanager
 def reap_target(pid):
     if sys.platform == 'linux':
@@ -839,8 +849,7 @@ def reap_runner(row, yes, ps, target, clock, sleep, now, *, read=read_argv, star
             if disposition == 'idle-past-ttl' and not check_locked:
                 return report('skipped')
             if lock is not None:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_runner_exclusive(lock)
             for sig, timeout in ((signal.SIGTERM, 10), (signal.SIGKILL, 1)):
                 if runner_disposition(row, now(), locked=lock is not None)['disposition'] != disposition or not still_same():
                     return report('skipped')
@@ -1762,8 +1771,7 @@ def main(argv=None):
     with (loop.run / 'lock').open('a') as lock:
         while True:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_runner_exclusive(lock)
                 break
             except (BlockingIOError, PermissionError):
                 # INTENT: LOOP-LOCK-TIMEOUT-028

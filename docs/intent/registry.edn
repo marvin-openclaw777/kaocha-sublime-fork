@@ -442,4 +442,11 @@
    :misreadings ["This fixes a leak in Kaocha. The retained classes come from Clojure's class cache." "The flag changes test verdicts. The 200 measured checks had identical verdicts."]
    :boundaries ["Warm runner startup" "The cold test gate keeps its existing JVM options" "The Java launch parser still identifies the warm runner"]
    :tests [:test_warm_launch_passes_soft_reference_flag_once :test_native_ps_columns_match_runner_parser]
-   :rationale "docs/observations/2026-11-29-reload-growth-is-clojure-classcache.md: sampled metaspace peak over 200 reloads fell from 1,217 MiB to 299 MiB with identical verdicts and assertion counts."}]}
+   :rationale "docs/observations/2026-11-29-reload-growth-is-clojure-classcache.md: sampled metaspace peak over 200 reloads fell from 1,217 MiB to 299 MiB with identical verdicts and assertion counts."}
+  {:id :LOOP-MAC-LOCK-037 :status :active
+   :ears "When a command, reap or inventory takes the runner lock exclusively, a single process with no other holder shall obtain it on every supported platform. On Linux it shall hold both flock and fcntl locks. On macOS, where flock and fcntl locks are one lock, it shall hold flock alone, which still excludes a holder of either kind in another process."
+   :misreadings ["Taking flock and then lockf is portable." "On macOS one lock kind leaves a holder of the other kind unexcluded." "A lock timeout on macOS means another process holds the lock."]
+   :boundaries ["Fresh lock file, no other holder" "Another process holds flock" "Another process holds an fcntl lock (the runner JVM FileChannel lock)" "Shared inventory locks are unchanged"]
+   :tests [:test_native_exclusive_runner_lock_is_obtainable :test_native_exclusive_runner_lock_excludes_both_lock_kinds :test_macos_exclusive_runner_lock_takes_flock_alone
+           :test_reaps_a_superseded_generation :test_old_runner_without_session_is_reapable_when_lock_is_free :test_a_launcher_that_exits_after_the_classpath_is_an_exited_failure]
+   :rationale "ks-rnl: from #8 on, every sublime-loop command on macOS waited out LOCK_WAIT_S because flock(EX) then lockf(EX) on one file returns EAGAIN on Darwin. The CI gates run on Linux, so they never saw it."}]}
