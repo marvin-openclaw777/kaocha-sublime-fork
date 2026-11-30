@@ -751,6 +751,7 @@
           (fn []
             (let [watchdog (#'runner/start-watchdog! nil)]
               (try
+                (is (.isFile (io/file dir "check.lock")))
                 (is (= true (deref recovered 5000 :timeout)))
                 (finally
                   (.setUncaughtExceptionHandler watchdog
@@ -765,28 +766,39 @@
           (.delete file))))))
 
 ;; INTENT-TEST: LOOP-RUNNER-LIFETIME-023
+;; INTENT-TEST: LOOP-IDLE-RESET-033
 (deftest watchdog-waits-for-the-check
-  (let [clock (atom 1000)
-        activity (atom {:last-activity 0})
-        entered (promise)
+  (let [ttl 900000
+        clock (atom 0)
+        activity (atom {:session (io/file "session.json") :last-activity 0})
+        thread (promise)
+        sampled (promise)
         exits (atom [])
-        tick (fn []
-               (deliver entered true)
-               (runner/watchdog-tick! activity #(deref clock) (constantly true) 1000
-                                      #(swap! exits conj %)))]
-    (let [watchdog (locking runner/runner-lock
-                     (let [task (future (tick))]
-                       (is (= true (deref entered 1000 false)))
-                       (is (= ::blocked (deref task 50 ::blocked)))
-                       (is (empty? @exits))
-                       (swap! activity assoc :last-activity @clock)
-                       task))]
-      (is (nil? (deref watchdog 1000 ::blocked)))
-      (is (empty? @exits)))
-    (reset! clock 2000)
-    (tick)
-    (is (= [{:reason :idle-ttl :idle_s 1.0}] @exits))))
-
+        tick #(runner/watchdog-tick! activity (fn [] (deliver sampled true) @clock)
+                                     (constantly true) ttl (fn [exit] (swap! exits conj exit)))]
+    (with-redefs-fn {#'runner/lifetime activity
+                     #'runner/monotonic-ms (fn [] @clock)
+                     #'runner/own-session? (constantly false)}
+      (fn []
+        (let [watchdog (#'runner/with-check-activity
+                        (fn []
+                          (reset! clock (+ ttl 60000))
+                          (let [task (future (deliver thread (Thread/currentThread)) (tick))
+                                worker (deref thread 1000 nil)
+                                deadline (+ (System/nanoTime) 1000000000)]
+                            (when worker
+                              (while (and (not (realized? sampled))
+                                          (not= Thread$State/BLOCKED (.getState worker))
+                                          (< (System/nanoTime) deadline))
+                                (Thread/yield)))
+                            (is (false? (realized? sampled)) "watchdog cannot sample an in-flight check")
+                            (is (= Thread$State/BLOCKED (some-> worker .getState)))
+                            task)))]
+          (is (nil? (deref watchdog 1000 ::blocked)))
+          (is (empty? @exits))
+          (swap! clock + ttl)
+          (tick)
+          (is (= [{:reason :idle-ttl :idle_s 900.0}] @exits)))))))
 
 ;; INTENT-TEST: LOOP-RUNNER-LIFETIME-023
 (deftest watchdog-requires-consecutive-missing-root-samples
@@ -857,3 +869,65 @@
         (.destroyForcibly child)
         (doseq [f (reverse (file-seq dir))]
           (.delete f))))))
+
+;; INTENT-TEST: LOOP-IDLE-RESET-033
+(deftest idle-period-restarts-at-check-entry-and-exit
+  (let [minute #(* % 60000)
+        clock (atom 0)
+        activity (atom {:session (io/file "session.json") :last-activity 0})
+        tick #(runner/watchdog-tick! activity (fn [] @clock) (constantly true) (minute 15) :reason)]
+    (with-redefs-fn {#'runner/lifetime activity
+                     #'runner/monotonic-ms (fn [] @clock)
+                     #'runner/own-session? (constantly false)
+                     #'runner/check-channel (constantly nil)}
+      (fn []
+        (reset! clock (minute 14))
+        (#'runner/with-check-activity
+         (fn []
+           (is (= (minute 14) (:last-activity @activity)))
+           (reset! clock (minute 22))))
+        (is (= (minute 22) (:last-activity @activity)))
+        (reset! clock (dec (minute 37)))
+        (is (nil? (tick)))
+        (reset! clock (minute 37))
+        (is (= :idle-ttl (tick)))
+        (reset! activity {:last-activity 0})
+        (reset! clock (minute 15))
+        (is (= :idle-ttl (tick)))))))
+
+;; INTENT-TEST: LOOP-IDLE-RESET-033
+(deftest retirement-refuses-the-next-check
+  (let [activity (atom {:last-activity 0})]
+    (with-redefs-fn {#'runner/lifetime activity}
+      (fn []
+        (runner/watchdog-tick! activity (constantly 900000) (constantly true) 900000
+                               (fn [_] (swap! activity assoc :exiting? true)))
+        (is (= "lifetime" (:stage (#'runner/with-check-activity
+                                   #(throw (AssertionError. "check ran after retirement"))))))))))
+
+;; INTENT-TEST: LOOP-IDLE-RESET-033
+(deftest idle-default-is-fifteen-minutes
+  (let [key "dev.loop.idle-minutes"
+        previous (System/clearProperty key)]
+    (try
+      (is (= 15 (#'runner/idle-minutes)))
+      (finally (when previous (System/setProperty key previous))))))
+
+;; INTENT-TEST: LOOP-IDLE-RESET-033
+(deftest runner-check-lock-is-visible-to-inventory
+  (let [file (java.io.File/createTempFile "runner-check-lock" ".lock")
+        activity (atom {:check-lock file})
+        try-lock #(let [child (.start (ProcessBuilder.
+                                      ["python3" "-c"
+                                       (str "import fcntl, sys\n"
+                                            "with open(sys.argv[1]) as lock:\n"
+                                            "    try: fcntl.lockf(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
+                                            "    except (BlockingIOError, PermissionError): sys.exit(7)\n")
+                                       (str file)]))]
+                    (.waitFor child))]
+    (try
+      (with-redefs-fn {#'runner/lifetime activity}
+        (fn []
+          (is (= 7 (#'runner/with-check-activity try-lock)))
+          (is (zero? (try-lock)))))
+      (finally (.delete file)))))

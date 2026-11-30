@@ -3,6 +3,23 @@
 **Adopting the warm test loop (`warm-jvm`, `test-focus`) in a repo or worktree:
 see [docs/SETUP.md](docs/SETUP.md).**
 
+## The idle timer
+
+A warm JVM stops by itself after 15 minutes with no check. It holds about 1 GB
+(978 MB measured while idle), and the number of JVMs that fit limits how many
+worktrees you can keep warm on a laptop. Every check restarts the timer at entry
+and again when it ends. The idle timer never interrupts a running check.
+`sublime-loop status` and `sublime-loop list` leave the timer alone.
+
+Set `--idle-minutes N` when starting a new JVM with `warm-jvm --root DIR` or
+`sublime-loop --root DIR up`. Use `--idle-minutes 0` to disable it.
+`sublime-loop list` shows the idle time and time remaining, or that a check is in
+flight. After an idle exit, `sublime-loop --root DIR status` shows `previous_exit`
+until the next boot archives it. With an explicit root, `test-focus` reports why
+the JVM stopped when it cold-starts.
+
+See the [reload memory observations](docs/observations/2026-11-29-reload-growth-is-clojure-classcache.md).
+
 Experimental plugins for **Kaocha 1.91.1392**, Clojure 1.12, Java 17+:
 atomic run receipts, conservative affected namespace selection, and an agent reporter
 with content-bound status. Exact agent image attestation currently requires Linux

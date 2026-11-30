@@ -189,12 +189,24 @@
       (catch Exception e
         (.println System/err (str "DEV_LOOP_ACTIVITY could not update state: " (.getMessage e)))))))
 
+;; INTENT: LOOP-IDLE-RESET-033
+(defn- check-channel []
+  (when-let [file (:check-lock @lifetime)]
+    (.getChannel (RandomAccessFile. file "rw"))))
+
 (defn- with-check-activity [run]
   (locking runner-lock
-    (if (:exiting? @lifetime)
-      {:status "unknown" :stage "lifetime" :exit 2 :error "warm runner is exiting"}
-      (try (touch-activity!) (run)
-           (finally (touch-activity!))))))
+    (let [refusal {:status "unknown" :stage "lifetime" :exit 2 :error "warm runner is exiting"}
+          active (fn []
+                   (try (touch-activity!) (run)
+                        (finally (touch-activity!))))]
+      (if (:exiting? @lifetime)
+        refusal
+        (if-let [channel (check-channel)]
+          (with-open [channel channel
+                      lock (.lock channel)]
+            (active))
+          (active))))))
 
 (defn watchdog-tick! [activity clock root-exists? ttl-ms exit-fn]
   (locking runner-lock
@@ -210,6 +222,9 @@
   (Files/move (.toPath ^java.io.File from) (.toPath ^java.io.File to)
               (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING])))
 
+(defn- idle-minutes []
+  (Long/parseLong (System/getProperty "dev.loop.idle-minutes" "15")))
+
 (defn- watchdog-step! [dir generation activity clock root-exists? ttl-ms channel shutdown!]
   (when-let [[lock exit] (watchdog-tick! activity clock root-exists? ttl-ms
                                         (fn [exit]
@@ -222,7 +237,8 @@
         (let [session (io/file dir "session.json")]
           (when (own-session? session generation)
             (let [temp (io/file dir "exit.tmp")]
-              (spit temp (write-json (assoc exit :at (str (Instant/now)) :generation generation)))
+              (spit temp (write-json (assoc exit :at (str (Instant/now)) :generation generation
+                                            :idle_minutes (idle-minutes))))
               (move-state! temp (io/file dir "exit.json")))
             (move-state! session (io/file dir "session.exited.json"))))
         (finally (shutdown!))))))
@@ -231,9 +247,12 @@
 
 (defn- start-watchdog! [server]
   (let [dir (io/file (:root identity-data) ".dev-loop")
-        ttl-ms (.toMillis TimeUnit/MINUTES (Long/parseLong (System/getProperty "dev.loop.idle-minutes" "60")))
-        channel (.getChannel (RandomAccessFile. (io/file dir "lock") "rw"))]
-    (reset! lifetime {:session (io/file dir "session.json") :last-activity (monotonic-ms)})
+        ttl-ms (.toMillis TimeUnit/MINUTES (idle-minutes))
+        channel (.getChannel (RandomAccessFile. (io/file dir "lock") "rw"))
+        check-lock (io/file dir "check.lock")]
+    (.createNewFile check-lock)
+    (reset! lifetime {:session (io/file dir "session.json") :check-lock check-lock
+                      :last-activity (monotonic-ms)})
     (doto (Thread.
            (fn []
              (while true

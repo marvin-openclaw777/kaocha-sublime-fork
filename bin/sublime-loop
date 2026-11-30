@@ -36,7 +36,7 @@ RUNNER_NS = 'kaocha-sublime.runner'
 GENERATION_PROP = '-Ddev.loop.generation='
 ROOT_PROP = '-Ddev.loop.root='
 IDLE_PROP = '-Ddev.loop.idle-minutes='
-DEFAULT_IDLE_MINUTES = 60
+DEFAULT_IDLE_MINUTES = 15
 LIBRARY_ALIAS = ':kaocha-sublime/library'
 # What kaocha-sublime.runner needs beyond the library's own deps.edn (Clojure, Kaocha).
 # Pinned here, in a fingerprinted file, so a version change forces a JVM restart.
@@ -710,15 +710,30 @@ def runner_rows(output, read=read_argv, start=runner_start):
                 gens, roots, idles = ([arg[len(prop):] for arg in options if arg.startswith(prop) or arg == prop[:-1]]
                                      for prop in (GENERATION_PROP, ROOT_PROP, IDLE_PROP))
                 if (len(gens) == len(roots) == 1 and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', gens[0])
-                        and os.path.isabs(roots[0]) and (not idles or len(idles) == 1 and re.fullmatch(r'[0-9]{1,6}', idles[0]))):
+                        and os.path.isabs(roots[0]) and (not idles or len(idles) == 1 and re.fullmatch(r'[0-9]{1,19}', idles[0])
+                             and int(idles[0]) < 2**63)):
                     generation, root, ttl = gens[0], roots[0], idles[0] if idles else None
                     identity = (ticks, tuple(argv))
         yield {'pid': int(pid), 'start': ' '.join(fields[1:6]), 'age': age, 'rss_kib': int(rss),
                'generation': generation, 'root': root, 'idle_minutes': int(ttl) if ttl is not None else None,
                '_identity': identity}
 
+# INTENT: LOOP-IDLE-RESET-033
+@contextmanager
+def inventory_check_lock(state):
+    try:
+        file = (state / 'check.lock').open('r')
+    except FileNotFoundError:
+        yield False
+    else:
+        with file:
+            fcntl.lockf(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            yield True
+
+
 def runner_disposition(row, now, *, locked=False):
-    row = dict(row, idle_s=None, owner=None, disposition='unverifiable')
+    row = dict(row, idle_s=None, owner=None, disposition='unverifiable',
+               stops_in_s=None, check_in_flight=False)
     if not row['generation']:
         return row
     root = Path(row['root'])
@@ -760,8 +775,19 @@ def runner_disposition(row, now, *, locked=False):
     if session.get('pid') != row['pid']:
         return row
     ttl = row['idle_minutes']
-    expired = ttl and idle >= 60 * ttl and not (state / 'tainted').exists()
-    return dict(row, owner=session.get('owner'), idle_s=round(idle, 1),
+    busy = False
+    idle_proven = locked
+    if not locked:
+        try:
+            with inventory_check_lock(state) as held:
+                idle_proven = held
+        except (BlockingIOError, PermissionError):
+            busy = True
+        except OSError:
+            return row
+    expired = ttl and idle >= 60 * ttl and idle_proven and not (state / 'tainted').exists()
+    return dict(row, owner=session.get('owner'), idle_s=round(idle, 1), check_in_flight=busy,
+                stops_in_s=max(0, 60 * ttl - round(idle, 1)) if ttl is not None and not expired else None,
                 disposition='idle-past-ttl' if expired else 'live')
 
 
@@ -799,9 +825,14 @@ def reap_runner(row, yes, ps, target, clock, sleep, now, *, read=read_argv, star
     disposition = row['disposition']
     if disposition not in REAPABLE or not yes:
         return report('would-reap' if disposition in REAPABLE else 'skipped')
-    lock_path = Path(row['root']) / '.dev-loop' / 'lock'
+    state = Path(row['root']) / '.dev-loop'
+    missing = disposition == 'orphan-root-gone'
     try:
-        with (nullcontext() if disposition == 'orphan-root-gone' else lock_path.open('r+')) as lock, target(row['pid']) as send:
+        with (nullcontext() if missing else (state / 'lock').open('r+')) as lock, \
+                (nullcontext() if missing else inventory_check_lock(state)) as check_locked, \
+                target(row['pid']) as send:
+            if disposition == 'idle-past-ttl' and not check_locked:
+                return report('skipped')
             if lock is not None:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -834,6 +865,17 @@ def inventory_command(args, argv):
     status = 'unknown' if any(row.get('action') == 'unconfirmed' for row in rows) else 'ready'
     for row in rows:
         row.pop('_identity', None)
+        if args.command == 'list':
+            if row['check_in_flight']:
+                detail = 'check in flight'
+            elif row['idle_minutes'] == 0:
+                detail = 'no idle timer'
+            elif row['stops_in_s'] is not None or row['disposition'] == 'idle-past-ttl':
+                remaining = math.ceil((row['stops_in_s'] or 0) / 60)
+                detail = f"idle for {int(row['idle_s'] // 60)} min, stops in {remaining} min"
+            else:
+                detail = row['disposition']
+            print(f"pid={row['pid']} root={row['root']} {detail}", file=sys.stderr)
     print(json.dumps({'schema': 'dev-loop.v1', 'status': status, 'runners': rows}))
     return 0 if status == 'ready' else 2
 
@@ -1384,6 +1426,11 @@ class Loop:
                 tmp.replace(self.session_path)
                 self.taint.unlink(missing_ok=True)
                 self.attest(session, spawned=True)
+                timer = (f"stops by itself after {self.idle_minutes} minutes with no check. "
+                         "Every check resets the timer; a running check is never interrupted by it. "
+                         "Change with --idle-minutes N." if self.idle_minutes else
+                         "has no idle timer (--idle-minutes 0).")
+                print("This warm JVM " + timer, file=sys.stderr)
                 return session, stale
             exit_code = process.poll()
             if exit_code is not None or remaining <= 0:
@@ -1598,7 +1645,7 @@ def parse(argv):
     parser.add_argument('--env', action='append', default=[], metavar='KEY=VALUE',
                         help='extra runner env; {state_dir} expands to <root>/.dev-loop')
     parser.add_argument('--idle-minutes', type=idle_minutes_arg, default=DEFAULT_IDLE_MINUTES, metavar='N',
-                        help='up: idle timeout for a new JVM (default 60, 0 disables)')
+                        help='up: idle timeout for a new JVM (default 15, 0 disables)')
     parser.add_argument('--timeout', type=positive_timeout, default=None, metavar='SECONDS',
                         help='check: explicit run receipt wait budget')
     parser.add_argument('--repeat', default='1', metavar='N',
