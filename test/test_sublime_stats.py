@@ -116,7 +116,7 @@ class StatsTest(unittest.TestCase):
         self.assertEqual(0, report['runtimes']['jvm']['checks'])
         self.assertEqual(2, self.run_loop('stats', '--all', '--include-temp-roots', '--root', '.', '--json').returncode)
 
-    # INTENT-TEST: LOOP-BB-STATS-SCOPE-055
+    # INTENT-TEST: LOOP-BB-STATS-SCOPE-056
     def test_stats_text_names_scope(self):
         self.fixture()
         alias = self.root.parent / 'project-link'

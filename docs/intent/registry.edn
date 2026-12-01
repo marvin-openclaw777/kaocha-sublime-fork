@@ -552,7 +552,13 @@
    :boundaries ["Explicit seat overrides the calling handle" "Empty or absent values" "Legacy records without seats" "Excluded roots stay out of the seat breakdown"]
    :tests [:test_stats_seat_environment :test_stats_all_excludes_temp_roots]
    :rationale "Attribute checks to the caller even when multiple seats use the same checkout."}
-  {:id :LOOP-BB-STATS-SCOPE-055 :status :active
+  {:id :LOOP-WRAPPER-SYMLINKS-055 :status :active
+   :ears "When a bin shell wrapper is invoked through a symlink, it shall follow the full link chain, resolving each relative target against the directory containing its link, before locating its sibling executable or repository files."
+   :misreadings ["Only the last link is resolved." "Relative targets are resolved from the caller's working directory."]
+   :boundaries ["Absolute link in another directory" "Relative link" "Two links in different directories" "Direct invocation" "Linux and macOS Bash 3.2"]
+   :tests [:test_symlinked_wrappers_find_their_installation]
+   :rationale "Wrappers find the same installation whether users run them directly or link them into a personal bin directory."}
+  {:id :LOOP-BB-STATS-SCOPE-056 :status :active
    :ears "When asked for stats in text, the loop shall name the selected root or all-roots scope on the first line. When the selected root has no checks in the requested period but other roots do, the loop shall say so and suggest --root or --all."
    :misreadings ["A zero report means the per-user log is empty."]
    :boundaries ["Implicit and explicit root scopes" "Canonical root aliases" "All-roots scope" "Empty logs and time filters" "JSON reports and check receipts stay compatible"]
