@@ -354,6 +354,12 @@ $KS/bin/test-focus --root server2 --aliases :run-tests:dev:test \
   directory), else against the git toplevel. `--root server2` works from the top, from
   inside `server2/` and from a sibling. A root that resolves nowhere is refused with exit 2,
   the paths tried, and no JVM started (never a COLD START).
+- The JVM uses the suites and plugins configured in `tests.edn`, including
+  `kaocha.plugin/hooks` when enabled. Tests admitted by multiple suites run in
+  each suite. The JSON and EDN receipts list matching suite IDs for each target
+  in `probe-target-suites` and suites with no selected tests in
+  `probe-skipped-suites`. If no suite admits a target, the check names it and
+  returns `unknown` unless the run failed.
 - The first check in a fresh JVM loads Kaocha and your code (10-20 s). Later checks
   take seconds.
 - Every check records the machine it ran on and its slowest tests. The receipt carries

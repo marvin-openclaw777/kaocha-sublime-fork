@@ -65,6 +65,7 @@
 (def ^:dynamic *run-state* nil)
 (def ^:dynamic ^:private *calling-run* nil)
 (def ^:dynamic *run-observer* nil)
+(def ^:dynamic *probe-selection* nil)
 
 (defn- same-run? [active state]
   (and (:lease active)
@@ -382,6 +383,52 @@
 
 (defn- coverage-nodes [tree] (tree-seq #(seq (::children %)) ::children tree))
 
+;; INTENT: LOOP-KAOCHA-SELECTION-057
+(defn- suite-leaves [plan]
+  (for [suite (children plan)
+        :when (not (:kaocha.testable/skip suite))
+        leaf (testable/test-seq suite)
+        :when (hierarchy/leaf? leaf)]
+    [(:kaocha.testable/id suite) leaf]))
+
+(defn- suite-test-key [[suite leaf]]
+  [suite (:kaocha.testable/id leaf)])
+
+(defn- ran? [leaf]
+  (and (pos? (:kaocha.result/count leaf 0))
+       (zero? (:kaocha.result/pending leaf 0))))
+
+(defn- focus-configured-plan [plan]
+  (let [targets (::probe-targets plan)
+        focus (mapv keyword targets)
+        ;; Apply the requested IDs to Kaocha's already-filtered plan. Kaocha's
+        ;; top-level focus IDs and focus metadata otherwise form a union.
+        plan (-> plan
+                 (update :kaocha.test-plan/tests
+                         #(mapv (fn [suite] (filter/filter-testable suite {:focus focus})) %))
+                 (assoc :kaocha.filter/focus focus))
+        planned (vec (suite-leaves plan))
+        suites (sort (map :kaocha.testable/id (children plan)))
+        target-suites (into {}
+                            (for [target targets]
+                              [(str target)
+                               (->> planned
+                                    (keep (fn [[suite leaf]] (when (filter/matches? leaf [target] nil) suite)))
+                                    distinct sort vec)]))
+        evidence {:probe-target-suites target-suites
+                  :probe-skipped-suites (filterv (complement (set (map first planned))) suites)
+                  :probe-unmatched-targets (filterv #(empty? (get target-suites %)) (mapv str targets))}]
+    (when *probe-selection* (reset! *probe-selection* evidence))
+    (assoc plan ::probe-planned-tests (into #{} (map suite-test-key) planned)
+                ::probe-selection evidence
+                ::probe-skipped-suites (:probe-skipped-suites evidence))))
+
+(defn- configured-probe-complete? [r]
+  (let [executed (into #{} (comp (filter (comp ran? second)) (map suite-test-key)) (suite-leaves r))]
+    (and (seq (::probe-planned-tests r))
+         (empty? (get-in r [::probe-selection :probe-unmatched-targets]))
+         (every? executed (::probe-planned-tests r)))))
+
 (defn- coverage-data [r]
   (let [nodes (coverage-nodes (coverage-tree r))
         namespaces (filter #(= :kaocha.type/ns (:kaocha.testable/type %)) nodes)
@@ -403,15 +450,17 @@
         full (filter #(complete? % false) selected)
         probe? (contains? r ::probe-targets)
         requested (:kaocha.filter/focus r)
-        required-complete? (if probe?
+        required-complete? (cond
+                             (::configured-probe? r) (configured-probe-complete? r)
+
+                             probe?
                              (every? (fn [target]
                                        (let [matches (filter #(matches-filter? % [target] []) nodes)]
                                          (and (seq matches) (every? #(complete? % true) matches))))
                                      requested)
-                             (= (count full) (count selected)))
+                             :else (= (count full) (count selected)))
         leaves (filter hierarchy/leaf? nodes)
-        executed (filter #(and (not (::skipped? %)) (pos? (:kaocha.result/count % 0))
-                               (zero? (:kaocha.result/pending % 0))) leaves)
+        executed (filter #(and (not (::skipped? %)) (ran? %)) leaves)
         pending (filter #(and (not (::skipped? %)) (pos? (:kaocha.result/pending % 0))) leaves)
         unexecuted (filter #(or (::skipped? %) (and (zero? (:kaocha.result/count % 0))
                                                    (zero? (:kaocha.result/pending % 0)))) leaves)
@@ -500,16 +549,25 @@
   (assoc testable :kaocha.testable/skip true ::not-loaded true))
 
 (defn- tolerate-outside-scope
-  "pre-load-test: inside a probe, hand each unrequested test namespace to
-  `unrequested-ns-testable` (skip before load). A requested namespace loads exactly as
-  before."
+  "Keep unrelated namespaces unloaded unless Kaocha needs their focus metadata."
   [testable config]
   (let [ns-sym (:kaocha.ns/name testable)]
     (if (and (= :kaocha.type/ns (:kaocha.testable/type testable)) (symbol? ns-sym)
              (not (:kaocha.testable/load-error testable))
+             (not (::probe-load-metadata? config))
              (outside-request? config ns-sym))
       (unrequested-ns-testable testable config)
       testable)))
+
+(defn- namespace-base [ns-sym]
+  (-> (name ns-sym) (str/replace "-" "_") (str/replace "." "/")))
+
+(defn- loadable-namespace? [ns-sym]
+  ;; A missing resource is still a focus target, and Kaocha can report it
+  ;; unmatched without aborting reload of the other requested namespaces.
+  (let [base (namespace-base ns-sym)
+        loader (clojure.lang.RT/baseLoader)]
+    (some #(io/resource (str base %) loader) [".clj" ".cljc" "__init.class"])))
 
 (defn- skip-outside-scope-load-error [test-paths requested-bases t]
   (if (and (= :kaocha.type/ns (:kaocha.testable/type t))
@@ -530,8 +588,7 @@
   provably outside the requested namespaces."
   [plan]
   (if-let [requested (::probe-namespaces plan)]
-    (let [requested-bases (into #{} (map #(-> (name %) (str/replace "-" "_")
-                                             (str/replace "." "/"))) requested)
+    (let [requested-bases (into #{} (map namespace-base) requested)
           update-suite (fn [suite]
                          (let [paths (map canonical-path (:kaocha/test-paths suite))]
                            (cond-> suite
@@ -600,6 +657,7 @@
                              {:parent nil :parent-sha256 nil}))
                   git-sha (assoc :git-sha git-sha)
                   (pos? nested-probe-refusals) (assoc :nested-probe-refusals nested-probe-refusals)
+                  (::probe-selection r) (merge (::probe-selection r))
                   ;; INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
                   (seq (outside-scope-load-errors r))
                   (assoc :outside-scope-load-errors (outside-scope-load-errors r))
@@ -643,7 +701,12 @@
                                              :kaocha.plugin.affected/decision :kaocha.plugin.affected/snapshot
                                              ::agent-session ::heap ::agent? :kaocha.plugin.randomize/seed
                                              :kaocha.watch/focus :kaocha.filter/focus)))
-          config (agent-config config)]
+          config (cond-> (agent-config config)
+                   (::configured-probe? config)
+                   ;; Kaocha checks for focus metadata across the discovered plan
+                   ;; before deciding whether to ignore a key.
+                   (assoc ::probe-load-metadata? (boolean (some (comp seq :kaocha.filter/focus-meta)
+                                                                (cons config (:kaocha/tests config))))))]
       (when (and (::agent? config) (nil? *run-state*)
                  (some #(str/starts-with? (.getClassName ^StackTraceElement %) "kaocha.api$run")
                        (.getStackTrace (Thread/currentThread))))
@@ -674,7 +737,8 @@
   (pre-load [config]
     (let [state (or (::state config) (begin! config))
           reporter (:kaocha/reporter config)]
-      (when-let [namespaces (::probe-namespaces config)]
+      (when-let [namespaces (seq (cond->> (::probe-namespaces config)
+                                   (::configured-probe? config) (filterv loadable-namespace?)))]
         (try (image/reload-probe! namespaces)
              (catch Throwable t
                (when (:events state)
@@ -694,14 +758,21 @@
                  (println "RUN-RECEIPT" (str (:path state))) (flush))))))
   ;; INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
   (pre-load-test [testable config] (tolerate-outside-scope testable config))
-  (post-load [plan] (skip-unreadable-outside-scope plan))
+  (post-load [plan]
+    (cond-> (skip-unreadable-outside-scope plan)
+      (::configured-probe? plan) focus-configured-plan))
   (pre-run [plan]
     (when-let [state (when (:events (::state plan)) (::state plan))]
       (candidate/atomic-edn! (:tmp state)
                             (assoc (active-record state) :phase :run
                                    :identity (if (:exact? @(:attestation state)) :exact :unknown))))
+    (when (and *probe-selection* (::configured-probe? plan))
+      (swap! *probe-selection* assoc :executing? true))
     plan)
-  (post-run [r] (finish! r)))
+  (post-run [r]
+    (when (and *probe-selection* (::configured-probe? r))
+      (swap! *probe-selection* dissoc :executing?))
+    (finish! r)))
 
 ;; Install before the first api/run when callers explicitly require the plugin.
 (install-watch-adapter!)
