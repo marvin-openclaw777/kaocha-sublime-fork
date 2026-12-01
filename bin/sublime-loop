@@ -1801,17 +1801,22 @@ def parse(argv):
     parser.add_argument('--jvm-receipt', help='bb-shadow: immutable JVM wrapper receipt')
     parser.add_argument('--refresh', action='store_true', help='bb-census: probe even on a cache hit')
     parser.add_argument('--classpath-file', help='bb-census: read classpath text from this file')
-    parser.add_argument('command', nargs='?', default='status')
+    parser.add_argument('command', nargs='?')
     parser.add_argument('names', nargs='*')
     # INTENT: LOOP-USAGE-015
     if any(arg in ('--help', '-h') for arg in argv):
         parser.print_help()
         parser.exit(0)
+    # INTENT: LOOP-CLI-INTERMIXED-056
     # Python 3.10's parse_args cannot resume collecting names after command options.
-    if (argv and argv[0] in ('bb-check', 'bb-shadow')
-            or any(arg.partition('=')[0] in ('--runtime', '--jvm-receipt') for arg in argv)):
-        return parser.parse_intermixed_args(argv)
-    return parser.parse_args(argv)
+    # Split off literal arguments because intermixed parsing can lose a leading --.
+    end = argv.index('--') if '--' in argv else len(argv)
+    args = parser.parse_intermixed_args(argv[:end])
+    literals = iter(argv[end + 1:])
+    if args.command is None:
+        args.command = next(literals, 'status')
+    args.names.extend(literals)
+    return args
 
 
 def check_options(args):

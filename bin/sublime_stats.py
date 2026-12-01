@@ -336,7 +336,7 @@ def temp_root_prefixes():
     return prefixes
 
 
-# INTENT: LOOP-BB-STATS-SCOPE-056
+# INTENT: LOOP-BB-STATS-SCOPE-059
 def stats_command(argv, resolve_root, git_toplevel):
     parser = argparse.ArgumentParser(prog='sublime-loop stats')
     scope = parser.add_mutually_exclusive_group()

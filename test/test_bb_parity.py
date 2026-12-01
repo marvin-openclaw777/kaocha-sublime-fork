@@ -196,6 +196,20 @@ class BbParityTest(unittest.TestCase):
             self.invoke('bb-opt-in', root=self.alias)
             self.assertEqual((self.root / '.bb-first').read_text(), 'shadow\n')
 
+    # INTENT-TEST: LOOP-CLI-INTERMIXED-056
+    def test_parity_and_opt_in_use_explicit_aliases(self):
+        aliases = ':test:run-tests:sublime'
+        with patch.object(sublime_bb, 'read_classpath', return_value=str(self.alias)) as classpath:
+            result = self.parity('--aliases', aliases)
+            self.assertEqual(result['agreed'], 2)
+            self.assertTrue(all(call.args[1] == aliases for call in classpath.call_args_list))
+            self.assertTrue(all(call.args[0][3:5] == ['--aliases', aliases]
+                                for call in self.jvm.call_args_list))
+            self.invoke('bb-opt-in', 'shadow', code=2)
+            self.invoke('bb-opt-in', 'shadow', '--aliases', aliases)
+            classpath.assert_called_with(self.root.resolve(), aliases, None)
+        self.assertEqual((self.root / '.bb-first').read_text(), 'shadow\n')
+
     def test_limit_and_jvm_consent(self):
         self.ready = False
         result = self.parity(code=2)
