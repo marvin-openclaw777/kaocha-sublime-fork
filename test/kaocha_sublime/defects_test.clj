@@ -743,3 +743,72 @@
     (is (not= 0 (:exit answer)))
     (is (some #(and (= "FAIL" (first %)) (= "load" (get-in % [1 :kind]))) events))
     (is (not (.isLocked image/run-lock)))))
+
+(defn- configured-probe-fixture [tests options files]
+  (let [dir (temp-dir)
+        root (io/file dir "test")
+        config-file (io/file dir "tests.edn")]
+    (.mkdirs root)
+    (doseq [[name source] files]
+      (spit (io/file root name) source))
+    (spit config-file
+          (str "#kaocha/v1 "
+               (pr-str (assoc options :tests (mapv #(assoc % :test-paths [(str root)]
+                                                         :source-paths [(str root)])
+                                                  tests)))))
+    {:all-suites? true :config-file (str config-file) ::receipt/dir (str dir "/runs")}))
+
+;; INTENT-TEST: LOOP-KAOCHA-SELECTION-056
+(deftest configured-probe-keeps-suite-selection-and-ordered-reloads
+  (let [cfg (configured-probe-fixture
+             [{:id :unit :ns-patterns ["^unrelated-unit-test$"]}
+              {:id :fast :ns-patterns ["^ordered-fast-test$"]}]
+             {:fail-fast? true}
+             {"ordered_source.clj" "(ns ordered-source) (def value 1)"
+              "ordered_fast_test.clj"
+              (str "(ns ordered-fast-test (:require [ordered-source :refer [value]]"
+                   " [clojure.test :refer [deftest is]]))"
+                   " (deftest sees-latest (is (= 1 value)))")})
+        [answer receipt] (probe-receipt '[ordered-fast-test] cfg)]
+    (is (= 0 (:exit answer)))
+    (is (= {"ordered-fast-test" [:fast]} (:probe-target-suites receipt)))
+    (is (false? (:kaocha/fail-fast? (:result answer))))
+    (is (= 1 (get-in receipt [:totals :tests])))
+    (let [source-file (io/file (.getParentFile (io/file (:config-file cfg))) "test/ordered_source.clj")]
+      (spit source-file "(ns ordered-source) (def value 2)")
+      (let [[answer receipt] (probe-receipt '[ordered-source ordered-fast-test missing.ns] cfg)]
+        (is (= 1 (:exit answer)) (str "The test observes the reloaded source Var. " (:error answer)))
+        (is (= 1 (get-in receipt [:totals :fail])))
+        (is (= ["ordered-source" "missing.ns"] (:probe-unmatched-targets receipt)))))))
+
+(def ^:dynamic *configured-hook-log* nil)
+(def ^:dynamic *configured-hook-failure* nil)
+
+(defn configured-pre-load [cfg]
+  (when (= :load *configured-hook-failure*)
+    (throw (ex-info "fixture loading failed" {})))
+  cfg)
+
+(defn configured-pre-test [testable _plan]
+  (when (= :configured-hook-test/example (:kaocha.testable/id testable))
+    (swap! *configured-hook-log* conj :pre-test)
+    (when (= :run *configured-hook-failure*)
+      (throw (ex-info "fixture pre-test failed" {:reason :project-guard}))))
+  testable)
+
+;; INTENT-TEST: LOOP-KAOCHA-HOOKS-057
+(deftest configured-probe-reports-test-hook-failure-and-load-uncertainty
+  (let [cfg (configured-probe-fixture
+             [{:id :unit}]
+             {:plugins [:kaocha.plugin/hooks]
+              :kaocha.hooks/pre-load ['kaocha-sublime.defects-test/configured-pre-load]
+              :kaocha.hooks/pre-test ['kaocha-sublime.defects-test/configured-pre-test]}
+             {"configured_hook_test.clj"
+              "(ns configured-hook-test (:require [clojure.test :refer [deftest is]]))
+               (deftest example (is true))"})]
+    (doseq [[phase exit log] [[nil 0 [:pre-test]] [:run 1 [:pre-test]] [:load 2 []]]]
+      (binding [*configured-hook-log* (atom [])
+                *configured-hook-failure* phase]
+        (let [answer (probe-run '[configured-hook-test] cfg)]
+          (is (= exit (:exit answer)) (str (:error answer)))
+          (is (= log @*configured-hook-log*)))))))

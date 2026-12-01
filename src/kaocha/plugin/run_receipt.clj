@@ -549,24 +549,25 @@
   (assoc testable :kaocha.testable/skip true ::not-loaded true))
 
 (defn- tolerate-outside-scope
-  "Keep unrelated namespaces unloaded unless Kaocha needs their focus metadata.
-  For configured probes, reload requested namespaces as Kaocha discovers them."
+  "Keep unrelated namespaces unloaded unless Kaocha needs their focus metadata."
   [testable config]
   (let [ns-sym (:kaocha.ns/name testable)]
     (if (and (= :kaocha.type/ns (:kaocha.testable/type testable)) (symbol? ns-sym)
-             (not (:kaocha.testable/load-error testable)))
-      (cond
-        (outside-request? config ns-sym)
-        (if (::probe-load-metadata? config) testable (unrequested-ns-testable testable config))
-
-        (and (::probe-reloaded config) (not (:kaocha.testable/skip testable))
-             (not (contains? @(::probe-reloaded config) ns-sym)))
-        (do (image/reload-probe! [ns-sym])
-            (vswap! (::probe-reloaded config) conj ns-sym)
-            testable)
-
-        :else testable)
+             (not (:kaocha.testable/load-error testable))
+             (not (::probe-load-metadata? config))
+             (outside-request? config ns-sym))
+      (unrequested-ns-testable testable config)
       testable)))
+
+(defn- namespace-base [ns-sym]
+  (-> (name ns-sym) (str/replace "-" "_") (str/replace "." "/")))
+
+(defn- loadable-namespace? [ns-sym]
+  ;; A missing resource is still a focus target, and Kaocha can report it
+  ;; unmatched without aborting reload of the other requested namespaces.
+  (let [base (namespace-base ns-sym)
+        loader (clojure.lang.RT/baseLoader)]
+    (some #(io/resource (str base %) loader) [".clj" ".cljc" "__init.class"])))
 
 (defn- skip-outside-scope-load-error [test-paths requested-bases t]
   (if (and (= :kaocha.type/ns (:kaocha.testable/type t))
@@ -587,8 +588,7 @@
   provably outside the requested namespaces."
   [plan]
   (if-let [requested (::probe-namespaces plan)]
-    (let [requested-bases (into #{} (map #(-> (name %) (str/replace "-" "_")
-                                             (str/replace "." "/"))) requested)
+    (let [requested-bases (into #{} (map namespace-base) requested)
           update-suite (fn [suite]
                          (let [paths (map canonical-path (:kaocha/test-paths suite))]
                            (cond-> suite
@@ -703,10 +703,9 @@
                                              :kaocha.watch/focus :kaocha.filter/focus)))
           config (cond-> (agent-config config)
                    (::configured-probe? config)
-                   (assoc ::probe-reloaded (volatile! #{})
-                          ;; Kaocha checks for focus metadata across the discovered plan
-                          ;; before deciding whether to ignore a key.
-                          ::probe-load-metadata? (boolean (some (comp seq :kaocha.filter/focus-meta)
+                   ;; Kaocha checks for focus metadata across the discovered plan
+                   ;; before deciding whether to ignore a key.
+                   (assoc ::probe-load-metadata? (boolean (some (comp seq :kaocha.filter/focus-meta)
                                                                 (cons config (:kaocha/tests config))))))]
       (when (and (::agent? config) (nil? *run-state*)
                  (some #(str/starts-with? (.getClassName ^StackTraceElement %) "kaocha.api$run")
@@ -738,7 +737,8 @@
   (pre-load [config]
     (let [state (or (::state config) (begin! config))
           reporter (:kaocha/reporter config)]
-      (when-let [namespaces (when-not (::configured-probe? config) (::probe-namespaces config))]
+      (when-let [namespaces (seq (cond->> (::probe-namespaces config)
+                                   (::configured-probe? config) (filterv loadable-namespace?)))]
         (try (image/reload-probe! namespaces)
              (catch Throwable t
                (when (:events state)
@@ -766,8 +766,13 @@
       (candidate/atomic-edn! (:tmp state)
                             (assoc (active-record state) :phase :run
                                    :identity (if (:exact? @(:attestation state)) :exact :unknown))))
+    (when (and *probe-selection* (::configured-probe? plan))
+      (swap! *probe-selection* assoc :executing? true))
     plan)
-  (post-run [r] (finish! r)))
+  (post-run [r]
+    (when (and *probe-selection* (::configured-probe? r))
+      (swap! *probe-selection* dissoc :executing?))
+    (finish! r)))
 
 ;; Install before the first api/run when callers explicitly require the plugin.
 (install-watch-adapter!)

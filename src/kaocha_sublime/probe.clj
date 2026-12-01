@@ -28,10 +28,11 @@
 (defn- configured-probe [options]
   (let [required (:plugins options)
         options (config/normalize (dissoc options :plugins))
-        cfg (-> (config/load-config (config/find-config-and-warn (:config-file options "tests.edn"))
-                                        (select-keys options [:profile]))
-                (config/merge-config options))]
+        config-file (config/find-config-and-warn (:config-file options "tests.edn"))
+        cfg (config/merge-config (config/load-config config-file (select-keys options [:profile]))
+                                 options)]
     (-> cfg
+        (assoc :kaocha/fail-fast? false)
         (update :kaocha/plugins
                 (fn [configured]
                   (let [receipt-plugin :kaocha.plugin/run-receipt
@@ -45,16 +46,20 @@
       (try
         {:result (api/run cfg)}
         (catch Throwable t
-          (let [{:keys [reason] :kaocha/keys [early-exit]} (ex-data t)]
-            (merge @selection
-                   {:error t
-                    :exit (if (or (= 0 early-exit)
-                                  (contains? #{:heap-cap :identity-unproved :nested-probe :protocol-error} reason)
-                                  (instance? VirtualMachineError t)
-                                  (instance? ThreadDeath t)
-                                  (instance? InterruptedException t))
-                            2
-                            1)})))))))
+          (let [{:keys [reason] :kaocha/keys [early-exit]} (ex-data t)
+                {:keys [executing?] :as evidence} @selection
+                refused? (contains? #{:heap-cap :identity-unproved :nested-probe :protocol-error} reason)]
+            (when (instance? InterruptedException t)
+              (.interrupt (Thread/currentThread)))
+            (cond-> (assoc (dissoc evidence :executing?)
+                           :error t
+                           :exit (if (and executing? (nil? early-exit) (not refused?)
+                                          (not (or (instance? VirtualMachineError t)
+                                                   (instance? ThreadDeath t)
+                                                   (instance? InterruptedException t))))
+                                   1
+                                   2))
+              refused? (assoc :reason reason))))))))
 
 ;; INTENT: AGENT-PROBE-RELOAD-017
 (defn run
@@ -74,9 +79,10 @@
          (when-not (and (vector? targets) (seq targets) (every? symbol? targets))
            (throw (ex-info "Probe targets must be a nonempty vector of symbols" {})))
          (let [configured? (and (:all-suites? options) (not (contains? options :suite)))
-               namespaces (mapv #(if-let [n (namespace %)] (symbol n) %) targets)
+               namespaces (or (when configured? (::reload-order options))
+                              (mapv #(if-let [n (namespace %)] (symbol n) %) targets))
                tests (filterv #(or (namespace %) (str/ends-with? (name %) "-test")) targets)
-               overrides (assoc (dissoc options :suite :all-suites? ::allow-meta) ::receipt/agent? true)
+               overrides (assoc (dissoc options :suite :all-suites? ::allow-meta ::reload-order) ::receipt/agent? true)
                cfg (unskip-meta (if configured? (configured-probe overrides) (repl/config overrides))
                                 (::allow-meta options))
                others (remove #{suite} (map :kaocha.testable/id (:kaocha/tests cfg)))

@@ -11,11 +11,13 @@ Kaocha discovers suites and applies the configured filters. The probe then
 applies the requested IDs to that filtered plan using Kaocha's filter. A
 configured focus-metadata rule can depend on keys found elsewhere in the plan,
 so those checks allow Kaocha to load the other configured namespaces during
-discovery. The warm run reloads each requested namespace once as Kaocha
-discovers it.
+discovery. Before discovery, the probe reloads the requested namespaces in
+dependency order. A target with no loadable namespace resource remains in the
+focus selection so that Kaocha can identify it as unmatched.
 
 The receipt records the configured suites that selected each target and the
 suites with no selected tests. A pass requires at least one eligible test for
 each target and a completed result for each selected suite and test pair. An
-exception that escapes the configured test run gives a failed check. Without a
-completed run the launcher retains its existing taint and restart behavior.
+exception that escapes test execution gives a failed check. Errors before
+execution starts retain the probe's unknown verdict. Without a completed run
+the launcher retains its existing taint and restart behavior.

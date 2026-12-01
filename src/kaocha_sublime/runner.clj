@@ -882,10 +882,12 @@
                            requested (if (and perf (empty? requested)) (test-namespaces filemap) requested)
                            requested-ns (vec (distinct (map #(symbol (or (namespace %) (name %))) requested)))
                            closure (into (set requested-ns)
-                                         (mapcat #(dependency/transitive-dependencies graph %) requested-ns))]
+                                         (mapcat #(dependency/transitive-dependencies graph %) requested-ns))
+                           ordered-ns (filterv (set requested-ns) (::track/load tracker))]
                        {:targets (if reload (filterv closure (::track/load tracker)) [])
                         :closure closure
                         :requested requested
+                        :requested-reload (into ordered-ns (remove (set ordered-ns)) requested-ns)
                         :files (into {} (map (fn [[f ns]] [ns f])) filemap)})
                      (catch Throwable t {:error t}))
            requested (vreset! running (or (:requested scanned) requested))
@@ -969,6 +971,10 @@
                  :else
                  (let [result (probe/run (if perf selected requested)
                                          (cond-> {:all-suites? true
+                                                  ::probe/reload-order (if perf
+                                                                         (filterv (set (map (comp symbol namespace) selected))
+                                                                                  (:requested-reload scanned))
+                                                                         (:requested-reload scanned))
                                                   :plugins [:kaocha.plugin/filter
                                                             ;; INTENT: LOOP-LEAK-REPORT-009
                                                             :kaocha.plugin/leak-detection

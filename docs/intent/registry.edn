@@ -562,11 +562,11 @@
    :ears "When test-focus runs on the JVM, it shall focus the project's Kaocha test plan on the requested tests across every configured suite, report the suites admitting each target, and return unknown with the target named if no suite admits it and no test failed."
    :misreadings ["test-focus always runs :unit" "A passing target can mask another target excluded by every suite."]
    :boundaries ["Suite discovery patterns and paths" "Suite metadata and ID filters" "The same test in multiple suites" "No matching suite" "Explicit suite selection via the probe API"]
-   :tests [:test_native_configured_suite_selection]
+   :tests [:configured-probe-keeps-suite-selection-and-ordered-reloads :test_native_configured_suite_selection]
    :rationale "Kaocha's filter and configured suites determine which tests a focused check runs."}
   {:id :LOOP-KAOCHA-HOOKS-057 :status :active
    :ears "When a project configures Kaocha plugins, the JVM test-focus run shall include them alongside the required probe plugins. A throwing pre-test or post-test hook shall fail the check."
    :misreadings ["hooks are cold-only" "All projects get the hooks plugin."]
    :boundaries ["Project-configured plugin chain" "Pre-test and post-test exceptions" "Default :unit suite"]
-   :tests [:test_native_configured_hooks]
+   :tests [:configured-probe-reports-test-hook-failure-and-load-uncertainty :test_native_configured_hooks]
    :rationale "Project hooks enforce the same test invariants under the warm and cold JVM."}]}
