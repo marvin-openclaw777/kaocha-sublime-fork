@@ -1,6 +1,6 @@
 # Configured Kaocha suites and hooks in focused checks
 
-Implements LOOP-KAOCHA-SELECTION-056 and LOOP-KAOCHA-HOOKS-057.
+Implements LOOP-KAOCHA-SELECTION-057 and LOOP-KAOCHA-HOOKS-058.
 
 The warm JVM loads the repository's Kaocha config and retains its plugin chain.
 It adds the probe plugins and places the receipt plugin last so the receipt

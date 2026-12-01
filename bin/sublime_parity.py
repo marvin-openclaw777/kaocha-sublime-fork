@@ -106,6 +106,8 @@ def main(command, argv, script, resolve_root, default_aliases):
     start = time.monotonic()
     parser = argparse.ArgumentParser(prog='sublime-loop ' + command)
     parser.add_argument('--root', default='.')
+    # INTENT: LOOP-CLI-INTERMIXED-056
+    parser.add_argument('--aliases', help='deps aliases used for the focused check')
     if command == 'parity':
         parser.add_argument('--json', action='store_true')
         parser.add_argument('--yes-start-jvm', action='store_true')
@@ -116,7 +118,7 @@ def main(command, argv, script, resolve_root, default_aliases):
     result = dict(status='unknown', env_key=None, compared=0, agreed=0, differed=[], unverified=[], dropped=[])
     try:
         root = resolve_root(args.root, Path.cwd())
-        aliases = default_aliases(root)
+        aliases = default_aliases(root) if args.aliases is None else args.aliases
         if command == 'bb-opt-in':
             opt_in(root, aliases, args.mode)
             print(f'Enabled Babashka {args.mode} in {root}')

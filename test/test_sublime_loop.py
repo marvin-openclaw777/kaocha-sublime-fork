@@ -35,6 +35,54 @@ def load_cli():
 
 cli = load_cli()
 
+class IntermixedArgumentsTest(unittest.TestCase):
+    def cases(self):
+        target = 'sample.core-test'
+        other = 'other.core-test/works'
+        flags = ['--root', '/project', '--aliases', ':test:run-tests:sublime']
+        return [
+            (flags + ['check', '--test-evidence', target], 'check', [target]),
+            (flags + ['check', target], 'check', [target]),
+            (flags + ['--runtime', 'auto', 'bb-check', target], 'bb-check', [target]),
+            (flags + ['bb-check', '--runtime=bb', target], 'bb-check', [target]),
+            (['--jvm-receipt', '/receipt.json', *flags, 'bb-shadow', target,
+              '--root', '/project'], 'bb-shadow', [target]),
+            (flags + ['bb-shadow', '--jvm-receipt', '/receipt.json', target],
+             'bb-shadow', [target]),
+            (flags + ['check', '--timeout', '30', target, '--repeat=2', other, '--slowest', '5'],
+             'check', [target, other]),
+            (flags + ['check', '--perf', '--', target, '--repeat'], 'check', [target, '--repeat']),
+            (flags + ['--', 'check', target, '--perf'], 'check', [target, '--perf']),
+        ]
+
+    # INTENT-TEST: LOOP-CLI-INTERMIXED-056
+    def test_intermixed_targets(self):
+        for argv, command, names in self.cases():
+            with self.subTest(argv=argv):
+                args = cli.parse(argv)
+                self.assertEqual((args.command, args.names), (command, names))
+
+    # INTENT-TEST: LOOP-CLI-INTERMIXED-056
+    @unittest.skipUnless(shutil.which('python3.10'), 'python3.10 is not on PATH')
+    def test_intermixed_targets_on_python310(self):
+        parse = """
+import json
+import runpy
+import sys
+sys.path.insert(0, sys.argv[1])
+args = runpy.run_path(sys.argv[2])['parse'](sys.argv[3:])
+print(json.dumps([args.command, args.names]))
+"""
+        for argv, command, names in self.cases():
+            with self.subTest(argv=argv):
+                result = subprocess.run(
+                    ['python3.10', '-c', parse, str(SCRIPT.parent), str(SCRIPT), *argv],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), [command, names])
+
+
 GEN = '11111111-2222-3333-4444-555555555555'
 
 

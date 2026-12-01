@@ -50,7 +50,7 @@ class ConfiguredProbeTest(unittest.TestCase):
         self.assertEqual(code, result.returncode, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
-    # INTENT-TEST: LOOP-KAOCHA-SELECTION-056
+    # INTENT-TEST: LOOP-KAOCHA-SELECTION-057
     def test_native_configured_suite_selection(self):
         unit = 'test/a/ns.clj'
         self.sample(unit, 'a.ns')
@@ -90,7 +90,7 @@ class ConfiguredProbeTest(unittest.TestCase):
         self.assertIn('b.ns/excluded', receipt['error'])
         self.assertEqual([], receipt['probe-target-suites']['b.ns/excluded'])
 
-    # INTENT-TEST: LOOP-KAOCHA-HOOKS-057
+    # INTENT-TEST: LOOP-KAOCHA-HOOKS-058
     def test_native_configured_hooks(self):
         self.sample('test/hook_test.clj', 'hook-test')
         self.write('test/project_hooks.clj', '''

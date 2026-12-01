@@ -383,7 +383,7 @@
 
 (defn- coverage-nodes [tree] (tree-seq #(seq (::children %)) ::children tree))
 
-;; INTENT: LOOP-KAOCHA-SELECTION-056
+;; INTENT: LOOP-KAOCHA-SELECTION-057
 (defn- suite-leaves [plan]
   (for [suite (children plan)
         :when (not (:kaocha.testable/skip suite))

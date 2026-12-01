@@ -24,7 +24,7 @@
       (-> (strip cfg) (update :kaocha/tests #(mapv strip %)))
       cfg)))
 
-;; INTENT: LOOP-KAOCHA-HOOKS-057
+;; INTENT: LOOP-KAOCHA-HOOKS-058
 (defn- configured-probe [options]
   (let [required (:plugins options)
         options (config/normalize (dissoc options :plugins))

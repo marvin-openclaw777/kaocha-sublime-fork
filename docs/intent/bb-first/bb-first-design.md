@@ -452,3 +452,7 @@ eligible candidates is unknown.
 The local `.bb-first` marker defaults to `shadow` when no mode is specified.
 Writing either `shadow` or `auto` requires a passing record for the canonical
 project root and current environment. Both runtimes use their existing focused test runners.
+
+Parity and opt-in accept the same explicit `--aliases` as a focused check.
+Use that alias list for the census, both runtimes, and the verification lookup
+(LOOP-CLI-INTERMIXED-056).

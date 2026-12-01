@@ -758,7 +758,7 @@
                                                   tests)))))
     {:all-suites? true :config-file (str config-file) ::receipt/dir (str dir "/runs")}))
 
-;; INTENT-TEST: LOOP-KAOCHA-SELECTION-056
+;; INTENT-TEST: LOOP-KAOCHA-SELECTION-057
 (deftest configured-probe-keeps-suite-selection-and-ordered-reloads
   (let [cfg (configured-probe-fixture
              [{:id :unit :ns-patterns ["^unrelated-unit-test$"]}
@@ -796,7 +796,7 @@
       (throw (ex-info "fixture pre-test failed" {:reason :project-guard}))))
   testable)
 
-;; INTENT-TEST: LOOP-KAOCHA-HOOKS-057
+;; INTENT-TEST: LOOP-KAOCHA-HOOKS-058
 (deftest configured-probe-reports-test-hook-failure-and-load-uncertainty
   (let [cfg (configured-probe-fixture
              [{:id :unit}]
