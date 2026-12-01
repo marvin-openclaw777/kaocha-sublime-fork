@@ -122,8 +122,8 @@ class StatsTest(unittest.TestCase):
         alias = self.root.parent / 'project-link'
         alias.symlink_to(self.root, target_is_directory=True)
         for args, first_line in (
-            (('stats',), f'Stats for root {str(self.root)!r}'),
-            (('--root', str(alias), 'stats'), f'Stats for root {str(self.root)!r}'),
+            (('stats',), f'Stats for root {str(self.root.resolve())!r}'),
+            (('--root', str(alias), 'stats'), f'Stats for root {str(self.root.resolve())!r}'),
             (('stats', '--all'), 'Stats across all roots'),
         ):
             with self.subTest(args=args):
@@ -136,16 +136,17 @@ class StatsTest(unittest.TestCase):
         # Reproduce running from home, outside any project, with stats elsewhere.
         home = self.root.parent
         args = [SCRIPT, 'stats']
+        env = dict(os.environ, HOME=str(home), KAOCHA_SUBLIME_STATE_DIR=str(self.log.parent))
 
         def from_home(*extra):
-            return subprocess.run([*args, *extra], cwd=home, capture_output=True,
+            return subprocess.run([*args, *extra], cwd=home, env=env, capture_output=True,
                                   text=True, timeout=20, check=True).stdout
 
         empty_json = from_home('--json')
         self.assertNotIn('other roots have checks', from_home())
         self.fixture()
         lines = from_home().splitlines()
-        self.assertEqual(f'Stats for root {str(home)!r}', lines[0])
+        self.assertEqual(f'Stats for root {str(home.resolve())!r}', lines[0])
         self.assertIn('No checks for this root', lines[1])
         self.assertIn('other roots have checks', lines[1])
         self.assertIn('--root DIR', lines[1])

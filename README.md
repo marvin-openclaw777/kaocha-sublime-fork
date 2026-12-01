@@ -76,11 +76,11 @@ CPU-heavy tests can be slower in babashka. Use
 ### Reading the stats
 
 A scratch project ran three auto checks after parity passed and its setup JVM
-stopped. The report path is shortened.
+stopped.
 
 ```text
 $ sublime-loop stats
-Stats for root '~/…/bb-first-example'
+Stats for root '/home/example/bb-first-example'
 bb: 3 checks, median 0.069 s, p90 0.127 s
 jvm: 0 checks, median n/a, p90 n/a
 shadow: 0 checks, median n/a, p90 n/a
@@ -93,7 +93,7 @@ Shadow median JVM minus bb time: n/a
 Disagreements: 0
 Top JVM route reasons: none
 A session is the period shown (all recorded checks).
-~/…/bb-first-example: no JVM started this session
+/home/example/bb-first-example: no JVM started this session
 ```
 
 Median and p90 use the wall time recorded in each check. P90 is the

@@ -367,6 +367,7 @@ def stats_command(argv, resolve_root, git_toplevel):
         checks = []
         other_roots_have_checks = False
         excluded = 0
+        # read_checks applies realpath to every stored root before yielding it.
         for at, row in read_checks(None, since, datetime.now(timezone.utc)):
             if root is not None and row['root'] != root:
                 other_roots_have_checks = True
