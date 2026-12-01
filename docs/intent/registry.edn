@@ -557,4 +557,10 @@
    :misreadings ["Only the last link is resolved." "Relative targets are resolved from the caller's working directory."]
    :boundaries ["Absolute link in another directory" "Relative link" "Two links in different directories" "Direct invocation" "Linux and macOS Bash 3.2"]
    :tests [:test_symlinked_wrappers_find_their_installation]
-   :rationale "Wrappers find the same installation whether users run them directly or link them into a personal bin directory."}]}
+   :rationale "Wrappers find the same installation whether users run them directly or link them into a personal bin directory."}
+  {:id :LOOP-CLI-INTERMIXED-056 :status :active
+   :ears "When sublime-loop receives options interspersed with the command and focused test targets, it shall retain the targets in order and interpret the options consistently on supported Python versions, including Python 3.10. When parity or opt-in receives an explicit alias list, it shall use those aliases to resolve the verification environment."
+   :misreadings ["Python 3.12 passing means 3.10 passes" "Only parity's --test-evidence option needs intermixed parsing."]
+   :boundaries ["Parity JVM checks" "Babashka check and shadow" "Options between targets" "Literal arguments after --" "Explicit aliases for parity and opt-in"]
+   :tests [:test_intermixed_targets :test_intermixed_targets_on_python310 :test_parity_and_opt_in_use_explicit_aliases]
+   :rationale "Parity and other clients must reach the focused runner when they place an option after the command."}]}
