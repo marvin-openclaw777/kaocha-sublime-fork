@@ -116,6 +116,52 @@ class StatsTest(unittest.TestCase):
         self.assertEqual(0, report['runtimes']['jvm']['checks'])
         self.assertEqual(2, self.run_loop('stats', '--all', '--include-temp-roots', '--root', '.', '--json').returncode)
 
+    # INTENT-TEST: LOOP-BB-STATS-SCOPE-059
+    def test_stats_text_names_scope(self):
+        self.fixture()
+        alias = self.root.parent / 'project-link'
+        alias.symlink_to(self.root, target_is_directory=True)
+        for args, first_line in (
+            (('stats',), f'Stats for root {str(self.root.resolve())!r}'),
+            (('--root', str(alias), 'stats'), f'Stats for root {str(self.root.resolve())!r}'),
+            (('stats', '--all'), 'Stats across all roots'),
+        ):
+            with self.subTest(args=args):
+                result = self.run_loop(*args)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(first_line, result.stdout.splitlines()[0])
+                self.assertNotIn('other roots have checks', result.stdout)
+
+    def test_stats_text_empty_root_with_other_checks(self):
+        # Reproduce running from home, outside any project, with stats elsewhere.
+        home = self.root.parent
+        args = [SCRIPT, 'stats']
+        env = dict(os.environ, HOME=str(home), KAOCHA_SUBLIME_STATE_DIR=str(self.log.parent))
+
+        def from_home(*extra):
+            return subprocess.run([*args, *extra], cwd=home, env=env, capture_output=True,
+                                  text=True, timeout=20, check=True).stdout
+
+        empty_json = from_home('--json')
+        self.assertNotIn('other roots have checks', from_home())
+        self.fixture()
+        lines = from_home().splitlines()
+        self.assertEqual(f'Stats for root {str(home.resolve())!r}', lines[0])
+        self.assertIn('No checks for this root', lines[1])
+        self.assertIn('other roots have checks', lines[1])
+        self.assertIn('--root DIR', lines[1])
+        self.assertIn('--all', lines[1])
+        self.assertIn('bb: 0 checks', lines[2])
+        self.assertEqual(empty_json, from_home('--json'))
+
+    def test_stats_text_ignores_out_of_window_checks_for_hint(self):
+        self.fixture()
+        for since, has_hint in (('1m', False), ('20m', True)):
+            with self.subTest(since=since):
+                result = self.run_loop('stats', '--since', since)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(has_hint, 'other roots have checks' in result.stdout)
+
     def test_stats_resolves_symlinked_roots(self):
         real = self.root.resolve()
         alias = self.root.parent / 'project-link'

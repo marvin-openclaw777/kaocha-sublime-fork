@@ -336,6 +336,7 @@ def temp_root_prefixes():
     return prefixes
 
 
+# INTENT: LOOP-BB-STATS-SCOPE-059
 def stats_command(argv, resolve_root, git_toplevel):
     parser = argparse.ArgumentParser(prog='sublime-loop stats')
     scope = parser.add_mutually_exclusive_group()
@@ -361,17 +362,19 @@ def stats_command(argv, resolve_root, git_toplevel):
         except RuntimeError:
             root = (cwd / args.root).resolve()
     try:
-        checks = read_checks(root, since, datetime.now(timezone.utc))
+        root = os.path.realpath(root) if root is not None else None
+        prefixes = temp_root_prefixes() if args.all and not args.include_temp_roots else ()
+        checks = []
+        other_roots_have_checks = False
         excluded = 0
-        if args.all and not args.include_temp_roots:
-            prefixes = temp_root_prefixes()
-            kept = []
-            for at, row in checks:
-                if any(Path(row['root']).is_relative_to(prefix) for prefix in prefixes):
-                    excluded += 1
-                else:
-                    kept.append((at, row))
-            checks = kept
+        # read_checks applies realpath to every stored root before yielding it.
+        for at, row in read_checks(None, since, datetime.now(timezone.utc)):
+            if root is not None and row['root'] != root:
+                other_roots_have_checks = True
+            elif any(Path(row['root']).is_relative_to(prefix) for prefix in prefixes):
+                excluded += 1
+            else:
+                checks.append((at, row))
         report = report_checks(checks)
         report['excluded_temp_roots'] = excluded
     except (OSError, RuntimeError, ValueError) as exc:
@@ -380,6 +383,10 @@ def stats_command(argv, resolve_root, git_toplevel):
     if args.json:
         print(json.dumps(report))
     else:
+        print('Stats across all roots' if root is None else f'Stats for root {root!r}')
+        if not checks and other_roots_have_checks:
+            print('No checks for this root in the selected period, but other roots have checks. '
+                  'Use --root DIR or --all.')
         print_report(report)
     return 0
 

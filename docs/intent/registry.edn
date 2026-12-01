@@ -575,4 +575,10 @@
    :misreadings ["hooks are cold-only" "All projects get the hooks plugin."]
    :boundaries ["Project-configured plugin chain" "Pre-test and post-test exceptions" "Default :unit suite"]
    :tests [:configured-probe-reports-test-hook-failure-and-load-uncertainty :test_native_configured_hooks]
-   :rationale "Project hooks enforce the same test invariants under the warm and cold JVM."}]}
+   :rationale "Project hooks enforce the same test invariants under the warm and cold JVM."}
+  {:id :LOOP-BB-STATS-SCOPE-059 :status :active
+   :ears "When asked for stats in text, the loop shall name the selected root or all-roots scope on the first line. When the selected root has no checks in the requested period but other roots do, the loop shall say so and suggest --root or --all."
+   :misreadings ["A zero report means the per-user log is empty."]
+   :boundaries ["Implicit and explicit root scopes" "Canonical root aliases" "All-roots scope" "Empty logs and time filters" "JSON reports and check receipts stay compatible"]
+   :tests [:test_stats_text_names_scope :test_stats_text_empty_root_with_other_checks :test_stats_text_ignores_out_of_window_checks_for_hint]
+   :rationale "ks-20b: running stats from the home directory showed all zeros despite a populated per-user log."}]}
