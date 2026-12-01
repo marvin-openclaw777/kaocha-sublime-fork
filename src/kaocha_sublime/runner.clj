@@ -882,10 +882,12 @@
                            requested (if (and perf (empty? requested)) (test-namespaces filemap) requested)
                            requested-ns (vec (distinct (map #(symbol (or (namespace %) (name %))) requested)))
                            closure (into (set requested-ns)
-                                         (mapcat #(dependency/transitive-dependencies graph %) requested-ns))]
+                                         (mapcat #(dependency/transitive-dependencies graph %) requested-ns))
+                           ordered-ns (filterv (set requested-ns) (::track/load tracker))]
                        {:targets (if reload (filterv closure (::track/load tracker)) [])
                         :closure closure
                         :requested requested
+                        :requested-reload (into ordered-ns (remove (set ordered-ns)) requested-ns)
                         :files (into {} (map (fn [[f ns]] [ns f])) filemap)})
                      (catch Throwable t {:error t}))
            requested (vreset! running (or (:requested scanned) requested))
@@ -968,7 +970,12 @@
 
                  :else
                  (let [result (probe/run (if perf selected requested)
-                                         (cond-> {:plugins [:kaocha.plugin/filter
+                                         (cond-> {:all-suites? true
+                                                  ::probe/reload-order (if perf
+                                                                         (filterv (set (map (comp symbol namespace) selected))
+                                                                                  (:requested-reload scanned))
+                                                                         (:requested-reload scanned))
+                                                  :plugins [:kaocha.plugin/filter
                                                             ;; INTENT: LOOP-LEAK-REPORT-009
                                                             :kaocha.plugin/leak-detection
                                                             :kaocha.plugin/run-receipt
@@ -983,7 +990,10 @@
                                            (:fail-on-leak opts) (assoc ::leak/fail-on-leak true)))
                        receipt (when (:path result) (edn/read-string (slurp (:path result))))
                        counts (:totals receipt)
-                       probe-error (some-> ^Throwable (:error result) .getMessage)
+                       unmatched (:probe-unmatched-targets result)
+                       probe-error (if (and (seq unmatched) (= 2 (:exit result)))
+                                     (str "no configured Kaocha suite admits: " (str/join ", " unmatched))
+                                     (some-> ^Throwable (:error result) .getMessage))
                        details (try (some-> (:result result) failure-details)
                                     (catch Throwable t
                                       {:failures [{:kind "error" :test "kaocha-sublime.runner/failure-details"
@@ -1000,6 +1010,9 @@
                                   :reload-targets (mapv str targets)
                                   :slowest (slowest (or timed []) slowest-n)
                                   :error probe-error)
+                     (contains? result :probe-target-suites)
+                     (merge (select-keys result [:probe-target-suites :probe-skipped-suites
+                                                 :probe-unmatched-targets]))
                      ;; INTENT: LOOP-NESTED-PROBE-022
                      (:nested-probe-refusals receipt)
                      (assoc :nested-probe-refusals (:nested-probe-refusals receipt)
