@@ -10,6 +10,12 @@ Gene:
 
 > Oh, that is a new ratchet! No require-resolve unless in list of exceptions!
 
+## What counts
+
+Clojure files git lists for the root (tracked plus untracked, not ignored) under
+the scan dirs; symlinks and submodules are not followed and are reported; not a
+git repository is an error. The root may be any directory inside a Git work tree.
+
 The redefs budget counts `with-redefs`, `with-redefs-fn`, and `alter-var-root`.
 The dynamic-resolve allowlist counts `requiring-resolve`, `ns-resolve`, and
 `resolve`. Bare and `clojure.core/` symbols count, including var references,
@@ -20,6 +26,9 @@ No source code is loaded or evaluated.
 Symbols inside metadata maps count too. This is a syntactic counter: aliased
 `clojure.core` calls such as `core/with-redefs` and calls through `:rename` are
 not counted. Bare symbols in the require/rename declaration itself still count.
+Counting is by symbol name, so a local named `resolve`, for example
+`(fn [resolve reject] ...)`, counts. Allowlist it with a reason such as
+"Promise callback local named resolve; no dynamic resolution."
 
 ## Adoption in four steps
 
@@ -28,7 +37,9 @@ not counted. Bare symbols in the require/rename declaration itself still count.
    ```clojure
    :ratchets
    {:extra-deps
-    {io.github.realgenekim/kaocha-sublime {:git/sha "<sha>" :deps/root "ratchet"}}
+    {io.github.realgenekim/kaocha-sublime-ratchet
+     {:git/url "https://github.com/realgenekim/kaocha-sublime"
+      :git/sha "<sha>" :deps/root "ratchet"}}
     :extra-paths ["test"]}
    ```
 
@@ -37,8 +48,12 @@ not counted. Bare symbols in the require/rename declaration itself still count.
    Review each generated `:kind :debt` reason and replace it with a real reason
    or remove the use. It never edits `deps.edn` or `.clj-kondo/config.edn`, never
    loads repo code.
-   Existing data or test files cause exit 2 with `ratchet-init/exists`; parse
-   errors are listed and also cause exit 2 without writing.
+   Existing data or test files cause exit 2 with `ratchet-init/exists` only with
+   `--write`; read-only mode lists `would-write` and exits 0.
+   Parse errors, Git failures, non-repositories, empty scans and explicitly
+   configured dirs with no matches cause exit 2 before anything is written.
+   Scope errors use `ratchet-init/not-a-repo`, `ratchet-init/empty-scan`, or
+   `ratchet-init/missing-dir <d>`.
 
 3. Include the generated test namespace in your test runner (or add this exact
    template, replacing `<repo>`). Run with your test alias plus `:ratchets`:
@@ -94,12 +109,16 @@ exact relative-path exclusions without changing its entries:
 ```
 
 Only exclude files whose symbols are fixtures. Paths use forward slashes relative
-to the repo root. `--dirs src,test` persists the selected directories as metadata
+to the selected root. `--dirs src,test` persists the selected directories as metadata
 in both generated maps, so a newly initialized repo is green with that scan scope.
-Source and data files are read as UTF-8. Symlinked directories are skipped.
-Missing directories explicitly selected in data metadata or `check` options fail
-the check. Missing default directories are allowed if at least one source file
-is scanned. Zero scanned files always fails with guidance to check `:root` and `:dirs`.
+Source and data files are read as UTF-8. Git supplies the file set without walking
+directories. Files ignored by Git are excluded unless tracked. Symbolic links
+and gitlinks are skipped and reported. Skip metadata also includes Git-indexed
+links and submodules under the root whose names lack a Clojure extension.
+Explicit dirs in data metadata, options,
+or `--dirs` must each match files; missing default dirs are allowed when another
+default dir supplies files. Zero matched files fails with guidance to check
+`:root` and `:dirs`. Unreadable listed files are parse errors.
 
 Programmatic overrides:
 
@@ -110,8 +129,10 @@ Programmatic overrides:
 
 `check` returns `:ok?`, `:found`, `:verdicts`, and `:parse-errors`, including on
 configuration errors. `scan` returns a sorted count map, with `:parse-errors`
-and `:scanned-files` in map metadata;
-callers using `scan` directly must inspect those errors. `check` fails on them.
+and `:scanned-files` in map metadata, plus `:skipped-links` and
+`:skipped-submodules` path vectors. Callers using `scan` directly must inspect
+parse errors and handle exceptions for invalid scope or Git failures.
+`check` fails on either.
 
 ## Read-only inventory
 
@@ -121,17 +142,18 @@ bin/ratchet-census <repo> <another-repo>
 bb ratchet-selftest
 ```
 
-Init always prints `repo=... redef_files=... redef_uses=... resolve_files=...
+For a valid scan scope, init prints `repo=... redef_files=... redef_uses=... resolve_files=...
 resolve_uses=...`. `--json` additionally prints one JSON object with counts,
 per-file maps, output paths, `parse_errors`, and `parse_error_files`. Without
 `--write`, files are only listed as `would-write`. Census prints TSV columns
 `repo`, `origin_url`, `head_sha`, `redef_files`, `redef_uses`, `resolve_files`,
-`resolve_uses`, `parse_errors`, `error`; missing Git metadata, Git failures, and
-an unavailable Git executable yield `-`. URL userinfo is stripped from origins;
+`resolve_uses`, `parse_errors`, `error`, `skipped_links` (the last column is a
+count). Missing origin or HEAD metadata yields `-`; Git scan failures produce
+an error row. URL userinfo, query strings and fragments are stripped from origins;
 scp-style `git@github.com:path` origins are preserved. Neither tool writes in
 inventory mode. Census reports parse-error details on stderr. It prints every
-requested row and exits 1 if any root is nonexistent or not a directory (an
-`error` row), or any row has parse errors; otherwise it exits 0. Successful rows
+requested row and exits 1 if any root is not in a Git work tree, any scan fails
+or matches zero files (an `error` row), or any row has parse errors; otherwise it exits 0. Successful rows
 have `-` in the `error` column.
 
 Initialization checks every output target for overwrite conflicts before creating

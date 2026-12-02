@@ -16,10 +16,20 @@ forms (falling back to the directory name), and writes only the two data files
 and a tiny test namespace. Census shares the in-process inventory function.
 Lint exports provide editor feedback; exact tests remain the gate.
 
-Checks reject missing explicitly configured directories and zero scanned files.
-Walks skip symlinked directories and read UTF-8; symbol traversal includes metadata.
+Three review rounds exposed more uncontrolled directory states: missing, misspelled,
+empty and symlinked, with submodules and generated trees next. The closed alternative
+is to never walk directories. Git is the sole source of truth for the file set:
+tracked plus untracked, excluding ignored files, relative to the selected root.
+Checks, initialization and census share validation of the git-listed file set:
+non-repositories, Git failures, empty scans and explicitly selected dirs with no
+matches fail before any writes. Git-listed links and gitlinks are reported and
+skipped, without following targets or recursing into submodules. Source is UTF-8;
+symbol traversal includes metadata and locals with matching names.
+Extension pathspecs select source files; a separate Git index listing reports
+links and gitlinks under the root even when their names have no Clojure extension.
 Core aliases and renamed vars remain outside this syntactic counter's coverage.
 The bb-only CLI lives outside the JVM classpath. Initialization preflights every
 destination before writes and reports each write only after success. Census strips
-URL userinfo, tolerates unavailable Git metadata, and prints every root's row while
+URL userinfo, query strings and fragments, tolerates unavailable origin metadata,
+and prints every root's row while
 returning failure for invalid roots or parse errors.

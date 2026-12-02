@@ -2,6 +2,7 @@
   "Exact source budgets, shared by JVM tests and Babashka tools. Never loads scanned code."
   #?(:clj (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
+            [clojure.java.shell :as shell]
             [clojure.string :as str]
             [clojure.test :as t]
             [edamame.core :as e])))
@@ -36,25 +37,70 @@
                                       (when-let [m (meta %)] [m]))
                              (parse-source text))))))
 
+(defn- git-command [root & args]
+  (try
+    (apply shell/sh "git" "-C" (str root) args)
+    (catch Exception ex
+      (throw (ex-info (str "git ls-files failed: " (ex-message ex))
+                      {:type :ratchet-init/git-failed} ex)))))
+
+(defn- git-files [root & args]
+  (let [{:keys [exit out err]} (apply git-command root "ls-files" args)]
+    (when-not (zero? exit)
+      (throw (ex-info (str "git ls-files failed: " (str/trim err))
+                      {:type :ratchet-init/git-failed})))
+    (remove str/blank? (str/split out #"\u0000"))))
+
 (defn source-files
-  "Sorted relative path -> File. Exclusions are exact forward-slash relative paths."
-  [{:keys [root dirs exclude] :or {root "." dirs default-dirs}}]
-  (let [base (.toPath (.getCanonicalFile (io/file root)))
-        excluded (set exclude)]
-    (into (sorted-map)
-          (for [dir dirs
-                :let [d (io/file root dir)] :when (.isDirectory d)
-                f (tree-seq #(and (.isDirectory %)
-                                 (not (java.nio.file.Files/isSymbolicLink (.toPath %))))
-                            #(seq (.listFiles %)) d)
-                :when (and (.isFile f) (re-find #"\.(clj|cljc|cljs|bb)$" (.getName f)))
-                :let [path (str/replace (str (.relativize base (.toPath (.getCanonicalFile f)))) "\\" "/")]
-                :when (not (contains? excluded path))]
-            [path f]))))
+  "Git-listed regular files, sorted and relative to root; never walks directories.
+  Metadata reports skipped links/gitlinks and unreadable listed paths."
+  [{:keys [root dirs exclude] :or {root "."} :as opts}]
+  (let [dirs (or dirs default-dirs)
+        {:keys [exit out]} (git-command root "rev-parse" "--is-inside-work-tree")
+        _ (when-not (and (zero? exit) (= "true" (str/trim out)))
+            (throw (ex-info (str "not a git repository: " root) {:type :ratchet-init/not-a-repo})))
+        ;; Index modes expose directory links and gitlinks that extension globs
+        ;; cannot match. This inventory never opens their targets.
+        entries (git-files root "--stage" "-z" "--" ".")
+        submodules (into (sorted-set)
+                         (keep #(when (str/starts-with? % "160000 ")
+                                  (second (str/split % #"\t" 2)))) entries)
+        index-links (keep #(when (str/starts-with? % "120000 ")
+                             (second (str/split % #"\t" 2))) entries)
+        pathspecs (for [dir dirs extension ["clj" "cljc" "cljs" "bb"]]
+                    (str ":(glob)" (str/replace dir #"/$" "") "/**/*." extension))
+        paths (if (seq pathspecs)
+                (set (apply git-files root "-z" "--cached" "--others" "--exclude-standard" "--" pathspecs))
+                #{})
+        link? #(java.nio.file.Files/isSymbolicLink (.toPath (io/file root %)))
+        links (into (sorted-set) (filter link?) (concat paths index-links))
+        candidates (remove #(or (contains? links %) (contains? submodules %)
+                                (contains? (set exclude) %)) paths)
+        nofollow (into-array java.nio.file.LinkOption [java.nio.file.LinkOption/NOFOLLOW_LINKS])
+        files (into (sorted-map)
+                    (for [path candidates
+                          :let [file (io/file root path)]
+                          :when (java.nio.file.Files/isRegularFile (.toPath file) nofollow)]
+                      [path file]))
+        errors (into (sorted-map)
+                     (for [path candidates :when (not (contains? files path))]
+                       [path "listed path is not a readable regular file"]))
+        _ (when (contains? opts :dirs)
+            (doseq [dir dirs
+                    :let [prefix (str (str/replace dir #"/$" "") "/")]
+                    :when (not-any? #(str/starts-with? % prefix) candidates)]
+              (throw (ex-info (str "configured dir " dir " matched 0 files")
+                              {:type :ratchet-init/missing-dir :dir dir}))))
+        _ (when (empty? candidates)
+            (throw (ex-info (str "matched 0 Clojure files under " root " for dirs " dirs
+                                 "; check :root and :dirs")
+                            {:type :ratchet-init/empty-scan})))]
+    (with-meta files {:skipped-links (vec links) :skipped-submodules (vec submodules)
+                      :parse-errors errors})))
 
 (defn scan
-  "Sorted {relative-path positive-count}, with :parse-errors {path message} metadata.
-  Errors are evidence, never zero counts; check and CLI make them failures."
+  "Sorted {relative-path positive-count}, with parse errors and skip metadata.
+  Scope errors throw; check and CLI make every error a failure."
   [{:keys [symbols] :as opts}]
   (let [files (source-files opts)
         {:keys [found errors]}
@@ -64,8 +110,8 @@
                       (cond-> acc (pos? n) (assoc-in [:found path] n)))
                     (catch Exception ex (assoc-in acc [:errors path] (ex-message ex)))
                     (catch StackOverflowError _ (assoc-in acc [:errors path] "reader stack overflow"))))
-                {:found (sorted-map) :errors (sorted-map)} files)]
-    (with-meta found {:parse-errors errors :scanned-files (count files)})))
+                {:found (sorted-map) :errors (:parse-errors (meta files))} files)]
+    (with-meta found (assoc (meta files) :parse-errors errors :scanned-files (count files)))))
 
 (defn verdicts
   "Failure strings for exact counts and required dynamic-resolve reasons."
@@ -105,14 +151,8 @@
                            (select-keys opts [:dirs :exclude]))
           found (scan scan-opts)
           errors (:parse-errors (meta found))
-          failures (vec (concat
-                         (verdicts ratchet limits found)
-                         (for [[p message] errors] (str p ": parse error: " message))
-                         (for [dir (:dirs scan-opts)
-                               :when (not (.isDirectory (io/file root dir)))]
-                           (str "configured scan directory does not exist: " (io/file root dir)))
-                         (when (zero? (:scanned-files (meta found)))
-                           [(str "scanned 0 files under " root "; check :root and :dirs")])))]
+          failures (vec (concat (verdicts ratchet limits found)
+                                (for [[p message] errors] (str p ": parse error: " message))))]
       {:ok? (empty? failures) :found found :verdicts failures :parse-errors errors})
     (catch Exception ex
       {:ok? false :found (sorted-map) :parse-errors {}

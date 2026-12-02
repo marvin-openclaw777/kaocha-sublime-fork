@@ -8,7 +8,8 @@
             [kaocha-sublime.ratchet :as r]))
 
 (defn inventory [root dirs]
-  (let [scan! #(r/scan {:root root :dirs dirs :symbols (:symbols (r/kinds %))})
+  (let [scan! #(r/scan (cond-> {:root root :symbols (:symbols (r/kinds %))}
+                        (some? dirs) (assoc :dirs dirs)))
         redefs (scan! :redefs)
         resolves (scan! :dynamic-resolve)
         errors (merge (:parse-errors (meta redefs)) (:parse-errors (meta resolves)))]
@@ -16,10 +17,13 @@
      :redef_files (count redefs) :redef_uses (reduce + 0 (vals redefs))
      :resolve_files (count resolves) :resolve_uses (reduce + 0 (vals resolves))
      :redefs redefs :dynamic_resolve resolves
+     :skipped_links (count (:skipped-links (meta redefs)))
+     :skipped_submodules (:skipped-submodules (meta redefs))
      :parse_errors (count errors) :parse_error_files errors}))
 
 (defn consumer-ns [root dirs]
-  (let [names (for [[_ file] (r/source-files {:root root :dirs dirs})
+  (let [names (for [[_ file] (r/source-files (cond-> {:root root}
+                                             (not= dirs r/default-dirs) (assoc :dirs dirs)))
                     form (r/parse-source (slurp file :encoding "UTF-8"))
                     :when (and (seq? form) (= 'ns (first form)) (symbol? (second form)))]
                 (str (second form)))
@@ -36,7 +40,7 @@
        "(deftest dynamic-resolve-only-on-allowlist (r/is-ratchet-green :dynamic-resolve \".\"))\n"))
 
 (def alias-text
-  ":ratchets {:extra-deps {io.github.realgenekim/kaocha-sublime {:git/sha \"<sha>\" :deps/root \"ratchet\"}} :extra-paths [\"test\"]}")
+  ":ratchets {:extra-deps {io.github.realgenekim/kaocha-sublime-ratchet {:git/url \"https://github.com/realgenekim/kaocha-sublime\" :git/sha \"<sha>\" :deps/root \"ratchet\"}} :extra-paths [\"test\"]}")
 
 (defn kondo-config [root paths]
   {:config-in-ns
@@ -61,7 +65,7 @@
      test-path (test-text ns-name))))
 
 (defn options [args]
-  (loop [args args opts {:dirs r/default-dirs}]
+  (loop [args args opts {}]
     (if-let [arg (first args)]
       (cond
         (#{"--write" "--json"} arg) (recur (next args) (assoc opts (keyword (subs arg 2)) true))
@@ -71,14 +75,15 @@
             (throw (ex-info (str "Missing value for " arg) {:type :ratchet-init/usage})))
           (recur (nnext args) (assoc opts (keyword (subs arg 2)) (if (= arg "--dirs") (str/split v #",") v))))
         :else (throw (ex-info (str "Unknown option " arg) {:type :ratchet-init/usage})))
-      (do (when-not (and (:root opts) (.isDirectory (io/file (:root opts))))
-            (throw (ex-info "--root must name an existing directory" {:type :ratchet-init/usage})))
+      (do (when-not (:root opts)
+            (throw (ex-info "--root is required" {:type :ratchet-init/usage})))
           opts))))
 
 (defn init-main [args]
   (try
     (let [{:keys [root dirs write] json? :json} (options args)
-          report (inventory root dirs)]
+          report (inventory root dirs)
+          dirs (or dirs r/default-dirs)]
       (println (str "repo=" (:repo report) " redef_files=" (:redef_files report)
                     " redef_uses=" (:redef_uses report) " resolve_files=" (:resolve_files report)
                     " resolve_uses=" (:resolve_uses report)))
@@ -110,7 +115,8 @@
             (pp/pprint config))
           0)))
     (catch Exception ex
-      (binding [*out* *err*] (println (or (:type (ex-data ex)) :ratchet-init/error) (ex-message ex)))
+      (binding [*out* *err*] (println (or (:type (ex-data ex)) :ratchet-init/error)
+                                     (or (:dir (ex-data ex)) "") (ex-message ex)))
       2)))
 
 (defn git-value [root & args]
@@ -120,23 +126,26 @@
     (catch Exception _ "-")))
 
 (defn redact-userinfo [url]
-  (str/replace url #"^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@" "$1"))
+  (-> url
+      (str/replace #"[?#].*$" "")
+      (str/replace #"^((?:[A-Za-z][A-Za-z0-9+.-]*:)?//)[^/]*@" "$1")))
 
 (defn census-main [roots]
-  (println "repo\torigin_url\thead_sha\tredef_files\tredef_uses\tresolve_files\tresolve_uses\tparse_errors\terror")
+  (println "repo\torigin_url\thead_sha\tredef_files\tredef_uses\tresolve_files\tresolve_uses\tparse_errors\terror\tskipped_links")
   (reduce
    (fn [status root]
-     (if-not (.isDirectory (io/file root))
-       (do (println (str/join "\t" [root "-" "-" 0 0 0 0 0
-                                    "error: root must name an existing directory"]))
-           1)
-       (let [report (inventory root r/default-dirs)]
+     (try
+       (let [report (inventory root nil)]
          (println (str/join "\t" (concat [(:repo report)
                                           (redact-userinfo (git-value root "config" "remote.origin.url"))
                                           (git-value root "rev-parse" "--short" "HEAD")]
                                          (map report [:redef_files :redef_uses :resolve_files :resolve_uses :parse_errors])
-                                         ["-"])))
+                                         ["-" (:skipped_links report)])))
          (doseq [[p message] (:parse_error_files report)]
            (binding [*out* *err*] (println "ratchet-census/parse-error" root p message)))
-         (if (pos? (:parse_errors report)) 1 status))))
+         (if (pos? (:parse_errors report)) 1 status))
+       (catch Exception ex
+         (println (str/join "\t" [root "-" "-" 0 0 0 0 0
+                                  (str "error: " (str/replace (ex-message ex) #"[\t\r\n]" " ")) 0]))
+         1)))
    0 roots))
