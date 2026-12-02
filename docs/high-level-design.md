@@ -18,6 +18,13 @@ Every run writes an atomic receipt (`target/kaocha-runs/<id>.edn`, published thr
 
 Warm checks are for iteration. A cold full-suite run remains the commit gate, because a long-lived JVM can hide stale definitions that only a fresh JVM exposes.
 
+### Shared source ratchets
+
+A standalone, Kaocha-free sub-library reads source forms on JVM and Babashka and
+checks exact per-file budgets for global redefinitions and dynamic resolution.
+Consumers keep data and tiny tests; read-only census and explicit initialization
+make fleet adoption reviewable. Parse failures cannot produce a green verdict.
+
 ## Target Users
 
 - **Coding agents** iterating on Clojure code: they need second-scale checks, unambiguous verdicts, and failure details in the output itself.

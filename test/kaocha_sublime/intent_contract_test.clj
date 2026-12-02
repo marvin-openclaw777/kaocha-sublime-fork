@@ -6,7 +6,7 @@
 
 (defn tags [root pattern]
   (into #{} (mapcat #(map second (re-seq pattern (slurp %))))
-        (filter #(and (.isFile %) (.endsWith (.getName %) ".clj"))
+        (filter #(and (.isFile %) (re-find #"\.cljc?$" (.getName %)))
                 (file-seq (io/file root)))))
 
 (defn hash-tags [root keep? pattern]
@@ -18,7 +18,7 @@
         known (set (map (comp name :id) rows))
         active (set (map (comp name :id) (filter #(= :active (:status %)) rows)))
         ;; The loop CLI (bin/, Python and bash) and its Python tests tag with # comments.
-        code (into (tags "src" #"(?m);;\s*INTENT:\s*([A-Z][A-Z0-9-]*)")
+        code (into (into (tags "ratchet/src" #"(?m);;\s*INTENT:\s*([A-Z][A-Z0-9-]*)") (tags "src" #"(?m);;\s*INTENT:\s*([A-Z][A-Z0-9-]*)"))
                    (hash-tags "bin" #(not (.contains (.getPath ^java.io.File %) "__pycache__"))
                               #"(?m)#\s*INTENT:\s*([A-Z][A-Z0-9-]*)"))
         tests (into (tags "test" #"(?m);;\s*INTENT-TEST:\s*([A-Z][A-Z0-9-]*)")

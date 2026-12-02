@@ -1,0 +1,5 @@
+{:linters
+ {:discouraged-var
+  {clojure.core/requiring-resolve {:message "Use a top-level (:require ...); exceptions go in quality/requiring-resolve/allowlist.edn." :level :error}
+   clojure.core/resolve {:message "Use a top-level (:require ...); exceptions go in quality/requiring-resolve/allowlist.edn." :level :error}
+   clojure.core/ns-resolve {:message "Use a top-level (:require ...); exceptions go in quality/requiring-resolve/allowlist.edn." :level :error}}}}

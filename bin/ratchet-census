@@ -1,0 +1,5 @@
+#!/usr/bin/env bb
+(require '[babashka.classpath :as cp] '[clojure.java.io :as io])
+(cp/add-classpath (str (io/file (.getParentFile (.getParentFile (.getCanonicalFile (io/file *file*)))) "ratchet/src")))
+(require '[kaocha-sublime.ratchet-cli :as cli])
+(System/exit (cli/census-main *command-line-args*))

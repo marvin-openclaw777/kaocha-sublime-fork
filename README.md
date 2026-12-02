@@ -1,5 +1,7 @@
 # kaocha-sublime
 
+[Shared redefinition and dynamic-resolution ratchets](docs/RATCHETS.md).
+
 **Adopting the warm test loop (`warm-jvm`, `test-focus`) in a repo or worktree:
 see [docs/SETUP.md](docs/SETUP.md).**
 

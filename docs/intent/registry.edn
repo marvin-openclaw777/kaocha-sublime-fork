@@ -581,4 +581,16 @@
    :misreadings ["A zero report means the per-user log is empty."]
    :boundaries ["Implicit and explicit root scopes" "Canonical root aliases" "All-roots scope" "Empty logs and time filters" "JSON reports and check receipts stay compatible"]
    :tests [:test_stats_text_names_scope :test_stats_text_empty_root_with_other_checks :test_stats_text_ignores_out_of_window_checks_for_hint]
-   :rationale "ks-20b: running stats from the home directory showed all zeros despite a populated per-user log."}]}
+   :rationale "ks-20b: running stats from the home directory showed all zeros despite a populated per-user log."}
+  {:id :RATCHET-REDEFS-NEVER-GROW-060 :status :active
+   :ears "When source is scanned, the redefs ratchet shall count bare and clojure.core symbols across every reader branch, reject new files, growth and drops with the replacement count, honor data exclusions, and fail on parse errors. Initialization shall be read-only by default and produce green exact budgets only on explicit write without overwriting existing data."
+   :misreadings ["Strings and discarded forms count." "Lower counts pass without lowering the baseline." "Parse errors count as zero."]
+   :boundaries ["Reader conditionals" "Excluded fixtures" "New files" "Generator mutations" "Unparseable source" "Existing data"]
+   :tests [:the-redefs-ratchet-bites :ratchet-reader-conditional-branches-count-once :fixture-scan-and-exclusions :generator-writes-green-and-mutations-bite :generator-read-only-refusal-and-parse-errors]
+   :rationale "Gene, 2026-12-01: \"Yes!! Redef ratchet! Love!!! Tell mayor about it -- we should roll out to all repos.\" Mayor request night-ratchets-1202."}
+  {:id :RATCHET-DYNAMIC-RESOLVE-ALLOWLIST-061 :status :active
+   :ears "When source is scanned, the dynamic-resolve ratchet shall count bare and clojure.core symbol uses across all reader branches, require exact per-file allowlist counts and non-blank reasons, reject new files, growth and drops with the replacement count, and fail on parse errors."
+   :misreadings ["Only direct calls count." "An empty reason permits an exception." "Only the current platform counts."]
+   :boundaries ["Var references" "Higher-order arguments" "Reader conditionals" "Blank reasons" "Unlisted-file mutation"]
+   :tests [:the-dynamic-resolve-ratchet-bites :ratchet-reader-conditional-branches-count-once :fixture-scan-and-exclusions :generator-writes-green-and-mutations-bite]
+   :rationale "Gene, 2026-12-01: \"Oh, that is a new ratchet! No require-resolve unless in list of exceptions!\" Mayor request night-ratchets-1202."}]}
