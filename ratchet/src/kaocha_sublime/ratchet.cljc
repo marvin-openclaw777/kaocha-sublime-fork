@@ -183,7 +183,7 @@
         {:keys [scanned-files skipped-links skipped-submodules]} result
         {:keys [paths error]} untracked]
     (vec (concat
-          [(str prefix (or scanned-files 0) " files scanned; "
+          [(str prefix (if (some? scanned-files) scanned-files "?") " files scanned; "
                 (count skipped-links) " symlinks and " (count skipped-submodules)
                 " submodules reported, not counted; " (count paths)
                 " untracked files not counted until staged")]
@@ -288,7 +288,9 @@
   "clojure.test helper: print advisory scope, then assert the index-only verdict."
   [kind root]
   (let [result (check {:root root :ratchet kind})
-        untracked (untracked-advisory root (:dirs result))]
+        untracked (if (:dirs result)
+                    (untracked-advisory root (:dirs result))
+                    {:error "scan scope unknown (ratchet config error)"})]
     (doseq [line (report-lines kind result untracked)] (println line))
     (t/is (:ok? result) (str/join "\n" (:verdicts result)))))
 ))

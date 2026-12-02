@@ -11,6 +11,7 @@
         resolves (scan! :dynamic-resolve)
         errors (merge (:parse-errors (meta redefs)) (:parse-errors (meta resolves)))
         advisory (r/untracked-advisory root dirs)]
+    ^{:untracked-advisory advisory}
     {:repo (last (str/split (str/replace (str root) #"/+$" "") #"/"))
      :sources sources
      :redef_files (count redefs) :redef_uses (reduce + 0 (vals redefs))
@@ -18,8 +19,7 @@
      :redefs redefs :dynamic_resolve resolves
      :skipped_links (count (:skipped-links (meta redefs)))
      :skipped_submodules (:skipped-submodules (meta redefs))
-     :untracked-advisory advisory
-     :untracked (:paths advisory)
+     :untracked (or (:paths advisory) [])
      :parse_errors (count errors) :parse_error_files errors}))
 
 (defn namespaces [sources]
@@ -74,7 +74,7 @@
           (let [lines (r/report-lines kind
                                       (assoc (meta (:sources report))
                                              :scanned-files (count (:sources report)))
-                                      (:untracked-advisory report))]
+                                      (:untracked-advisory (meta report)))]
             (println (first lines))
             (doseq [line lines :when (str/includes? line "untracked listing unavailable")]
               (println line))))

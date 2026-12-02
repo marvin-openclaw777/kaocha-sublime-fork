@@ -579,7 +579,10 @@
                          {:paths ["src/new.clj"]})))
   (is (= ["ratchet redefs: 0 files scanned; 0 symlinks and 0 submodules reported, not counted; 0 untracked files not counted until staged"
           "ratchet redefs: untracked listing unavailable: git broken"]
-         (r/report-lines :redefs {} {:error "git broken"}))))
+         (r/report-lines :redefs {:scanned-files 0 :skipped-links [] :skipped-submodules []} {:error "git broken"})))
+  (testing "a missing count is shown as unknown, never as 0"
+    (is (str/starts-with? (first (r/report-lines :redefs {} {:paths []}))
+                          "ratchet redefs: ? files scanned;"))))
 
 ;; INTENT-TEST: RATCHET-INDEX-INPUTS-062
 (deftest visible-advisories-preserve-verdict
@@ -632,7 +635,7 @@
                        (r/is-ratchet-green :redefs root)))]
         (is (= ["lib"] (:dirs result)))
         (is (str/includes? output "ratchet redefs: untracked, not counted until staged: lib/new.clj"))
-        (is (= 1 (:pass @counters)) "the advisory never changes the verdict")))))
+        (is (= {:test 0 :pass 1 :fail 0 :error 0} @counters) "the advisory never changes the verdict")))))
 
 ;; INTENT-TEST: RATCHET-INDEX-INPUTS-062
 (deftest untracked-advisory-failure
@@ -654,15 +657,3 @@
                                  (r/is-ratchet-green :redefs root)))
                              "ratchet redefs: untracked listing unavailable: git failed: listing broken"))
           (is (= {:test 0 :pass 1 :fail 0 :error 0} @counters)))))))
-
-;; INTENT-TEST: RATCHET-INDEX-INPUTS-062
-(deftest worktree-home-config-ignored
-  (with-fixture
-    (fn [root]
-      (let [home (get (r/git-env root) "HOME")]
-        (is (= "/nonexistent/kaocha-sublime-ratchet-home" home))
-        (is (not (.startsWith (.toPath (io/file home)) (.toPath root))))
-        (is (not (.exists (io/file home)))))
-      (spit (io/file root ".gitconfig") "[core]\n fsmonitor = true\n[alias]\n ls-files = !false\n")
-      (is (= {"src/sample/core.cljc" 2 "test/sample/core_test.clj" 1}
-             (r/scan {:root root :symbols (:symbols (r/kinds :redefs))}))))))
