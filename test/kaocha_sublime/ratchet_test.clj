@@ -3,7 +3,7 @@
             [clojure.java.io :as io]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :as t :refer [deftest is testing]]
             [kaocha-sublime.ratchet :as r]))
 
 ;; INTENT-TEST: RATCHET-REDEFS-NEVER-GROW-060
@@ -458,7 +458,7 @@
 ;; INTENT-TEST: RATCHET-REDEFS-NEVER-GROW-060
 ;; INTENT-TEST: RATCHET-INDEX-INPUTS-062
 (deftest git-environment-allowlist
-  (is (= {"PATH" "/bin" "HOME" "/repo" "GIT_CONFIG_NOSYSTEM" "1"
+  (is (= {"PATH" "/bin" "HOME" "/nonexistent/kaocha-sublime-ratchet-home" "GIT_CONFIG_NOSYSTEM" "1"
           "GIT_CONFIG_GLOBAL" "/dev/null" "GIT_NO_REPLACE_OBJECTS" "1"
           "GIT_NO_LAZY_FETCH" "1" "GIT_TERMINAL_PROMPT" "0"
           "GIT_OPTIONAL_LOCKS" "0" "LC_ALL" "C"}
@@ -564,3 +564,105 @@
         (.mkdir dir)
         (is (not= before (snapshot parent)))
         (is (= :dir (get (snapshot parent) (str dir))))))))
+
+
+;; INTENT-TEST: RATCHET-INDEX-INPUTS-062
+(deftest report-line-shapes
+  (is (= ["ratchet redefs: 0 files scanned; 0 symlinks and 0 submodules reported, not counted; 0 untracked files not counted until staged"]
+         (r/report-lines :redefs {:scanned-files 0 :skipped-links [] :skipped-submodules []} {:paths []})))
+  (is (= ["ratchet dynamic-resolve: 2 files scanned; 1 symlinks and 1 submodules reported, not counted; 1 untracked files not counted until staged"
+          "ratchet dynamic-resolve: symlink reported, not counted: src/link.clj"
+          "ratchet dynamic-resolve: submodule reported, not counted: sub"
+          "ratchet dynamic-resolve: untracked, not counted until staged: src/new.clj"]
+         (r/report-lines :dynamic-resolve
+                         {:scanned-files 2 :skipped-links ["src/link.clj"] :skipped-submodules ["sub"]}
+                         {:paths ["src/new.clj"]})))
+  (is (= ["ratchet redefs: 0 files scanned; 0 symlinks and 0 submodules reported, not counted; 0 untracked files not counted until staged"
+          "ratchet redefs: untracked listing unavailable: git broken"]
+         (r/report-lines :redefs {} {:error "git broken"}))))
+
+;; INTENT-TEST: RATCHET-INDEX-INPUTS-062
+(deftest visible-advisories-preserve-verdict
+  (with-fixture
+    (fn [root]
+      (with-fixture
+        (fn [other]
+          (adopt! root)
+          (java.nio.file.Files/createSymbolicLink
+           (.toPath (io/file root "src/link.clj"))
+           (.toPath (io/file "sample/core.cljc"))
+           (make-array java.nio.file.attribute.FileAttribute 0))
+          (git! root "add" "src/link.clj")
+          (git! root "-c" "protocol.file.allow=always" "submodule" "add" (str other) "sub")
+          (spit (io/file root "src/new.clj") "(with-redefs)")
+          (let [result (r/check {:root root :ratchet :redefs})
+                counters (ref t/*initial-report-counters*)
+                output (with-out-str
+                         (binding [t/*report-counters* counters]
+                           (r/is-ratchet-green :redefs root)))
+                lines ["ratchet redefs: 4 files scanned; 1 symlinks and 1 submodules reported, not counted; 1 untracked files not counted until staged"
+                       "ratchet redefs: symlink reported, not counted: src/link.clj"
+                       "ratchet redefs: submodule reported, not counted: sub"
+                       "ratchet redefs: untracked, not counted until staged: src/new.clj"]]
+            (is (:ok? result))
+            (is (= 4 (:scanned-files result)))
+            (is (= ["src/link.clj"] (:skipped-links result)))
+            (is (= ["sub"] (:skipped-submodules result)))
+            (is (= {:paths ["src/new.clj"]} (r/untracked-advisory root nil)))
+            (is (= lines (str/split-lines output)))
+            (is (= {:test 0 :pass 1 :fail 0 :error 0} @counters))
+            (let [init (init! root "--only" "redefs")]
+              (is (zero? (:exit init)))
+              (is (str/includes? (:err init) (first lines))))))))))
+
+;; INTENT-TEST: RATCHET-INDEX-INPUTS-062
+(deftest advisory-uses-configured-dirs
+  (with-fixture
+    (fn [root]
+      (adopt! root)
+      (io/make-parents (io/file root "lib/core.clj"))
+      (spit (io/file root "lib/core.clj") "(ns lib.core)")
+      (spit (io/file root (:data-file (r/kinds :redefs))) "^{:dirs [\"lib\"]} {}")
+      (git! root "add" "lib/core.clj" "quality")
+      (spit (io/file root "lib/new.clj") "(with-redefs)")
+      (let [result (r/check {:root root :ratchet :redefs})
+            counters (ref t/*initial-report-counters*)
+            output (with-out-str
+                     (binding [t/*report-counters* counters]
+                       (r/is-ratchet-green :redefs root)))]
+        (is (= ["lib"] (:dirs result)))
+        (is (str/includes? output "ratchet redefs: untracked, not counted until staged: lib/new.clj"))
+        (is (= 1 (:pass @counters)) "the advisory never changes the verdict")))))
+
+;; INTENT-TEST: RATCHET-INDEX-INPUTS-062
+(deftest untracked-advisory-failure
+  (with-fixture
+    (fn [root]
+      (adopt! root)
+      (let [sh shell/sh
+            calls (atom 0)
+            counters (ref t/*initial-report-counters*)]
+        (with-redefs [shell/sh (fn [& args]
+                                (if (some #{"--others"} args)
+                                  (do (swap! calls inc) {:exit 1 :err "listing broken"})
+                                  (apply sh args)))]
+          (is (:ok? (r/check {:root root :ratchet :redefs})))
+          (is (zero? @calls))
+          (is (= {:error "git failed: listing broken"} (r/untracked-advisory root nil)))
+          (is (str/includes? (with-out-str
+                               (binding [t/*report-counters* counters]
+                                 (r/is-ratchet-green :redefs root)))
+                             "ratchet redefs: untracked listing unavailable: git failed: listing broken"))
+          (is (= {:test 0 :pass 1 :fail 0 :error 0} @counters)))))))
+
+;; INTENT-TEST: RATCHET-INDEX-INPUTS-062
+(deftest worktree-home-config-ignored
+  (with-fixture
+    (fn [root]
+      (let [home (get (r/git-env root) "HOME")]
+        (is (= "/nonexistent/kaocha-sublime-ratchet-home" home))
+        (is (not (.startsWith (.toPath (io/file home)) (.toPath root))))
+        (is (not (.exists (io/file home)))))
+      (spit (io/file root ".gitconfig") "[core]\n fsmonitor = true\n[alias]\n ls-files = !false\n")
+      (is (= {"src/sample/core.cljc" 2 "test/sample/core_test.clj" 1}
+             (r/scan {:root root :symbols (:symbols (r/kinds :redefs))}))))))

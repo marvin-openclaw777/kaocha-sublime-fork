@@ -9,7 +9,8 @@
         scan! #(r/scan {:sources sources :symbols (:symbols (r/kinds %))})
         redefs (scan! :redefs)
         resolves (scan! :dynamic-resolve)
-        errors (merge (:parse-errors (meta redefs)) (:parse-errors (meta resolves)))]
+        errors (merge (:parse-errors (meta redefs)) (:parse-errors (meta resolves)))
+        advisory (r/untracked-advisory root dirs)]
     {:repo (last (str/split (str/replace (str root) #"/+$" "") #"/"))
      :sources sources
      :redef_files (count redefs) :redef_uses (reduce + 0 (vals redefs))
@@ -17,7 +18,8 @@
      :redefs redefs :dynamic_resolve resolves
      :skipped_links (count (:skipped-links (meta redefs)))
      :skipped_submodules (:skipped-submodules (meta redefs))
-     :untracked (r/untracked-advisory root dirs)
+     :untracked-advisory advisory
+     :untracked (:paths advisory)
      :parse_errors (count errors) :parse_error_files errors}))
 
 (defn namespaces [sources]
@@ -67,6 +69,15 @@
           report (inventory root dirs)]
       (report-untracked report)
       (binding [*out* *err*]
+        (doseq [[choice kind] [["redefs" :redefs] ["resolve" :dynamic-resolve]]
+                :when (or (nil? only) (= only choice))]
+          (let [lines (r/report-lines kind
+                                      (assoc (meta (:sources report))
+                                             :scanned-files (count (:sources report)))
+                                      (:untracked-advisory report))]
+            (println (first lines))
+            (doseq [line lines :when (str/includes? line "untracked listing unavailable")]
+              (println line))))
         (println (str "repo=" (:repo report) " redef_files=" (:redef_files report)
                       " redef_uses=" (:redef_uses report) " resolve_files=" (:resolve_files report)
                       " resolve_uses=" (:resolve_uses report))))

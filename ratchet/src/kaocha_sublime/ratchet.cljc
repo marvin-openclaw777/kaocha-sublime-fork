@@ -40,8 +40,11 @@
 (defn git-env
   "Closed child environment; PATH is the only inherited value."
   ([root] (git-env root (System/getenv)))
-  ([root env]
-   {"PATH" (get env "PATH") "HOME" (str root) "GIT_CONFIG_NOSYSTEM" "1"
+  ([_root env]
+   ;; Git < 2.32 ignores GIT_CONFIG_GLOBAL and reads $HOME/.gitconfig.
+   ;; HOME at the worktree reads worktree config; a nonexistent HOME reads
+   ;; nothing and, unlike a temp dir, writes nothing (init is print-only).
+   {"PATH" (get env "PATH") "HOME" "/nonexistent/kaocha-sublime-ratchet-home" "GIT_CONFIG_NOSYSTEM" "1"
     "GIT_CONFIG_GLOBAL" "/dev/null" "GIT_NO_REPLACE_OBJECTS" "1"
     "GIT_NO_LAZY_FETCH" "1" "GIT_TERMINAL_PROMPT" "0"
     "GIT_OPTIONAL_LOCKS" "0" "LC_ALL" "C"}))
@@ -170,9 +173,24 @@
 
 (defn untracked-advisory [root dirs]
   (try
-    (vec (sort (apply git-files root "-z" "--others" "--exclude-standard" "--"
-                      (source-pathspecs (or dirs default-dirs)))))
-    (catch Exception _ [])))
+    {:paths (vec (sort (apply git-files root "-z" "--others" "--exclude-standard" "--"
+                              (source-pathspecs (or dirs default-dirs)))))}
+    (catch Exception ex {:error (ex-message ex)})))
+
+;; INTENT: RATCHET-INDEX-INPUTS-062
+(defn report-lines [kind result untracked]
+  (let [prefix (str "ratchet " (name kind) ": ")
+        {:keys [scanned-files skipped-links skipped-submodules]} result
+        {:keys [paths error]} untracked]
+    (vec (concat
+          [(str prefix (or scanned-files 0) " files scanned; "
+                (count skipped-links) " symlinks and " (count skipped-submodules)
+                " submodules reported, not counted; " (count paths)
+                " untracked files not counted until staged")]
+          (map #(str prefix "symlink reported, not counted: " %) skipped-links)
+          (map #(str prefix "submodule reported, not counted: " %) skipped-submodules)
+          (map #(str prefix "untracked, not counted until staged: " %) paths)
+          (when error [(str prefix "untracked listing unavailable: " error)])))))
 
 (defn source-files
   "Sorted {relative-path UTF-8-index-contents}; never opens worktree paths.
@@ -259,14 +277,18 @@
           errors (:parse-errors (meta found))
           failures (vec (concat (verdicts ratchet limits found)
                                 (for [[p message] errors] (str p ": parse error: " message))))]
-      {:ok? (empty? failures) :found found :verdicts failures :parse-errors errors})
+      (merge {:ok? (empty? failures) :found found :verdicts failures :parse-errors errors
+              :dirs (or (:dirs scan-opts) default-dirs)}
+             (select-keys (meta found) [:scanned-files :skipped-links :skipped-submodules])))
     (catch Exception ex
-      {:ok? false :found (sorted-map) :parse-errors {}
+      {:ok? false :scanned-files 0 :skipped-links [] :skipped-submodules [] :found (sorted-map) :parse-errors {}
        :verdicts [(str "ratchet/config: " (ex-message ex))]})))
 
 (defn is-ratchet-green
-  "clojure.test helper: one assertion with every failure's file and repair guidance."
+  "clojure.test helper: print advisory scope, then assert the index-only verdict."
   [kind root]
-  (let [result (check {:root root :ratchet kind})]
+  (let [result (check {:root root :ratchet kind})
+        untracked (untracked-advisory root (:dirs result))]
+    (doseq [line (report-lines kind result untracked)] (println line))
     (t/is (:ok? result) (str/join "\n" (:verdicts result)))))
 ))

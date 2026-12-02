@@ -24,7 +24,7 @@ A standalone, Kaocha-free sub-library reads source forms on JVM and Babashka and
 checks exact per-file budgets for global redefinitions and dynamic resolution.
 Consumers keep data and tiny tests; census and print-only initialization make fleet
 adoption reviewable. Source and configuration come only from Git-index blobs;
-counts and verdicts are independent of the worktree. Only census and init report
+counts and verdicts are independent of the worktree. The test helper, census and init report
 untracked paths through Git's advisory listing. Git children use a closed
 environment and disable object replacement and lazy fetching. Invalid UTF-8,
 missing objects, blobs over 4 MiB and parse failures cannot produce a green verdict.
