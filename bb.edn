@@ -1,1 +1,6 @@
-{}
+{:paths ["ratchet/src"]
+ :tasks {ratchet-selftest
+         {:requires ([kaocha-sublime.ratchet :as r])
+          :task (do (assert (= 2 (r/count-uses #{"with-redefs"}
+                                             "#?(:clj (with-redefs) :bb (with-redefs)) #_(with-redefs)")))
+                    (println "ratchet-selftest: 2 uses, all reader branches, PASS"))}}}
