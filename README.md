@@ -1,5 +1,7 @@
 # kaocha-sublime
 
+[Shared redefinition and dynamic-resolution ratchets](docs/RATCHETS.md). They stop accidental growth of with-redefs and dynamic resolves in repositories we own. They are not a security control: deliberate defeat (a crafted git environment, replace refs, an edited baseline) is out of scope by design and is caught in code review ([trust boundary](docs/RATCHETS.md#trust-boundary)).
+
 **Adopting the warm test loop (`warm-jvm`, `test-focus`) in a repo or worktree:
 see [docs/SETUP.md](docs/SETUP.md).**
 
