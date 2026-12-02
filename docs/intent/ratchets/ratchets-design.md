@@ -15,3 +15,11 @@ errors or existing output files. Initialization infers a namespace from source
 forms (falling back to the directory name), and writes only the two data files
 and a tiny test namespace. Census shares the in-process inventory function.
 Lint exports provide editor feedback; exact tests remain the gate.
+
+Checks reject missing explicitly configured directories and zero scanned files.
+Walks skip symlinked directories and read UTF-8; symbol traversal includes metadata.
+Core aliases and renamed vars remain outside this syntactic counter's coverage.
+The bb-only CLI lives outside the JVM classpath. Initialization preflights every
+destination before writes and reports each write only after success. Census strips
+URL userinfo, tolerates unavailable Git metadata, and prints every root's row while
+returning failure for invalid roots or parse errors.

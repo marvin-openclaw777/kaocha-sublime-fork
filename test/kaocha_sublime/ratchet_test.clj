@@ -96,8 +96,10 @@
 (deftest generator-read-only-refusal-and-parse-errors
   (with-fixture
     (fn [root]
-      (is (= 0 (:exit (init! root "--json"))))
-      (is (not (.exists (io/file root "quality"))))
+      (let [paths #(set (map str (file-seq root)))
+            before (paths)]
+        (is (= 0 (:exit (init! root "--json"))))
+        (is (= before (paths))))
       (is (= 0 (:exit (init! root "--write" "--dirs" "src"))))
       (is (:ok? (r/check {:root root :ratchet :redefs})))
       (let [before (slurp (io/file root "quality/with-redefs/baseline.edn"))
@@ -111,3 +113,123 @@
         (is (str/includes? (:out result) "\"parse_errors\":1"))
         (is (str/includes? (:out result) "src/broken.clj")))
       (is (false? (:ok? (r/check {:root root :ratchet :redefs})))))))
+
+;; INTENT-TEST: RATCHET-REDEFS-NEVER-GROW-060
+;; INTENT-TEST: RATCHET-DYNAMIC-RESOLVE-ALLOWLIST-061
+(deftest check-rejects-missing-and-empty-scopes
+  (with-fixture
+    (fn [root]
+      (let [data (io/file root "limits.edn")]
+        (doseq [kind [:redefs :dynamic-resolve]]
+          (spit data "^{:dirs [\"scr\"]} {}")
+          (let [result (r/check {:root root :ratchet kind :data-file "limits.edn"})]
+            (is (false? (:ok? result)))
+            (is (str/includes? (str (:verdicts result)) "scr")))
+          (spit data "{}")
+          (let [result (r/check {:root root :ratchet kind :data-file "limits.edn"
+                                 :dirs ["dev" "scr"]})]
+            (is (false? (:ok? result)))
+            (is (str/includes? (str (:verdicts result)) "scr")))
+          (let [wrong (io/file root "wrong")]
+            (.mkdir wrong)
+            (io/copy data (io/file wrong "limits.edn"))
+            (let [result (r/check {:root wrong :ratchet kind :data-file "limits.edn"})]
+              (is (false? (:ok? result)))
+              (is (some #{(str "scanned 0 files under " wrong "; check :root and :dirs")}
+                        (:verdicts result))))))
+        (doseq [dir ["src" "test" "bb-src"]
+                file (reverse (file-seq (io/file root dir)))]
+          (io/delete-file file true))
+        (is (:ok? (r/check {:root root :ratchet :redefs :data-file "limits.edn"})))))))
+
+;; INTENT-TEST: RATCHET-REDEFS-NEVER-GROW-060
+;; INTENT-TEST: RATCHET-DYNAMIC-RESOLVE-ALLOWLIST-061
+(deftest metadata-and-alias-coverage
+  (doseq [[kind sym] [[:redefs "with-redefs"] [:dynamic-resolve "resolve"]]]
+    (let [count! #(r/count-uses (:symbols (r/kinds kind)) (str/replace % "USE" sym))]
+      (is (= 2 (count! "^{:example USE :nested {:value clojure.core/USE}} f")))
+      (is (= 1 (count! "^{:example USE} (f)")))
+      (is (zero? (count! "(ns sample (:require [clojure.core :as core])) (core/USE)")))
+      ;; Bare targets in the declaration count; the renamed call adds none.
+      (is (= (count! "(ns sample (:require [clojure.core :refer [USE] :rename {USE renamed}]))")
+             (count! "(ns sample (:require [clojure.core :refer [USE] :rename {USE renamed}])) (renamed)"))))))
+
+;; INTENT-TEST: RATCHET-REDEFS-NEVER-GROW-060
+;; INTENT-TEST: RATCHET-DYNAMIC-RESOLVE-ALLOWLIST-061
+(deftest scan-skips-symlink-directories
+  (with-fixture
+    (fn [root]
+      (let [link (.toPath (io/file root "src/loop"))
+            before (r/source-files {:root root})]
+        (java.nio.file.Files/createSymbolicLink link (.toPath root)
+                                               (make-array java.nio.file.attribute.FileAttribute 0))
+        (try
+          (is (= before (r/source-files {:root root})))
+          (is (empty? (r/source-files {:root root :dirs ["src/loop"]})))
+          (finally (java.nio.file.Files/delete link)))))))
+
+;; INTENT-TEST: RATCHET-REDEFS-NEVER-GROW-060
+(deftest generator-preflights-all-targets
+  (with-fixture
+    (fn [root]
+      (let [target (io/file root "test/sample/ratchets_test.clj")]
+        (spit target "; keep me")
+        (let [before (set (map str (file-seq root)))
+              result (init! root "--write")]
+          (is (= 2 (:exit result)))
+          (is (not (re-find #"(?m)^write " (:out result))))
+          (is (= before (set (map str (file-seq root)))))
+          (is (= "; keep me" (slurp target))))))))
+
+;; INTENT-TEST: RATCHET-REDEFS-NEVER-GROW-060
+;; INTENT-TEST: RATCHET-DYNAMIC-RESOLVE-ALLOWLIST-061
+(deftest census-redacts-credentials
+  (with-fixture
+    (fn [root]
+      (is (zero? (:exit (shell/sh "git" "init" (str root)))))
+      (doseq [[url expected] [["https://x-access-token:SECRET123@github.com/a/b.git" "https://github.com/a/b.git"]
+                              ["https://SECRET123@github.com/a/b.git" "https://github.com/a/b.git"]
+                              ["git@github.com:a/b.git" "git@github.com:a/b.git"]]]
+        (is (zero? (:exit (shell/sh "git" "-C" (str root) "config" "remote.origin.url" url))))
+        (let [result (shell/sh "bin/ratchet-census" (str root))]
+          (is (zero? (:exit result)))
+          (is (not (str/includes? (str (:out result) (:err result)) "SECRET123")))
+          (is (= expected (second (str/split (second (str/split-lines (:out result))) #"\t")))))))))
+
+;; INTENT-TEST: RATCHET-REDEFS-NEVER-GROW-060
+;; INTENT-TEST: RATCHET-DYNAMIC-RESOLVE-ALLOWLIST-061
+(deftest census-errors-and-git-fallback
+  (with-fixture
+    (fn [root]
+      (let [missing (str (io/file root "missing"))
+            file (str (io/file root "deps.edn"))
+            result (shell/sh "bin/ratchet-census" missing file (str root))
+            rows (str/split-lines (:out result))]
+        (is (= 1 (:exit result)))
+        (is (= 4 (count rows)))
+        (is (str/includes? (nth rows 1) "error"))
+        (is (str/includes? (nth rows 2) "error"))
+        (is (str/includes? (last rows) "\t-\t-\t")))
+      (spit (io/file root "src/broken.clj") "(unclosed")
+      (let [result (shell/sh "bin/ratchet-census" (str root) "fixtures/ratchet")]
+        (is (= 1 (:exit result)))
+        (is (= 3 (count (str/split-lines (:out result)))))
+        (is (str/includes? (:err result) "src/broken.clj")))
+      (let [result (shell/sh "bb" "-cp" "ratchet/src:ratchet/bb" "-e"
+                            "(require '[kaocha-sublime.ratchet-cli :as cli] '[clojure.java.shell :as shell]) (with-redefs [shell/sh (fn [& _] (throw (java.io.IOException. \"missing git\")))] (assert (= \"-\" (cli/git-value \".\" \"config\" \"remote.origin.url\"))))")]
+        (is (zero? (:exit result)) (:err result))))))
+
+;; INTENT-TEST: RATCHET-REDEFS-NEVER-GROW-060
+;; INTENT-TEST: RATCHET-DYNAMIC-RESOLVE-ALLOWLIST-061
+(deftest scanner-utf8-and-config-errors
+  (with-fixture
+    (fn [root]
+      (spit (io/file root "src/unicode.clj") "^{:é resolve} café" :encoding "UTF-8")
+      (is (= 1 (get (r/scan {:root root :symbols #{"resolve"}}) "src/unicode.clj")))
+      (let [result (r/check {:root root :ratchet :redefs :data-file "missing.edn"})]
+        (is (false? (:ok? result)))
+        (is (= {} (:parse-errors result)))))))
+
+;; INTENT-TEST: RATCHET-REDEFS-NEVER-GROW-060
+(deftest cli-is-bb-only
+  (is (nil? (io/resource "kaocha_sublime/ratchet_cli.clj"))))

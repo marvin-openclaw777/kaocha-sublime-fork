@@ -20,7 +20,7 @@
 
 (defn consumer-ns [root dirs]
   (let [names (for [[_ file] (r/source-files {:root root :dirs dirs})
-                    form (r/parse-source (slurp file))
+                    form (r/parse-source (slurp file :encoding "UTF-8"))
                     :when (and (seq? form) (= 'ns (first form)) (symbol? (second form)))]
                 (str (second form)))
         chosen (or (first (filter #(str/includes? % ".") names)) (first names)
@@ -42,7 +42,7 @@
   {:config-in-ns
    (into (sorted-map)
          (for [path paths
-               form (r/parse-source (slurp (io/file root path)))
+               form (r/parse-source (slurp (io/file root path) :encoding "UTF-8"))
                :when (and (seq? form) (= 'ns (first form)))]
            [(second form) {:linters {:discouraged-var {:level :off}}}]))})
 
@@ -77,20 +77,21 @@
 
 (defn init-main [args]
   (try
-    (let [{:keys [root dirs write json]} (options args)
+    (let [{:keys [root dirs write] json? :json} (options args)
           report (inventory root dirs)]
       (println (str "repo=" (:repo report) " redef_files=" (:redef_files report)
                     " redef_uses=" (:redef_uses report) " resolve_files=" (:resolve_files report)
                     " resolve_uses=" (:resolve_uses report)))
       (if (pos? (:parse_errors report))
-        (do (when json (println (json/generate-string report)))
+        (do (when json? (println (json/generate-string report)))
             (doseq [[p message] (:parse_error_files report)]
               (binding [*out* *err*] (println "ratchet-init/parse-error" p message)))
             2)
         (let [files (output-files root dirs report)
               config (kondo-config root (keys (:dynamic_resolve report)))]
-          (when json (println (json/generate-string (assoc report :files (vec (keys files))))))
-          (doseq [path (keys files)] (println (if write "write" "would-write") path))
+          (when json? (println (json/generate-string (assoc report :files (vec (keys files))))))
+          (when-not write
+            (doseq [path (keys files)] (println "would-write" path)))
           (when write
             ;; Preflight every destination before creating even a directory.
             (doseq [path (keys files) :when (.exists (io/file root path))]
@@ -102,7 +103,8 @@
                                  (.toPath file) java.nio.charset.StandardCharsets/UTF_8
                                  (into-array java.nio.file.OpenOption [java.nio.file.StandardOpenOption/CREATE_NEW
                                                                       java.nio.file.StandardOpenOption/WRITE]))]
-                  (.write out contents))))
+                  (.write out contents))
+                (println "write" path)))
             (println "Add deps alias:" alias-text)
             (println "Add to .clj-kondo/config.edn:")
             (pp/pprint config))
@@ -112,16 +114,29 @@
       2)))
 
 (defn git-value [root & args]
-  (let [{:keys [exit out]} (apply shell/sh "git" "-C" (str root) args)]
-    (if (zero? exit) (str/trim out) "-")))
+  (try
+    (let [{:keys [exit out]} (apply shell/sh "git" "-C" (str root) args)]
+      (if (zero? exit) (str/trim out) "-"))
+    (catch Exception _ "-")))
+
+(defn redact-userinfo [url]
+  (str/replace url #"^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@" "$1"))
 
 (defn census-main [roots]
-  (println "repo\torigin_url\thead_sha\tredef_files\tredef_uses\tresolve_files\tresolve_uses\tparse_errors")
-  (doseq [root roots]
-    (let [report (inventory root r/default-dirs)]
-      (println (str/join "\t" (concat [(:repo report) (git-value root "config" "remote.origin.url")
-                                        (git-value root "rev-parse" "--short" "HEAD")]
-                                       (map report [:redef_files :redef_uses :resolve_files :resolve_uses :parse_errors]))))
-      (doseq [[p message] (:parse_error_files report)]
-        (binding [*out* *err*] (println "ratchet-census/parse-error" root p message)))))
-  0)
+  (println "repo\torigin_url\thead_sha\tredef_files\tredef_uses\tresolve_files\tresolve_uses\tparse_errors\terror")
+  (reduce
+   (fn [status root]
+     (if-not (.isDirectory (io/file root))
+       (do (println (str/join "\t" [root "-" "-" 0 0 0 0 0
+                                    "error: root must name an existing directory"]))
+           1)
+       (let [report (inventory root r/default-dirs)]
+         (println (str/join "\t" (concat [(:repo report)
+                                          (redact-userinfo (git-value root "config" "remote.origin.url"))
+                                          (git-value root "rev-parse" "--short" "HEAD")]
+                                         (map report [:redef_files :redef_uses :resolve_files :resolve_uses :parse_errors])
+                                         ["-"])))
+         (doseq [[p message] (:parse_error_files report)]
+           (binding [*out* *err*] (println "ratchet-census/parse-error" root p message)))
+         (if (pos? (:parse_errors report)) 1 status))))
+   0 roots))

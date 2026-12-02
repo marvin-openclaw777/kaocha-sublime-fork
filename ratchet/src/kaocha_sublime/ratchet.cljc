@@ -24,13 +24,16 @@
 ;; INTENT: RATCHET-REDEFS-NEVER-GROW-060
 ;; INTENT: RATCHET-DYNAMIC-RESOLVE-ALLOWLIST-061
 (defn count-uses
-  "Count bare or clojure.core symbol names in all preserved reader branches."
+  "Count bare or clojure.core symbols, including metadata and all reader branches."
   [symbol-names text]
   (let [names (set (map name symbol-names))]
     (count (filter #(and (symbol? %) (contains? names (name %))
                         (contains? #{nil "clojure.core"} (namespace %)))
-                   (tree-seq #(or (coll? %) (reader-conditional? %))
-                             #(if (reader-conditional? %) (:form %) (seq %))
+                   (tree-seq #(or (coll? %) (reader-conditional? %) (seq (meta %)))
+                             #(concat (cond
+                                        (reader-conditional? %) (:form %)
+                                        (coll? %) (seq %))
+                                      (when-let [m (meta %)] [m]))
                              (parse-source text))))))
 
 (defn source-files
@@ -41,7 +44,9 @@
     (into (sorted-map)
           (for [dir dirs
                 :let [d (io/file root dir)] :when (.isDirectory d)
-                f (file-seq d)
+                f (tree-seq #(and (.isDirectory %)
+                                 (not (java.nio.file.Files/isSymbolicLink (.toPath %))))
+                            #(seq (.listFiles %)) d)
                 :when (and (.isFile f) (re-find #"\.(clj|cljc|cljs|bb)$" (.getName f)))
                 :let [path (str/replace (str (.relativize base (.toPath (.getCanonicalFile f)))) "\\" "/")]
                 :when (not (contains? excluded path))]
@@ -51,15 +56,16 @@
   "Sorted {relative-path positive-count}, with :parse-errors {path message} metadata.
   Errors are evidence, never zero counts; check and CLI make them failures."
   [{:keys [symbols] :as opts}]
-  (let [{:keys [found errors]}
+  (let [files (source-files opts)
+        {:keys [found errors]}
         (reduce (fn [acc [path file]]
                   (try
-                    (let [n (count-uses symbols (slurp file))]
+                    (let [n (count-uses symbols (slurp file :encoding "UTF-8"))]
                       (cond-> acc (pos? n) (assoc-in [:found path] n)))
                     (catch Exception ex (assoc-in acc [:errors path] (ex-message ex)))
                     (catch StackOverflowError _ (assoc-in acc [:errors path] "reader stack overflow"))))
-                {:found (sorted-map) :errors (sorted-map)} (source-files opts))]
-    (with-meta found {:parse-errors errors})))
+                {:found (sorted-map) :errors (sorted-map)} files)]
+    (with-meta found {:parse-errors errors :scanned-files (count files)})))
 
 (defn verdicts
   "Failure strings for exact counts and required dynamic-resolve reasons."
@@ -92,17 +98,25 @@
   [{:keys [root ratchet data-file] :or {root "."} :as opts}]
   (try
     (let [config (or (kinds ratchet) (throw (ex-info "Unknown ratchet" {:ratchet ratchet})))
-          limits (edn/read-string (slurp (io/file root (or data-file (:data-file config)))))
+          limits (edn/read-string (slurp (io/file root (or data-file (:data-file config))) :encoding "UTF-8"))
           _ (when-not (map? limits) (throw (ex-info "Ratchet data must be a map" {})))
-          found (scan (merge {:root root :symbols (:symbols config)}
-                             (select-keys (meta limits) [:dirs :exclude])
-                             (select-keys opts [:dirs :exclude])))
+          scan-opts (merge {:root root :symbols (:symbols config)}
+                           (select-keys (meta limits) [:dirs :exclude])
+                           (select-keys opts [:dirs :exclude]))
+          found (scan scan-opts)
           errors (:parse-errors (meta found))
-          failures (into (verdicts ratchet limits found)
-                         (map (fn [[p message]] (str p ": parse error: " message))) errors)]
+          failures (vec (concat
+                         (verdicts ratchet limits found)
+                         (for [[p message] errors] (str p ": parse error: " message))
+                         (for [dir (:dirs scan-opts)
+                               :when (not (.isDirectory (io/file root dir)))]
+                           (str "configured scan directory does not exist: " (io/file root dir)))
+                         (when (zero? (:scanned-files (meta found)))
+                           [(str "scanned 0 files under " root "; check :root and :dirs")])))]
       {:ok? (empty? failures) :found found :verdicts failures :parse-errors errors})
     (catch Exception ex
-      {:ok? false :found (sorted-map) :verdicts [(str "ratchet/config: " (ex-message ex))]})))
+      {:ok? false :found (sorted-map) :parse-errors {}
+       :verdicts [(str "ratchet/config: " (ex-message ex))]})))
 
 (defn is-ratchet-green
   "clojure.test helper: one assertion with every failure's file and repair guidance."

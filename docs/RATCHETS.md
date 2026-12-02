@@ -17,6 +17,9 @@ quoted symbols and higher-order arguments. Strings, semicolon comments and `#_`
 forms do not count. All preserved reader-conditional branches count once. Like
 the original ratchets, `(comment ...)` is a read form, not a semicolon comment.
 No source code is loaded or evaluated.
+Symbols inside metadata maps count too. This is a syntactic counter: aliased
+`clojure.core` calls such as `core/with-redefs` and calls through `:rename` are
+not counted. Bare symbols in the require/rename declaration itself still count.
 
 ## Adoption in four steps
 
@@ -33,7 +36,7 @@ No source code is loaded or evaluated.
    then add `--write` to create the two data files and consumer test namespace.
    Review each generated `:kind :debt` reason and replace it with a real reason
    or remove the use. It never edits `deps.edn` or `.clj-kondo/config.edn`, never
-   loads repo code, and also works on `project.clj`-only and `bb.edn`-only repos.
+   loads repo code.
    Existing data or test files cause exit 2 with `ratchet-init/exists`; parse
    errors are listed and also cause exit 2 without writing.
 
@@ -61,9 +64,7 @@ No source code is loaded or evaluated.
     {my-app.runtime-boundary {:linters {:discouraged-var {:level :off}}}}}
    ```
 
-   Verified with `~/bin/clj-kondo`: a fixture containing all three calls reports
-   `errors: 3, warnings: 0`; that exact per-namespace form reports
-   `errors: 0, warnings: 0`. This disables all discouraged-var feedback in the
+   The export covers dynamic-resolution vars. This disables all discouraged-var feedback in the
    named namespace. The exact-count test remains the gate; lint is editor feedback.
 
 ## Data and lowering the baseline
@@ -95,6 +96,10 @@ exact relative-path exclusions without changing its entries:
 Only exclude files whose symbols are fixtures. Paths use forward slashes relative
 to the repo root. `--dirs src,test` persists the selected directories as metadata
 in both generated maps, so a newly initialized repo is green with that scan scope.
+Source and data files are read as UTF-8. Symlinked directories are skipped.
+Missing directories explicitly selected in data metadata or `check` options fail
+the check. Missing default directories are allowed if at least one source file
+is scanned. Zero scanned files always fails with guidance to check `:root` and `:dirs`.
 
 Programmatic overrides:
 
@@ -103,8 +108,9 @@ Programmatic overrides:
           :dirs ["src" "test"] :exclude ["test/my_app/fixtures.clj"]})
 ```
 
-`check` returns `:ok?`, `:found`, `:verdicts`, and `:parse-errors` for a completed
-scan. `scan` returns a sorted count map, with `:parse-errors` in map metadata;
+`check` returns `:ok?`, `:found`, `:verdicts`, and `:parse-errors`, including on
+configuration errors. `scan` returns a sorted count map, with `:parse-errors`
+and `:scanned-files` in map metadata;
 callers using `scan` directly must inspect those errors. `check` fails on them.
 
 ## Read-only inventory
@@ -120,5 +126,15 @@ resolve_uses=...`. `--json` additionally prints one JSON object with counts,
 per-file maps, output paths, `parse_errors`, and `parse_error_files`. Without
 `--write`, files are only listed as `would-write`. Census prints TSV columns
 `repo`, `origin_url`, `head_sha`, `redef_files`, `redef_uses`, `resolve_files`,
-`resolve_uses`, `parse_errors`; missing Git metadata is `-`. Neither tool writes
-in inventory mode. Census reports parse-error details on stderr.
+`resolve_uses`, `parse_errors`, `error`; missing Git metadata, Git failures, and
+an unavailable Git executable yield `-`. URL userinfo is stripped from origins;
+scp-style `git@github.com:path` origins are preserved. Neither tool writes in
+inventory mode. Census reports parse-error details on stderr. It prints every
+requested row and exits 1 if any root is nonexistent or not a directory (an
+`error` row), or any row has parse errors; otherwise it exits 0. Successful rows
+have `-` in the `error` column.
+
+Initialization checks every output target for overwrite conflicts before creating
+anything. It prints `write <path>` only after that file has been successfully
+written. The CLI is Babashka-only under `ratchet/bb`; the JVM library classpath
+contains `ratchet/src` and `ratchet/resources`.
