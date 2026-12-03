@@ -59,17 +59,34 @@
       (throw (ex-info (str "git failed: " (ex-message ex))
                       {:type :ratchet-init/git-failed} ex)))))
 
+;; INTENT: RATCHET-GIT-REASONS-063
+(defn redact-userinfo [url]
+  (-> url
+      (str/replace #"^((?:[A-Za-z][A-Za-z0-9+.-]*:)?//)[^/]*@" "$1")
+      (str/replace #"[?#].*$" "")))
+
+;; INTENT: RATCHET-GIT-REASONS-063
+(defn git-reason [err]
+  (let [reason (-> (str/trim err)
+                   (str/replace #"[\r\n\t]+" " ")
+                   (str/replace #"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//[^\s\"'<>]+"
+                                redact-userinfo))]
+    (subs reason 0 (min 500 (count reason)))))
+
+;; INTENT: RATCHET-GIT-REASONS-063
 (defn- git-output [root & args]
   (let [{:keys [exit out err]} (apply git-command root args)]
     (when-not (zero? exit)
-      (throw (ex-info (str "git failed: " (str/trim err))
+      (throw (ex-info (str "git failed: " (git-reason err))
                       {:type :ratchet-init/git-failed})))
     out))
 
+;; INTENT: RATCHET-GIT-REASONS-063
 (defn- repository! [root]
-  (let [{:keys [exit out]} (git-command root "rev-parse" "--is-inside-work-tree")]
+  (let [{:keys [exit out err]} (git-command root "rev-parse" "--is-inside-work-tree")]
     (when-not (and (zero? exit) (= "true" (str/trim out)))
-      (throw (ex-info (str "not a git repository: " root) {:type :ratchet-init/not-a-repo})))))
+      (throw (ex-info (str "not a git repository: " root
+                           (when-not (str/blank? err) (str ": " (git-reason err)))) {:type :ratchet-init/not-a-repo})))))
 
 (defn- strict-utf8 [bytes]
   (str (.decode (doto (.newDecoder java.nio.charset.StandardCharsets/UTF_8)

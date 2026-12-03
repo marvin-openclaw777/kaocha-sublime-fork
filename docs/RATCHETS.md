@@ -55,3 +55,8 @@ Every requested row is printed; scan/parse errors exit 1, otherwise 0. No roots 
 Missing origin or HEAD is `-`; parse details and untracked paths go to stderr. Link and submodule columns are counts.
 
 Counts and verdicts come only from the git index. The untracked line in census and init is git's own advisory listing. Advisory failures do not affect exit codes. Paths and blob contents must be valid UTF-8; blobs over 4 MiB and missing objects fail the scan. Use `--dirs .` to include root-level files.
+
+Census prints `error` in the untracked column when the advisory listing fails,
+with a `ratchet-census/untracked-error` reason on stderr; this does not change
+its exit status. Every TSV field escapes backslash, tab, newline and carriage
+return as `\\`, `\t`, `\n` and `\r`, respectively.

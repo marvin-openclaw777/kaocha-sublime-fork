@@ -600,4 +600,10 @@
    :boundaries ["Git environment and argv" "Invalid path and content bytes" "Missing and oversized blobs" "Dot scopes" "Directory-only writes"]
    :tests [:git-environment-allowlist :replacement-objects-ignored :invalid-index-paths :invalid-blob-utf8 :untracked-does-not-affect-check :missing-index-blob :large-index-blob :dot-directory-scopes :snapshot-detects-empty-directory :report-line-shapes :visible-advisories-preserve-verdict :advisory-uses-configured-dirs :untracked-advisory-failure]
    :rationale "Restrict uncontrolled input and use Git primitives; fail closed without worktree-dependent verdicts."}
+  {:id :RATCHET-GIT-REASONS-063 :status :active
+   :ears "When Git refuses a ratchet or census call, the refusal shall carry Git's own reason on one line with URL credentials, queries and fragments removed. Census shall escape tab, newline, carriage return and backslash in TSV fields and shall print error in the untracked column, with a stderr reason line, when the untracked listing fails, without changing its exit status."
+   :misreadings ["A failed advisory means zero untracked files." "Git stderr is safe to print verbatim."]
+   :boundaries ["Scheme-relative URLs" "Reasons capped at 500 characters" "Existing non-repository error type" "Every census TSV field, including error rows" "Advisory failures do not affect exit status"]
+   :tests [:git-reason-sanitizes :repository-refusal-keeps-reason :census-tsv-escaping :census-untracked-error-result]
+   :rationale "ksf17-1cm review findings (3), (6), (c), (f) from #45/#46: a safe.directory refusal in container CI read as 'not a git repository'."}
 ]}

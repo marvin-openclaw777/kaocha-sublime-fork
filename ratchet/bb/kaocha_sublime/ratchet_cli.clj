@@ -118,11 +118,29 @@
       (if (zero? exit) (str/trim out) "-"))
     (catch Exception _ "-")))
 
-(defn redact-userinfo [url]
-  (-> url
-      (str/replace #"^((?:[A-Za-z][A-Za-z0-9+.-]*:)?//)[^/]*@" "$1")
-      (str/replace #"[?#].*$" "")))
+;; INTENT: RATCHET-GIT-REASONS-063
+(defn tsv-field [value]
+  (-> (str value)
+      (str/replace "\\" "\\\\")
+      (str/replace "\t" "\\t")
+      (str/replace "\n" "\\n")
+      (str/replace "\r" "\\r")))
 
+;; INTENT: RATCHET-GIT-REASONS-063
+(defn census-result [status root origin head report]
+  (let [error (:error (:untracked-advisory (meta report)))]
+    {:row (str/join "\t"
+                    (map tsv-field
+                         (concat [(:repo report) (r/redact-userinfo origin) head]
+                                 (map report [:redef_files :redef_uses :resolve_files :resolve_uses :parse_errors])
+                                 ["-" (:skipped_links report)
+                                  (if error "error" (count (:untracked report)))
+                                  (count (:skipped_submodules report))])))
+     :stderr (if error [(str "ratchet-census/untracked-error " (tsv-field root) " "
+                            (r/git-reason error))] [])
+     :status (if (pos? (:parse_errors report)) 1 status)}))
+
+;; INTENT: RATCHET-GIT-REASONS-063
 (defn census-main [roots]
   (if (empty? roots)
     (do (binding [*out* *err*] (println "Usage: ratchet-census <repo> [<repo> ...]"))
@@ -132,18 +150,19 @@
       (reduce
        (fn [status root]
          (try
-           (let [report (inventory root nil)]
-             (println (str/join "\t" (concat [(:repo report)
-                                              (redact-userinfo (git-value root "config" "remote.origin.url"))
-                                              (git-value root "rev-parse" "--short" "HEAD")]
-                                             (map report [:redef_files :redef_uses :resolve_files :resolve_uses :parse_errors])
-                                             ["-" (:skipped_links report) (count (:untracked report)) (count (:skipped_submodules report))])))
+           (let [report (inventory root nil)
+                 result (census-result status root
+                                       (git-value root "config" "remote.origin.url")
+                                       (git-value root "rev-parse" "--short" "HEAD") report)]
+             (println (:row result))
+             (binding [*out* *err*]
+               (doseq [line (:stderr result)] (println line)))
              (report-untracked report)
              (doseq [[p message] (:parse_error_files report)]
                (binding [*out* *err*] (println "ratchet-census/parse-error" root p message)))
-             (if (pos? (:parse_errors report)) 1 status))
+             (:status result))
            (catch Exception ex
-             (println (str/join "\t" [root "-" "-" 0 0 0 0 0
-                                      (str "error: " (str/replace (ex-message ex) #"[\t\r\n]" " ")) 0 0 0]))
+             (println (str/join "\t" (map tsv-field [root "-" "-" 0 0 0 0 0
+                                      (str "error: " (ex-message ex)) 0 0 0])))
              1)))
        0 roots))))
