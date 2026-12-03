@@ -1,0 +1,36 @@
+;; ==== quality/requiring-resolve/allowlist.edn ====
+{"src/kaocha_sublime/agent.clj"
+ {:max 1,
+  :kind :debt,
+  :reason
+  "baselined by ratchet-init 2026-12-03; replace with a real reason or remove"},
+ "test/kaocha_sublime/affected_test.clj"
+ {:max 2,
+  :kind :debt,
+  :reason
+  "baselined by ratchet-init 2026-12-03; replace with a real reason or remove"},
+ "test/kaocha_sublime/agent_test.clj"
+ {:max 1,
+  :kind :debt,
+  :reason
+  "baselined by ratchet-init 2026-12-03; replace with a real reason or remove"},
+ "test/kaocha_sublime/defects_test.clj"
+ {:max 4,
+  :kind :debt,
+  :reason
+  "baselined by ratchet-init 2026-12-03; replace with a real reason or remove"},
+ "test/kaocha_sublime/leak_test.clj"
+ {:max 2,
+  :kind :debt,
+  :reason
+  "baselined by ratchet-init 2026-12-03; replace with a real reason or remove"},
+ "test/kaocha_sublime/runner_test.clj"
+ {:max 40,
+  :kind :debt,
+  :reason
+  "baselined by ratchet-init 2026-12-03; replace with a real reason or remove"},
+ "test/kaocha_sublime/stale_test.clj"
+ {:max 4,
+  :kind :debt,
+  :reason
+  "baselined by ratchet-init 2026-12-03; replace with a real reason or remove"}}

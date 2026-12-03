@@ -1,0 +1,8 @@
+;; ==== quality/with-redefs/baseline.edn ====
+{"src/kaocha/plugin/run_receipt.clj" 2,
+ "test/kaocha_sublime/agent_test.clj" 5,
+ "test/kaocha_sublime/defects_test.clj" 9,
+ "test/kaocha_sublime/ratchet_test.clj" 3,
+ "test/kaocha_sublime/receipt_test.clj" 2,
+ "test/kaocha_sublime/runner_test.clj" 11,
+ "test/kaocha_sublime/stale_test.clj" 2}

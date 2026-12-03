@@ -55,3 +55,4 @@ Every requested row is printed; scan/parse errors exit 1, otherwise 0. No roots 
 Missing origin or HEAD is `-`; parse details and untracked paths go to stderr. Link and submodule columns are counts.
 
 Counts and verdicts come only from the git index. The untracked line in census and init is git's own advisory listing. Advisory failures do not affect exit codes. Paths and blob contents must be valid UTF-8; blobs over 4 MiB and missing objects fail the scan. Use `--dirs .` to include root-level files.
+This repository adopts its own ratchets (`quality/`, `test/kaocha_sublime/ratchets_test.clj`) as the reference example.

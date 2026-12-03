@@ -1,1 +1,10 @@
-{:hooks {:analyze-call {kaocha.plugin/defplugin hooks.kaocha/defplugin}}}
+{:hooks {:analyze-call {kaocha.plugin/defplugin hooks.kaocha/defplugin}}
+ :config-paths ["../ratchet/resources/clj-kondo.exports/io.github.realgenekim/kaocha-sublime-ratchet"]
+ :config-in-ns
+ {kaocha-sublime.affected-test {:linters {:discouraged-var {:level :off}}}
+  kaocha-sublime.agent {:linters {:discouraged-var {:level :off}}}
+  kaocha-sublime.agent-test {:linters {:discouraged-var {:level :off}}}
+  kaocha-sublime.defects-test {:linters {:discouraged-var {:level :off}}}
+  kaocha-sublime.leak-test {:linters {:discouraged-var {:level :off}}}
+  kaocha-sublime.runner-test {:linters {:discouraged-var {:level :off}}}
+  kaocha-sublime.stale-test {:linters {:discouraged-var {:level :off}}}}}
