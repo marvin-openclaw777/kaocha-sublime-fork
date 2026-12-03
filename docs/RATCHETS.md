@@ -13,7 +13,7 @@
 
 The standalone JVM/Babashka library counts bare and `clojure.core/` symbols: `with-redefs`, `with-redefs-fn`, `alter-var-root`, `requiring-resolve`, `ns-resolve`, and `resolve`. It includes quotes, var references, metadata and every reader-conditional branch, but excludes strings, comments and discarded forms. Exact per-file budgets reject growth and drops until adjusted; dynamic resolution requires reasons (init placeholders justify debt, never boundaries). It reads Git-index blobs without evaluating code: it measures what is staged or committed; a new unstaged file is caught at git add and in CI, not before. Untracked paths, skipped links and submodules are reported; parse errors fail.
 
-Each test-helper run prints the scanned-file summary and every skipped symlink, submodule and untracked path (or listing failure), so a tree leaving the gate is visible in CI logs. `ratchet-init` prints only the summary line and any listing failure (to stderr).
+Each test-helper run prints the scanned-file summary and every skipped symlink, submodule and untracked path (or listing failure), so a tree leaving the gate is visible in CI logs. The lines are written straight to standard output, file descriptor 1, so Kaocha's default output capture does not hide them on a passing run. A test may bind `kaocha-sublime.ratchet/*report-out*` to a PrintStream to capture them. `ratchet-init` prints only the summary line and any listing failure (to stderr).
 
 Known limits:
 - Symbol-name counting includes locals named `resolve`.

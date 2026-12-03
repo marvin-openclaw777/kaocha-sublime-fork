@@ -281,8 +281,13 @@
               :dirs (or (:dirs scan-opts) default-dirs)}
              (select-keys (meta found) [:scanned-files :skipped-links :skipped-submodules])))
     (catch Exception ex
-      {:ok? false :scanned-files 0 :skipped-links [] :skipped-submodules [] :found (sorted-map) :parse-errors {}
+      {:ok? false :scanned-files nil :skipped-links [] :skipped-submodules [] :found (sorted-map) :parse-errors {}
        :verdicts [(str "ratchet/config: " (ex-message ex))]})))
+
+(def ^:dynamic *report-out*
+  "Tests may bind a PrintStream to capture report lines. When nil, lines go straight
+  to process standard output (file descriptor 1), bypassing test-runner capture."
+  nil)
 
 (defn is-ratchet-green
   "clojure.test helper: print advisory scope, then assert the index-only verdict."
@@ -290,7 +295,14 @@
   (let [result (check {:root root :ratchet kind})
         untracked (if (:dirs result)
                     (untracked-advisory root (:dirs result))
-                    {:error "scan scope unknown (ratchet config error)"})]
-    (doseq [line (report-lines kind result untracked)] (println line))
+                    {:error "scan scope unknown (ratchet config error)"})
+        ;; Do not close this stream: that would close process stdout (fd 1).
+        ^java.io.PrintStream out (or *report-out*
+                                    #?(:bb System/out
+                                       :clj (java.io.PrintStream.
+                                             (java.io.FileOutputStream. java.io.FileDescriptor/out)
+                                             true "UTF-8")))]
+    (doseq [line (report-lines kind result untracked)] (.println out ^String line))
+    (.flush out)
     (t/is (:ok? result) (str/join "\n" (:verdicts result)))))
 ))

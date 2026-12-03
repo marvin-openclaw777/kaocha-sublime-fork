@@ -321,6 +321,9 @@
       (let [result (r/check {:root root :ratchet :redefs :data-file "missing.edn"})]
         (is (false? (:ok? result)))
         (is (str/includes? (str (:verdicts result)) "data file not in the git index: missing.edn; git add it"))
+        (is (nil? (:scanned-files result)))
+        (is (str/starts-with? (first (r/report-lines :redefs result {:paths []}))
+                              "ratchet redefs: ? files scanned;"))
         (is (= {} (:parse-errors result)))))))
 
 ;; INTENT-TEST: RATCHET-REDEFS-NEVER-GROW-060
@@ -567,6 +570,14 @@
 
 
 ;; INTENT-TEST: RATCHET-INDEX-INPUTS-062
+(deftest report-bypasses-out-capture
+  (with-fixture
+    (fn [root]
+      (adopt! root)
+      (is (:ok? (r/check {:root root :ratchet :redefs})))
+      (is (empty? (with-out-str (r/is-ratchet-green :redefs root)))))))
+
+;; INTENT-TEST: RATCHET-INDEX-INPUTS-062
 (deftest report-line-shapes
   (is (= ["ratchet redefs: 0 files scanned; 0 symlinks and 0 submodules reported, not counted; 0 untracked files not counted until staged"]
          (r/report-lines :redefs {:scanned-files 0 :skipped-links [] :skipped-submodules []} {:paths []})))
@@ -600,9 +611,12 @@
           (spit (io/file root "src/new.clj") "(with-redefs)")
           (let [result (r/check {:root root :ratchet :redefs})
                 counters (ref t/*initial-report-counters*)
-                output (with-out-str
-                         (binding [t/*report-counters* counters]
-                           (r/is-ratchet-green :redefs root)))
+                output (let [bytes (java.io.ByteArrayOutputStream.)]
+                         (with-open [stream (java.io.PrintStream. bytes true "UTF-8")]
+                           (binding [t/*report-counters* counters
+                                     r/*report-out* stream]
+                             (r/is-ratchet-green :redefs root)))
+                         (.toString bytes "UTF-8"))
                 lines ["ratchet redefs: 4 files scanned; 1 symlinks and 1 submodules reported, not counted; 1 untracked files not counted until staged"
                        "ratchet redefs: symlink reported, not counted: src/link.clj"
                        "ratchet redefs: submodule reported, not counted: sub"
@@ -630,9 +644,12 @@
       (spit (io/file root "lib/new.clj") "(with-redefs)")
       (let [result (r/check {:root root :ratchet :redefs})
             counters (ref t/*initial-report-counters*)
-            output (with-out-str
-                     (binding [t/*report-counters* counters]
-                       (r/is-ratchet-green :redefs root)))]
+            output (let [bytes (java.io.ByteArrayOutputStream.)]
+                     (with-open [stream (java.io.PrintStream. bytes true "UTF-8")]
+                       (binding [t/*report-counters* counters
+                                 r/*report-out* stream]
+                         (r/is-ratchet-green :redefs root)))
+                     (.toString bytes "UTF-8"))]
         (is (= ["lib"] (:dirs result)))
         (is (str/includes? output "ratchet redefs: untracked, not counted until staged: lib/new.clj"))
         (is (= {:test 0 :pass 1 :fail 0 :error 0} @counters) "the advisory never changes the verdict")))))
@@ -652,8 +669,11 @@
           (is (:ok? (r/check {:root root :ratchet :redefs})))
           (is (zero? @calls))
           (is (= {:error "git failed: listing broken"} (r/untracked-advisory root nil)))
-          (is (str/includes? (with-out-str
-                               (binding [t/*report-counters* counters]
-                                 (r/is-ratchet-green :redefs root)))
+          (is (str/includes? (let [bytes (java.io.ByteArrayOutputStream.)]
+                               (with-open [stream (java.io.PrintStream. bytes true "UTF-8")]
+                                 (binding [t/*report-counters* counters
+                                           r/*report-out* stream]
+                                   (r/is-ratchet-green :redefs root)))
+                               (.toString bytes "UTF-8"))
                              "ratchet redefs: untracked listing unavailable: git failed: listing broken"))
           (is (= {:test 0 :pass 1 :fail 0 :error 0} @counters)))))))
