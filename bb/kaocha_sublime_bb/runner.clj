@@ -70,23 +70,25 @@
               (when (= :begin-test-var type)
                 (swap! executed conj var))
               (report-receipt event))]
-      (binding [t/*report-counters* (ref t/*initial-report-counters*)
-                t/report report]
-        (doseq [vars (vals groups)]
-          (try (t/test-vars (distinct vars))
-               (catch Throwable e
-                 (report {:type :error :actual e :message "Uncaught fixture exception"}))))))
+      ;; One process per selection. Joined Java threads lack the test thread's bindings.
+      (with-redefs [t/report report]
+        (binding [t/*report-counters* (ref t/*initial-report-counters*)]
+          (doseq [vars (vals groups)]
+            (try (t/test-vars (distinct vars))
+                 (catch Throwable e
+                   (report {:type :error :actual e :message "Uncaught fixture exception"})))))))
     (let [{:keys [tests fail error]} @counts
           empty-targets (keep (fn [[n vars]] (when (empty? vars) (str n))) groups)
           unexecuted (map test-id (set/difference selected @executed))
           missing (seq (take 10 (sort (concat empty-targets unexecuted))))
+          complete? (and (not missing) (= tests (count selected) (count @evidence)))
           status (cond (pos? (+ fail error)) "fail"
-                       (or missing (zero? tests)) "unknown"
+                       (or (not complete?) (zero? tests)) "unknown"
                        :else "pass")]
       (cond-> {:status status :counts @counts :failures @failures
                :tests (vec (sort (map test-id @executed)))
                :test-evidence @evidence
-               :test-evidence-complete (and (not missing) (= tests (count selected) (count @evidence)))
+               :test-evidence-complete complete?
                :failures-omitted (- (+ fail error) (count @failures))}
         (not= status "pass") (assoc :stage "run")
         (zero? tests) (assoc :error "No tests ran")
@@ -108,4 +110,5 @@
 
 (defn -main [_ result-file & targets]
   (let [result (binding [*out* *err*] (check targets))]
-    (spit result-file (json/generate-string result))))
+    (spit result-file (json/generate-string result))
+    (System/exit (case (:status result) "pass" 0 "fail" 1 2))))

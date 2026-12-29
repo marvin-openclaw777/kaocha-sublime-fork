@@ -598,11 +598,21 @@ def run_check(command, root, names, budget, output, *, new_session=True):
             if isinstance(exc, KeyboardInterrupt):
                 raise
             raise CensusError('timeout', f'babashka check exceeded {budget:g} seconds') from exc
-        if process.returncode or not result.is_file():
+        if not result.is_file():
             raise CensusError('crash', f'babashka exited without a result (exit {process.returncode})')
         receipt = json.loads(result.read_text())
         if not isinstance(receipt, dict) or receipt.get('status') not in ('pass', 'fail', 'unknown'):
             raise CensusError('crash', 'babashka wrote an invalid result')
+        # INTENT: LOOP-BB-EXIT-063
+        expected = {'pass': 0, 'fail': 1, 'unknown': 2}[receipt['status']]
+        if process.returncode != expected:
+            raise CensusError('crash', 'babashka exit disagrees with result')
+        if expected == 0:
+            counts = receipt.get('counts') or {}
+            if (receipt.get('test-evidence-complete') is not True or
+                    not counts.get('tests') or not counts.get('assertions') or
+                    counts.get('fail') != 0 or counts.get('error') != 0):
+                raise CensusError('crash', 'babashka pass lacks complete test evidence')
         resolved_root = Path(os.path.realpath(root))
         for failure in receipt.get('failures', ()):
             file = failure.get('file')

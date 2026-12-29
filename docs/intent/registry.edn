@@ -600,4 +600,10 @@
    :boundaries ["Git environment and argv" "Invalid path and content bytes" "Missing and oversized blobs" "Dot scopes" "Directory-only writes"]
    :tests [:git-environment-allowlist :replacement-objects-ignored :invalid-index-paths :invalid-blob-utf8 :untracked-does-not-affect-check :missing-index-blob :large-index-blob :dot-directory-scopes :snapshot-detects-empty-directory :report-line-shapes :visible-advisories-preserve-verdict :advisory-uses-configured-dirs :untracked-advisory-failure]
    :rationale "Restrict uncontrolled input and use Git primitives; fail closed without worktree-dependent verdicts."}
+  {:id :LOOP-BB-EXIT-063 :status :active
+   :ears "When a bb check finishes the child shall exit 0 for pass, 1 for fail and 2 for unknown and the parent shall reject inconsistent evidence."
+   :misreadings ["A JSON file alone proves a pass."]
+   :boundaries ["Isolated processes and joined callbacks"]
+   :tests [:test_worker_exit :test_conflicting_exit :test_explicit_classpath]
+   :rationale "A shell must see the same failures as the receipt."}
 ]}

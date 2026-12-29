@@ -480,3 +480,9 @@ and the next check reloads the closure again, which repairs the namespace.
 
 Never vendor `bin/dev-loop` or `dev/feedback.clj` into a repo. Improvements land
 here, with tests: `python3 -m unittest discover -s test -p 'test_*.py' -v`.
+
+For a one-off Babashka check with your own classpath, run
+`bin/bb-test -cp src:test my.app-test my.other-test/example`. It exits 0 on pass,
+1 on failure and 2 on missing evidence (even if a test calls `System/exit 0`).
+It skips the census and project bb.edn. Results are advisory. Use `test-focus`
+for the normal JVM or parity-checked auto route.
