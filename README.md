@@ -486,3 +486,15 @@ For a one-off Babashka check with your own classpath, run
 1 on failure and 2 on missing evidence (even if a test calls `System/exit 0`).
 It skips the census and project bb.edn. Results are advisory. Use `test-focus`
 for the normal JVM or parity-checked auto route.
+
+### Independent namespace batches
+
+Run `bin/test-batch --root . --workers 2 a-test b-test c-test` for advisory
+feedback. Each free JVM takes the next namespace, longest known first. Defaults
+are two JVMs per batch and four across batches using the same user state directory
+and `--shared-workers` limit. A full pool returns 2. Like `test-focus`, the command
+accepts `--aliases`. Workers use normal JIT settings, private temporary folders
+and separate logs and receipts under `.dev-loop/batches/`.
+The project directory, ports and external services are still shared. Use only
+independent namespaces. Suite hooks run per namespace. Exit 1 means failure and
+2 means incomplete evidence or worker trouble. Keep using the warm JVM for edits.

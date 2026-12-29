@@ -53,14 +53,14 @@ RUNNER_DEPS = (('nrepl/nrepl', '1.3.1'), ('org.clojure/tools.namespace', '1.5.0'
 
 # ---------------------------------------------------------------- launch command
 
-def library_sdeps(library=LIBRARY):
+def library_sdeps(library=LIBRARY, *, main=RUNNER_NS):
     """EDN for -Sdeps: one alias that adds THIS library (absolute path), the runner's
     deps, and the runner main. Appended last to -M so its :main-opts win and its
     local/kaocha-sublime coordinate overrides any relative one in a repo alias."""
     deps = ' '.join(name + ' {:mvn/version ' + json.dumps(version) + '}'
                     for name, version in RUNNER_DEPS)
     return ('{:aliases {' + LIBRARY_ALIAS + ' {:extra-deps {local/kaocha-sublime {:local/root ' +
-            json.dumps(str(library)) + '} ' + deps + '} :main-opts ["-m" "' + RUNNER_NS + '"]}}}')
+            json.dumps(str(library)) + '} ' + deps + '} :main-opts ["-m" "' + main + '"]}}}')
 
 
 def runner_command(root, aliases, generation, library=LIBRARY, *, idle_minutes=DEFAULT_IDLE_MINUTES,

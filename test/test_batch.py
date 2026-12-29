@@ -49,3 +49,18 @@ class BatchTests(unittest.TestCase):
                     self.assertEqual(0, third)
         with slots(self.root, 3, 3) as available:
             self.assertEqual(3, available)
+
+    @unittest.skipUnless(os.getenv('KAOCHA_SUBLIME_NATIVE_CLOJURE') == '1', 'requires JVMs')
+    def test_native_batch(self):
+        (self.root / 'deps.edn').write_text('{:aliases {:test {:extra-paths ["test"]}}}')
+        (self.root / 'test').mkdir()
+        for name, body in [('a', 'true'), ('b', '(do (doto (Thread. (fn [] (is false))) .start .join) true)'), ('c', 'true')]:
+            (self.root / 'test' / (name + '_test.clj')).write_text(
+                f'(ns {name}-test (:require [clojure.test :refer [is deftest]])) (deftest x (is {body}))')
+        for jobs, code in [(['a-test', 'b-test', 'c-test'], 1), (['c-test', 'a-test'], 0)]:
+            p = subprocess.run([BIN / 'test-batch', '--workers', '2', *jobs], cwd=self.root,
+                               capture_output=True, text=True, timeout=120)
+            if p.returncode != code:
+                logs = [f.read_text()[-2000:] for f in self.root.glob('.dev-loop/batches/*/*/log')]
+                self.fail((p.returncode, p.stderr, p.stdout, logs))
+            self.assertCountEqual(jobs, [r['target'] for r in json.loads(p.stdout)['results']])
