@@ -692,6 +692,22 @@
         (assoc ::path (str path))
         (update :kaocha.result/tests #(mapv (fn [t] (assoc t ::path (str path))) %)))))
 
+;; INTENT: LOOP-JOINED-065
+(defn- joined-reporter [reporter]
+  ;; Kaocha replaces the root report function, but its history and counters
+  ;; are thread-local. Preserve the active serial test's bindings for a joined
+  ;; Java callback. Futures already convey their own bindings.
+  (let [active (atom nil)]
+    (fn [{:keys [type] :as event}]
+      (case type
+        :begin-test-var (do (reset! active (bound-fn [e] (reporter e)))
+                            (reporter event))
+        :end-test-var (do (reset! active nil) (reporter event))
+        (let [forward (when (and (not api/*active?*)
+                                 (or (= :pass type) (hierarchy/fail-type? event)))
+                        @active)]
+          ((or forward reporter) event))))))
+
 (defplugin kaocha.plugin/run-receipt
   (config [config]
     (install-summary-adapter!)
@@ -736,7 +752,8 @@
           (assoc config ::state (begin! config)) config))))
   (pre-load [config]
     (let [state (or (::state config) (begin! config))
-          reporter (:kaocha/reporter config)]
+          reporter (cond-> (:kaocha/reporter config)
+                     (:events state) joined-reporter)]
       (when-let [namespaces (seq (cond->> (::probe-namespaces config)
                                    (::configured-probe? config) (filterv loadable-namespace?)))]
         (try (image/reload-probe! namespaces)

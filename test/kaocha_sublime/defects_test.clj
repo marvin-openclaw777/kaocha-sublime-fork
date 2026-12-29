@@ -812,3 +812,15 @@
         (let [answer (probe-run '[configured-hook-test] cfg)]
           (is (= exit (:exit answer)) (str (:error answer)))
           (is (= log @*configured-hook-log*)))))))
+
+;; INTENT-TEST: LOOP-JOINED-065
+(deftest joined-callback-fails-probe
+  (doseq [[n callback] [['thread-probe-test "(doto (Thread. (fn [] (is false))) .start .join)"]
+                        ['future-probe-test "@(future (is false))"]]]
+    (let [cfg (nested-fixture n "" (str "(do " callback " true)"))
+          answer (probe-run [n] cfg)
+          r (some-> (:path answer) slurp clojure.edn/read-string)]
+      (is (= 1 (:exit answer)) (str n))
+      (is (= {:pass 1 :fail 1 :assertions 2} (select-keys (:totals r) [:pass :fail :assertions])))
+      (is (= 1 (count (:failures r))))
+      (is (= :fail (get-in r [:tests 0 :outcome]))))))

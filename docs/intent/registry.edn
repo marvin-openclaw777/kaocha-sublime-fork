@@ -612,4 +612,10 @@
    :boundaries ["Computed calls widen selection. Aliases and higher-order calls are outside the literal scan."]
    :tests [:runtime-links :reloads-literal-target]
    :rationale "A focused run can otherwise test stale code."}
+  {:id :LOOP-JOINED-065 :status :active
+   :ears "When a joined Java callback reports a failure during a serial probe the test counts and exit shall reflect that failure."
+   :misreadings ["Reporting to stderr is sufficient."]
+   :boundaries ["From begin-test-var until end-test-var"]
+   :tests [:joined-callback-fails-probe]
+   :rationale "Raw Java threads do not inherit Kaocha history or clojure.test counters."}
 ]}

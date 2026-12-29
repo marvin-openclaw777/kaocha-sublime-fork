@@ -8,3 +8,6 @@
   reachability expands affected selection. Forward reachability expands warm
   reloads only inside the requested tree. Keep static ordering constraints
   when a runtime call closes a cycle. Computed targets cannot be inferred.
+* LOOP-JOINED-065 routes raw thread assertions through the current test's
+  reporter bindings during a serial probe. The test must join the callback.
+  Late reports and concurrent test vars have no reliable owner.
