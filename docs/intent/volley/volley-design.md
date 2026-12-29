@@ -14,3 +14,8 @@
 * LOOP-DISPATCH-066 starts workers against one immutable manifest. Exclusive
   file creation assigns the next namespace, with no central JVM or shared
   receipt lock. A dead worker leaves missing evidence and fails the batch.
+* LOOP-BATCH-067 uses the last available duration only to prioritize work.
+  Workers get separate temp folders and receipt directories. The parent
+  checks exits and every indexed result. This command never certifies a merge.
+* LOOP-SLOTS-068 coordinates simultaneous batch launches with nonblocking
+  file locks in the user's shared state directory. A full pool returns busy.

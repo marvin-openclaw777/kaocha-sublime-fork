@@ -624,4 +624,16 @@
    :boundaries ["One local filesystem and private worker directories."]
    :tests [:pulls-next-job]
    :rationale "A slow namespace should not pin a whole shard."}
+  {:id :LOOP-BATCH-067 :status :active
+   :ears "When test-batch runs named namespaces it shall start the slowest known jobs first and reject missing, mismatched or failed results and abnormal worker exits."
+   :misreadings ["A timing history defines the test set."]
+   :boundaries ["Explicit targets and opt-in JVM pool."]
+   :tests [:test_schedule :test_results :test_native_batch]
+   :rationale "Keep workers busy without losing evidence of scope."}
+  {:id :LOOP-SLOTS-068 :status :active
+   :ears "When concurrent batches use the same state directory and shared limit, the total number of reserved JVMs shall stay within it."
+   :misreadings ["Other launchers also participate."]
+   :boundaries ["Advisory locks, held by the parent until workers stop."]
+   :tests [:test_worker_slots]
+   :rationale "Several agents need timely feedback at once."}
 ]}

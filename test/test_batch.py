@@ -1,0 +1,51 @@
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+from stats_test_support import isolate_stats as setUpModule
+
+BIN = Path(__file__).resolve().parents[1] / 'bin'
+
+
+# INTENT-TEST: LOOP-BATCH-067
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.batch = runpy.run_path(str(BIN / 'sublime_batch.py'))
+
+    def test_schedule(self):
+        history = self.root / 'times'
+        jobs = ['a', 'b', 'c']
+        for contents in ('bad', '[]', '{}'):
+            history.write_text(contents)
+            self.assertEqual(jobs, self.batch['schedule'](jobs, history))
+        history.write_text('{"b":50,"a":1,"d":9000}')
+        self.assertEqual(['b', 'a', 'c'], self.batch['schedule'](jobs, history))
+
+    def test_results(self):
+        results = self.batch['results']
+        good = dict(target='a', status='pass', counts=dict(tests=1, fail=0, error=0), ms=50)
+        self.assertEqual('unknown', results(self.root, ['a'], [0])['status'])
+        for change, codes, expected in [({}, [0, 0], 'pass'), ({}, [0, 1], 'unknown'),
+                                        ({'status': 'fail'}, [0], 'fail'),
+                                        ({'target': 'b'}, [0], 'unknown'),
+                                        ({'counts': {}}, [0], 'unknown')]:
+            (self.root / '0.json').write_text(json.dumps({**good, **change}))
+            self.assertEqual(expected, results(self.root, ['a'], codes)['status'])
+
+    # INTENT-TEST: LOOP-SLOTS-068
+    def test_worker_slots(self):
+        slots = self.batch['slots']
+        with slots(self.root, 2, 3) as first:
+            self.assertEqual(2, first)
+            with slots(self.root, 2, 3) as second:
+                self.assertEqual(1, second)
+                with slots(self.root, 1, 3) as third:
+                    self.assertEqual(0, third)
+        with slots(self.root, 3, 3) as available:
+            self.assertEqual(3, available)
