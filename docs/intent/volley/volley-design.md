@@ -11,3 +11,6 @@
 * LOOP-JOINED-065 routes raw thread assertions through the current test's
   reporter bindings during a serial probe. The test must join the callback.
   Late reports and concurrent test vars have no reliable owner.
+* LOOP-DISPATCH-066 starts workers against one immutable manifest. Exclusive
+  file creation assigns the next namespace, with no central JVM or shared
+  receipt lock. A dead worker leaves missing evidence and fails the batch.

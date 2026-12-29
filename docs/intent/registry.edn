@@ -618,4 +618,10 @@
    :boundaries ["From begin-test-var until end-test-var"]
    :tests [:joined-callback-fails-probe]
    :rationale "Raw Java threads do not inherit Kaocha history or clojure.test counters."}
+  {:id :LOOP-DISPATCH-066 :status :active
+   :ears "When workers share a manifest each namespace shall be claimed at most once by the next free worker and produce an indexed outcome."
+   :misreadings ["A process exit proves every job ran."]
+   :boundaries ["One local filesystem and private worker directories."]
+   :tests [:pulls-next-job]
+   :rationale "A slow namespace should not pin a whole shard."}
 ]}
