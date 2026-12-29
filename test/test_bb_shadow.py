@@ -79,6 +79,7 @@ else:
     counts = {COUNTS!r}
     counts.update(json.loads(os.environ.get('TEST_BB_COUNTS', '{{}}')))
     result.write_text(json.dumps({{'status': 'pass', 'counts': counts,
+                                  'test-evidence-complete': True,
                                   'tests': [os.environ.get('TEST_BB_MEMBER', '{TARGET}/works')]}}))
     print('Babashka diagnostics', file=sys.stderr)
 ''')
