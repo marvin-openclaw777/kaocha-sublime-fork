@@ -5,6 +5,7 @@
             [clojure.set :as set]
             [clojure.string :as str]
             [kaocha-sublime.candidate :as candidate]
+            [kaocha-sublime.dynamic :as dynamic]
             [kaocha.plugin :refer [defplugin]]
             [kaocha.result :as result]
             [kaocha.testable :as testable]
@@ -72,7 +73,8 @@
           (merge {:snapshot now :files (vec (sort changed)) :known known}
                  (if reason {:reason reason}
                      {:closure (if followup (:closure followup)
-                                   (closure graph known (set (map filemap changed))))})))
+                                   (dynamic/dependents filemap #(closure graph known %)
+                                                       (set (map filemap changed))))})))
         (catch Exception e {:reason (str "selection unavailable: " (.getMessage e)) :files []})))))
 
 (defn- namespace-nodes [plan]

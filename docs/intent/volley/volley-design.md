@@ -4,3 +4,7 @@
   reports assertions across threads for the duration of one isolated check.
   Callbacks must finish before the test returns. The parent rejects missing or
   conflicting evidence. These checks remain advisory.
+* LOOP-DYNAMIC-064 reads literal calls without running project code. Reverse
+  reachability expands affected selection. Forward reachability expands warm
+  reloads only inside the requested tree. Keep static ordering constraints
+  when a runtime call closes a cycle. Computed targets cannot be inferred.

@@ -1015,3 +1015,14 @@
         (swap! activity assoc :max-check-minutes 0)
         (is (= :passed (run 1800001)))
         (is (= 1 (count @stopped)))))))
+
+;; INTENT-TEST: LOOP-DYNAMIC-064
+(deftest reloads-literal-target
+  (let [v (requiring-resolve 'kaocha-sublime.runner-fixture/not-a-test)]
+    (try
+      (alter-var-root v (constantly :stale))
+      (let [r (runner/check! ["kaocha-sublime.dynamic-fixture/missing"])]
+        (is (= ["kaocha-sublime.runner-fixture" "kaocha-sublime.dynamic-fixture"]
+               (:reload-targets r)))
+        (is (= 1 @(requiring-resolve 'kaocha-sublime.dynamic-fixture/captured))))
+      (finally (alter-var-root v (constantly 1))))))

@@ -606,4 +606,10 @@
    :boundaries ["Isolated processes and joined callbacks"]
    :tests [:test_worker_exit :test_conflicting_exit :test_explicit_classpath]
    :rationale "A shell must see the same failures as the receipt."}
+  {:id :LOOP-DYNAMIC-064 :status :active
+   :ears "When a project uses literal require or requiring-resolve calls, affected selection and warm reload shall follow their local dependencies transitively."
+   :misreadings ["Runtime links replace declared dependencies."]
+   :boundaries ["Computed calls widen selection. Aliases and higher-order calls are outside the literal scan."]
+   :tests [:runtime-links :reloads-literal-target]
+   :rationale "A focused run can otherwise test stale code."}
 ]}

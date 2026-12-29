@@ -9,10 +9,10 @@
   {:kaocha.testable/type :kaocha.type/ns :kaocha.testable/id (keyword n)
    :kaocha.ns/name n :kaocha.test-plan/tests
    [{:kaocha.testable/type :kaocha.type/var :kaocha.testable/id (keyword (str n) "test")}]})
-(defn selection-fixture []
+(defn selection-fixture [& [core]]
   (let [root (temp-dir)
         files {"leaf.clj" "(ns app.leaf)\n(def x 1)\n"
-               "core.clj" "(ns app.core (:require [app.leaf]))\n"
+               "core.clj" (or core "(ns app.core (:require [app.leaf]))\n")
                "core_test.clj" "(ns app.core-test (:require [app.core]))\n"
                "other_test.clj" "(ns app.other-test)\n"
                "resource.edn" "{:x 1}"}]
@@ -76,3 +76,14 @@
                     (f (assoc followup :kaocha.result/tests [])) followup)
             manual (select! (assoc next-config :kaocha.watch/tracker (:kaocha.watch/tracker after)))]
         (is (string? (get-in manual [:kaocha.plugin.affected/selection :reason])))))))
+
+;; INTENT-TEST: LOOP-DYNAMIC-064
+(deftest runtime-links
+  (doseq [call ["(requiring-resolve 'app.leaf/x)" "(clojure.core/require '[app.leaf :as l])"
+                "(require 'app.leaf)" "(clojure.core/requiring-resolve 'app.leaf/x)"]]
+    (let [{:keys [root config]} (selection-fixture (str "(ns app.core) (defn f [] " call ")"))]
+      (spit (io/file root "leaf.clj") "\n; edit" :append true)
+      (is (= ['app.core-test] (:namespaces (:kaocha.plugin.affected/selection (select! config)))) call)))
+  (let [{:keys [root config]} (selection-fixture "(ns app.core) (defn f [x] (requiring-resolve x))")]
+    (spit (io/file root "leaf.clj") "\n; edit" :append true)
+    (is (= 2 (:selected (:kaocha.plugin.affected/selection (select! config)))))))
