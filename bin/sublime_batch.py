@@ -9,7 +9,7 @@ import json
 def slots(state, requested, limit):
     state.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
-        reserved = 0
+        reserved = []
         for i in range(limit):
             lock = stack.enter_context((state / f'worker-{i}').open('a'))
             try:
@@ -17,10 +17,11 @@ def slots(state, requested, limit):
             except BlockingIOError:
                 lock.close()
                 continue
-            reserved += 1
-            if reserved == requested:
+            # INTENT: LOOP-CANCEL-071
+            reserved.append(lock.fileno())
+            if len(reserved) == requested:
                 break
-        yield reserved
+        yield tuple(reserved)
 
 
 # INTENT: LOOP-BATCH-067

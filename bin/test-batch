@@ -17,12 +17,24 @@ from sublime_stats import stats_path
 loop = runpy.run_path(str(Path(__file__).resolve().with_name('sublime-loop')))
 
 
-def run(root, directory, aliases, workers):
+def run(root, directory, aliases, handles):
     deps = loop['library_sdeps'](main='kaocha-sublime.batch')
     children = []
     deadline = time.monotonic() + 900
+    # INTENT: LOOP-CANCEL-071
+    # Never raise from a handler between spawn and recording the child's PID.
+    stopping = False
+
+    def cancel(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    previous = {sig: signal.signal(sig, cancel)
+                for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
     try:
-        for i in range(workers):
+        for i, handle in enumerate(handles):
+            if stopping:
+                return [2]
             worker = directory / str(i)
             worker.mkdir()
             cmd = ['clojure', '-Sdeps', deps, '-J-Xms64m', '-J-Xmx512m',
@@ -30,10 +42,15 @@ def run(root, directory, aliases, workers):
                    str(directory), worker.name]
             with (worker / 'log').open('wb') as log:
                 children.append(subprocess.Popen(cmd, cwd=root, env=dict(os.environ, TMPDIR=str(worker)),
-                                                 stdin=subprocess.DEVNULL, stdout=log,
+                                                 pass_fds=(handle,), stdin=subprocess.DEVNULL, stdout=log,
                                                  stderr=subprocess.STDOUT, start_new_session=True))
         for child in children:
-            child.wait(timeout=max(0, deadline - time.monotonic()))
+            while not stopping and child.poll() is None:
+                try:
+                    child.wait(timeout=min(.1, max(0, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(exc, file=sys.stderr)
         return [2]
@@ -45,7 +62,9 @@ def run(root, directory, aliases, workers):
                 except ProcessLookupError:
                     pass
                 child.wait()
-    return [child.returncode for child in children]
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return [2] if stopping else [child.returncode for child in children]
 
 
 def main():
@@ -67,11 +86,11 @@ def main():
     history = cache / 'times.json'
     jobs = schedule(list(dict.fromkeys(args.names)), history)
     (directory / 'jobs').write_text('\n'.join(jobs), encoding='utf-8')
-    with slots(stats_path().parent / 'slots', min(args.workers, len(jobs)), args.shared_workers) as n:
-        if not n:
+    with slots(stats_path().parent / 'slots', min(args.workers, len(jobs)), args.shared_workers) as handles:
+        if not handles:
             print(json.dumps(dict(status='unknown', error='all batch workers busy', authority=False)))
             return 2
-        codes = run(root, directory, args.aliases or loop['default_aliases'](root), n)
+        codes = run(root, directory, args.aliases or loop['default_aliases'](root), handles)
     receipt = results(directory, jobs, codes)
     print(json.dumps(receipt))
     times = read(history)

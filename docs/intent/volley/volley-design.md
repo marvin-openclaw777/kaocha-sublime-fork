@@ -22,3 +22,7 @@
 * LOOP-COMPUTED-069 treats a computed require as an edge from the caller
   to every possible changed namespace. Reachability still starts with the
   caller and its dependents, so unrelated tests stay out of the run.
+* LOOP-CANCEL-071 keeps a worker's slot locked for its lifetime. Each worker
+  inherits just its own lock. Catchable cancellation stops and reaps process
+  groups before releasing slots. If the launcher dies without cleanup, a live
+  worker retains its own lock until exit.

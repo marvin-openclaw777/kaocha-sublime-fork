@@ -642,4 +642,10 @@
    :boundaries ["Literal calls and computed arguments of direct calls."]
    :tests [:runtime-links]
    :rationale "A generic reload helper makes every other edit expensive if selection gives up."}
+  {:id :LOOP-CANCEL-071 :status :active
+   :ears "When test-batch receives TERM, HUP or INT it shall stop its worker groups and return nonzero. A live worker shall retain its slot after a hard kill of the launcher."
+   :misreadings ["Only the parent needs to hold a slot."]
+   :boundaries ["Local POSIX file locks and workers inheriting their descriptor through exec."]
+   :tests [:test_batch_cancellation]
+   :rationale "Agent timeouts must not let successive batches exceed the shared budget."}
 ]}
