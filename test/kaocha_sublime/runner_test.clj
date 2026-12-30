@@ -2,6 +2,8 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [clojure.tools.namespace.track :as track]
+            [kaocha-sublime.dynamic :as dynamic]
             [kaocha-sublime.reload :as reload]
             [kaocha-sublime.runner :as runner]))
 
@@ -1030,3 +1032,15 @@
                (:reload-targets r)))
         (is (= 1 @(requiring-resolve 'kaocha-sublime.dynamic-fixture/captured))))
       (finally (alter-var-root v (constantly 1))))))
+
+;; INTENT-TEST: LOOP-THROUGH-080
+(deftest dormant-runtime-cycle
+  (let [deps '{root-test #{} asleep #{} bridge #{clojure.string} clojure.string #{}}
+        files (zipmap (keys deps) (keys deps))
+        tracker (track/add (track/tracker) deps)]
+    ;; Two dormant hops and a back edge. The live helper must precede the
+    ;; requested root, and the static edge must win over the runtime cycle.
+    (with-redefs [dynamic/links '{root-test #{asleep} asleep #{bridge} clojure.string #{asleep}}]
+      (let [[required order] (#'runner/reload-plan tracker files '[root-test] true)]
+        (is (= '[clojure.string root-test] (filterv required order)))
+        (is (< (.indexOf (vec order) 'clojure.string) (.indexOf (vec order) 'bridge)))))))

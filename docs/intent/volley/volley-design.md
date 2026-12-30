@@ -29,3 +29,11 @@
   inherits just its own lock. Catchable cancellation stops and reaps process
   groups before releasing slots. If the launcher dies without cleanup, a live
   worker retains its own lock until exit.
+
+### LOOP-THROUGH-080
+
+Walk the source graph independently of the runtime's loaded set. Include
+literal edges when deriving dependency order, then filter the ordered plan
+to mandatory namespaces and live dependencies. The first call through a
+dormant helper can now see an edited shared library without initializing the
+helper during reload. Compare seeded mixed graphs against a fresh JVM.

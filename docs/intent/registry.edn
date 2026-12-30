@@ -654,4 +654,10 @@
    :boundaries ["Static dependencies and explicitly named targets remain mandatory."]
    :tests [:test_lazy_links :reloads-literal-target]
    :rationale "Optional code may have unavailable dependencies and observable initialization."}
+  {:id :LOOP-THROUGH-080 :status :active
+   :ears "When a literal link reaches a live dependency through dormant code, a warm check shall refresh the live dependency before use and leave dormant initialization to the application."
+   :misreadings ["An unloaded library implies its dependencies are unloaded."]
+   :boundaries ["Mixed static and literal paths. Static dependencies of the requested roots are mandatory. Runtime cycles preserve static order."]
+   :tests [:test_through_lazy :test_lazy_graphs :dormant-runtime-cycle]
+   :rationale "An earlier check can load a library through another path. The first use of a new caller must see edits."}
 ]}

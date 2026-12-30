@@ -849,6 +849,7 @@
 
 ;; INTENT: LOOP-DYNAMIC-064
 ;; INTENT: LOOP-LAZY-070
+;; INTENT: LOOP-THROUGH-080
 (defn- reload-plan [tracker files requested reload?]
   (let [initial (::track/deps tracker)
         loaded (when reload? (loaded-libs))
@@ -858,9 +859,7 @@
         (if (or (seen n) (not (files n)))
           (recur graph (pop pending) (conj seen n))
           (let [links (when reload?
-                        ;; Reading a runtime link must not initialize a dormant plugin.
-                        (filter #(and (files %) (loaded %) (find-ns %))
-                                (dynamic/links (files n))))
+                        (filter files (dynamic/links (files n))))
                 ;; A runtime cycle cannot change the mandatory static order.
                 g (reduce (fn [g link]
                             (if (or (= n link) (dependency/depends? g link n))
@@ -868,8 +867,17 @@
                           graph (sort links))]
             (recur g (into (into (pop pending) links) (dependency/immediate-dependencies initial n))
                    (conj seen n))))
-        (let [order (::track/load tracker)]
-          [seen (if (identical? initial graph) order (sort (dependency/topo-comparator graph) order))])))))
+        (let [;; An unloaded caller may lead to a helper loaded by a different test.
+              ;; Walk and order the whole graph. Only live libraries and mandatory
+              ;; static dependencies of active roots should actually initialize.
+              active (if reload?
+                       (into roots (filter #(and (files %) (loaded %) (find-ns %))) seen)
+                       roots)
+              required (if initial
+                         (into active (dependency/transitive-dependencies-set initial active))
+                         active)
+              order (::track/load tracker)]
+          [required (if (identical? initial graph) order (sort (dependency/topo-comparator graph) order))])))))
 
 (declare run-check!)
 

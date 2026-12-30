@@ -157,3 +157,64 @@ class ConfiguredProbeTest(unittest.TestCase):
         value.write_text('(ns live) (def value 1)')
         self.focus(0, 'lazy-test')
         self.assertFalse((self.root / 'unwanted').exists())
+
+    # INTENT-TEST: LOOP-THROUGH-080
+    def test_through_lazy(self):
+        c = self.write('src/c.clj', '(ns c) (def v 1)')
+        self.write('src/d.clj', '(ns d (:require [c])) (def v c/v)')
+        self.write('test/c_test.clj', '''(ns c-test (:require [c] [clojure.test :refer [is deftest]]))
+          (deftest seed (is (= 1 c/v)))''')
+        self.write('test/d_test.clj', '''(ns d-test (:require [clojure.test :refer [is deftest]]))
+          (deftest first-use (is (= 1 @(requiring-resolve 'd/v))))''')
+        self.start()
+        self.focus(0, 'c-test')
+        c.write_text('(ns c) (def v 2)')
+        red = self.focus(1, 'd-test')
+        self.assertEqual(1, red['counts']['fail'])
+        self.assertEqual(['c', 'd-test'], red['reload-targets'])
+        c.write_text('(ns c) (def v 1)')
+        self.focus(0, 'd-test')
+
+    # INTENT-TEST: LOOP-THROUGH-080
+    def test_lazy_graphs(self):
+        """Compare a first visit via mixed edges with a clean JVM on the edited files."""
+        import random
+        rng = random.Random(4809)
+        header = '(ns %s (:require [clojure.test :refer [is deftest]]))'
+        seed = [header % 'seed-test', '(deftest load-some (is true)']
+        check = [header % 'graph-test']
+        edits = []
+        for g in range(16):
+            nodes = [f'g{g}.n{i}' for i in range(6)]
+            edit = rng.choice(nodes[1:])
+            scores = {}
+            for i in reversed(range(len(nodes))):
+                name = nodes[i]
+                # Include a path through every node plus random shortcuts.
+                deps = nodes[i+1:i+2] + [n for n in nodes[i+2:] if rng.randrange(3) == 0]
+                static = {n for n in deps if rng.randrange(2)}
+                imports = ' '.join(f'[{n}]' for n in sorted(static))
+                decl = f' (:require {imports})' if static else ''
+                calls = ' '.join(f'({n}/v)' if n in static else f"((requiring-resolve '{n}/v))"
+                                 for n in deps)
+                code = f'(ns {name}{decl}) (defn v [] (+ 1 {calls}))'
+                path = self.write(f'src/g{g}/n{i}.clj', code)
+                if name == edit:
+                    edits.append((path, code.replace('(+ 1 ', '(+ 2 ')))
+                if i and rng.randrange(2):
+                    seed.append(f"(require '{name})")
+                scores[name] = 1 + int(name == edit) + sum(scores[n] for n in deps)
+            check.append(f"(deftest case{g} (is (= {scores[nodes[0]]} ((requiring-resolve '{nodes[0]}/v)))))")
+        self.write('test/seed_test.clj', '\n'.join(seed) + ')')
+        self.write('test/graph_test.clj', '\n'.join(check))
+        self.start()
+        self.focus(0, 'seed-test')
+        for path, code in edits:
+            path.write_text(code)
+        warm = self.command(BIN / 'test-focus', '--root', str(self.root), 'graph-test')
+        self.assertEqual(0, self.command(BIN / 'sublime-loop', '--root', str(self.root), 'down').returncode)
+        self.start()
+        cold = self.focus(0, 'graph-test')
+        self.assertEqual(16, cold['counts']['pass'])
+        self.assertEqual(0, warm.returncode, warm.stderr)
+        self.assertEqual(cold['counts'], json.loads(warm.stdout)['counts'])
