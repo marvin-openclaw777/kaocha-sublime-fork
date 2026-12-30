@@ -19,3 +19,6 @@
   checks exits and every indexed result. This command never certifies a merge.
 * LOOP-SLOTS-068 coordinates simultaneous batch launches with nonblocking
   file locks in the user's shared state directory. A full pool returns busy.
+* LOOP-COMPUTED-069 treats a computed require as an edge from the caller
+  to every possible changed namespace. Reachability still starts with the
+  caller and its dependents, so unrelated tests stay out of the run.

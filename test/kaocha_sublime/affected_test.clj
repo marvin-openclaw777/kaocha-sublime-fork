@@ -78,6 +78,7 @@
         (is (string? (get-in manual [:kaocha.plugin.affected/selection :reason])))))))
 
 ;; INTENT-TEST: LOOP-DYNAMIC-064
+;; INTENT-TEST: LOOP-COMPUTED-069
 (deftest runtime-links
   (doseq [call ["(requiring-resolve 'app.leaf/x)" "(clojure.core/require '[app.leaf :as l])"
                 "(require 'app.leaf)" "(clojure.core/requiring-resolve 'app.leaf/x)"]]
@@ -86,4 +87,4 @@
       (is (= ['app.core-test] (:namespaces (:kaocha.plugin.affected/selection (select! config)))) call)))
   (let [{:keys [root config]} (selection-fixture "(ns app.core) (defn f [x] (requiring-resolve x))")]
     (spit (io/file root "leaf.clj") "\n; edit" :append true)
-    (is (= 2 (:selected (:kaocha.plugin.affected/selection (select! config)))))))
+    (is (= ['app.core-test] (:namespaces (:kaocha.plugin.affected/selection (select! config)))))))

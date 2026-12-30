@@ -636,4 +636,10 @@
    :boundaries ["Advisory locks, held by the parent until workers stop."]
    :tests [:test_worker_slots]
    :rationale "Several agents need timely feedback at once."}
+  {:id :LOOP-COMPUTED-069 :status :active
+   :ears "When a call computes its target, affected selection shall include the caller and its dependents for every source change."
+   :misreadings ["One computed call forces the full suite."]
+   :boundaries ["Literal calls and computed arguments of direct calls."]
+   :tests [:runtime-links]
+   :rationale "A generic reload helper makes every other edit expensive if selection gives up."}
 ]}

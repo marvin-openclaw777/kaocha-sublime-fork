@@ -855,7 +855,7 @@
       (if-let [n (peek pending)]
         (if (or (seen n) (not (files n)))
           (recur graph (pop pending) (conj seen n))
-          (let [links (when reload? (filter files (dynamic/links (files n) false)))
+          (let [links (when reload? (filter files (dynamic/links (files n))))
                 ;; A runtime cycle cannot change the mandatory static order.
                 g (reduce (fn [g link]
                             (if (or (= n link) (dependency/depends? g link n))
