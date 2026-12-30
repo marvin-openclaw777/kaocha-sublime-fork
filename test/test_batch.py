@@ -29,11 +29,12 @@ class BatchTests(unittest.TestCase):
 
     def test_results(self):
         results = self.batch['results']
-        good = dict(target='a', status='pass', counts=dict(tests=1, fail=0, error=0), ms=50)
+        good = dict(target='a', status='pass', counts=dict(tests=1, assertions=1, fail=0, error=0), ms=50)
         self.assertEqual('unknown', results(self.root, ['a'], [0])['status'])
         for change, codes, expected in [({}, [0, 0], 'pass'), ({}, [0, 1], 'unknown'),
                                         ({'status': 'fail'}, [0], 'fail'),
                                         ({'target': 'b'}, [0], 'unknown'),
+                                        ({'counts': dict(tests=1, assertions=0, fail=0, error=0)}, [0], 'unknown'),
                                         ({'counts': {}}, [0], 'unknown')]:
             (self.root / '0.json').write_text(json.dumps({**good, **change}))
             self.assertEqual(expected, results(self.root, ['a'], codes)['status'])

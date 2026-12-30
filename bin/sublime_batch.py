@@ -46,6 +46,7 @@ def results(directory, jobs, codes):
         if (row.get('target') != job or row.get('status') not in ('pass', 'fail', 'unknown')
                 or (row['status'] == 'pass' and
                     (not isinstance(counts, dict) or type(counts.get('tests')) is not int
+                     or type(counts.get('assertions')) is not int or counts['assertions'] <= 0
                      or counts['tests'] <= 0 or counts.get('error') != 0 or counts.get('fail') != 0))):
             row = dict(target=job, status='unknown', error='missing or inconsistent result')
         rows.append(row)
