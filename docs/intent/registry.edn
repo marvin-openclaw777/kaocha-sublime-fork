@@ -648,4 +648,10 @@
    :boundaries ["Local POSIX file locks and workers inheriting their descriptor through exec."]
    :tests [:test_batch_cancellation]
    :rationale "Agent timeouts must not let successive batches exceed the shared budget."}
+  {:id :LOOP-LAZY-070 :status :active
+   :ears "When reloading a literal runtime dependency the runner shall leave unloaded targets to the application and refresh loaded ones before their callers."
+   :misreadings ["Finding a link obliges the runner to load its target."]
+   :boundaries ["Static dependencies and explicitly named targets remain mandatory."]
+   :tests [:test_lazy_links :reloads-literal-target]
+   :rationale "Optional code may have unavailable dependencies and observable initialization."}
 ]}

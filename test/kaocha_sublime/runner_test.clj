@@ -1021,7 +1021,11 @@
   (let [v (requiring-resolve 'kaocha-sublime.runner-fixture/not-a-test)]
     (try
       (alter-var-root v (constantly :stale))
-      (let [r (runner/check! ["kaocha-sublime.dynamic-fixture/missing"])]
+      ;; Exercise reload under the current check. Starting a second check!
+      ;; here would try to take the same warm JVM's file lock twice.
+      (let [targets ["kaocha-sublime.dynamic-fixture/missing"]
+            r (#'runner/run-check! targets {} (volatile! targets))]
+        (is (= "focus" (:stage r)))
         (is (= ["kaocha-sublime.runner-fixture" "kaocha-sublime.dynamic-fixture"]
                (:reload-targets r)))
         (is (= 1 @(requiring-resolve 'kaocha-sublime.dynamic-fixture/captured))))

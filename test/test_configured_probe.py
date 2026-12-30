@@ -134,3 +134,26 @@ class ConfiguredProbeTest(unittest.TestCase):
                     log.unlink(missing_ok=True)
                     if trigger:
                         trigger.unlink()
+
+    # INTENT-TEST: LOOP-LAZY-070
+    def test_lazy_links(self):
+        self.write('src/dormant.clj', '(ns dormant) (spit "unwanted" "loaded")')
+        self.write('src/optional.clj', '(ns optional (:require [missing.plugin]))')
+        value = self.write('src/live.clj', '(ns live) (def value 1)')
+        self.write('test/lazy_test.clj', '''(ns lazy-test (:require [clojure.test :refer [deftest is]]))
+          (defn unused [] (require 'dormant))
+          (deftest example
+            (is (= :fallback (try (requiring-resolve 'optional/x)
+                                 (catch Throwable _ :fallback))))
+            (is (= 1 @(requiring-resolve 'live/value))))''')
+        self.start()
+        first = self.focus(0, 'lazy-test')
+        self.assertNotIn('live', first['reload-targets'])
+        value.write_text('(ns live) (def value 2)')
+        red = self.focus(1, 'lazy-test')
+        self.assertEqual('probe', red['stage'])
+        self.assertEqual(1, red['counts']['fail'], red.get('failures'))
+        self.assertIn('live', red['reload-targets'])
+        value.write_text('(ns live) (def value 1)')
+        self.focus(0, 'lazy-test')
+        self.assertFalse((self.root / 'unwanted').exists())

@@ -848,14 +848,19 @@
             entries))))
 
 ;; INTENT: LOOP-DYNAMIC-064
+;; INTENT: LOOP-LAZY-070
 (defn- reload-plan [tracker files requested reload?]
   (let [initial (::track/deps tracker)
+        loaded (when reload? (loaded-libs))
         roots (set requested)]
     (loop [graph initial, pending (vec roots), seen #{}]
       (if-let [n (peek pending)]
         (if (or (seen n) (not (files n)))
           (recur graph (pop pending) (conj seen n))
-          (let [links (when reload? (filter files (dynamic/links (files n))))
+          (let [links (when reload?
+                        ;; Reading a runtime link must not initialize a dormant plugin.
+                        (filter #(and (files %) (loaded %) (find-ns %))
+                                (dynamic/links (files n))))
                 ;; A runtime cycle cannot change the mandatory static order.
                 g (reduce (fn [g link]
                             (if (or (= n link) (dependency/depends? g link n))

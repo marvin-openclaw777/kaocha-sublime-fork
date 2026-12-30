@@ -22,6 +22,9 @@
 * LOOP-COMPUTED-069 treats a computed require as an edge from the caller
   to every possible changed namespace. Reachability still starts with the
   caller and its dependents, so unrelated tests stay out of the run.
+* LOOP-LAZY-070 preserves optional loads. Read every literal edge for selection,
+  but follow it for reload only when its target has already loaded. A dormant
+  plugin may have side effects or dependencies absent from this classpath.
 * LOOP-CANCEL-071 keeps a worker's slot locked for its lifetime. Each worker
   inherits just its own lock. Catchable cancellation stops and reaps process
   groups before releasing slots. If the launcher dies without cleanup, a live
