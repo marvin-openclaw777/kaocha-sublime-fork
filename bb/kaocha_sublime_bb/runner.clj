@@ -44,13 +44,16 @@
         failures (atom [])
         ;; INTENT: LOOP-BB-PARITY-046
         evidence (atom [])
+        active (atom nil)
         before (volatile! {})]
     (letfn [(report-receipt [{:keys [type var] :as event}]
               (case type
-                :begin-test-var (do (vreset! before @counts)
+                :begin-test-var (do (reset! active var)
+                                    (vreset! before @counts)
                                     (swap! counts update :tests inc))
                 :end-test-var
                 (do
+                  (reset! active nil)
                   (when (= (:assertions @before) (:assertions @counts))
                     (report-receipt
                      {:type :fail :test-var var
@@ -64,7 +67,7 @@
                 (:pass :fail :error)
                 (do (swap! counts #(-> % (update type inc) (update :assertions inc)))
                     (when (and (not= type :pass) (< (count @failures) 10))
-                      (swap! failures conj (failure event (or (:test-var event) (first t/*testing-vars*))))))
+                      (swap! failures conj (failure event (or (:test-var event) (first t/*testing-vars*) @active)))))
                 nil))
             (report [{:keys [type var] :as event}]
               (when (= :begin-test-var type)

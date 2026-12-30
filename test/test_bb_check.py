@@ -42,6 +42,7 @@ class BbCheckTests(unittest.TestCase):
                 self.assertEqual((code, status), (done.returncode, receipt['status']), done.stderr)
                 if target.endswith('/joined'):
                     self.assertEqual(1, receipt['counts']['fail'])
+                    self.assertEqual('demo-test/joined', receipt['failures'][0]['test'])
 
     def test_conflicting_exit(self):
         import sys
