@@ -904,6 +904,22 @@
        #(with-recycle-decision (with-run-limit running (fn [] (run-check! namespaces opts running)))
           (:count-check opts true))))))
 
+;; INTENT: LOOP-VANISHED-081
+;; A deleted namespace vanishes from the reload plan but require can still
+;; find its old value. Checks are serialized by runner-lock.
+(defonce ^:private previous-locals (atom #{}))
+
+(defn- check-local-inventory! [files]
+  (let [missing (->> @previous-locals
+                     (remove files)
+                     (filter (loaded-libs))
+                     (filter find-ns)
+                     (map str) sort vec)]
+    ;; Never forget the evidence on a refusal, even for direct check! calls.
+    (when (empty? missing)
+      (reset! previous-locals (set (keys files))))
+    missing))
+
 (defn- run-check! [namespaces {:keys [reload perf timings] :or {reload true} :as opts} running]
      (let [requested (mapv symbol namespaces)
            slowest-n (if (integer? (:slowest opts)) (:slowest opts) slowest-default)
@@ -923,11 +939,21 @@
                         :files files})
                      (catch Throwable t {:error t}))
            requested (vreset! running (or (:requested scanned) requested))
-           base (cond-> base (not reload) (assoc :reloaded false))]
-       (if-let [t (:error scanned)]
-         ;; A scan only reads files; nothing was loaded, so the JVM stays usable.
-         (assoc base :status "fail" :stage "dependency-scan" :error (.getMessage ^Throwable t)
+           base (cond-> base (not reload) (assoc :reloaded false))
+           missing (when-let [files (:files scanned)] (check-local-inventory! files))]
+       (cond
+         (:error scanned)
+         ;; A scan only reads files. Nothing was loaded, so the JVM stays usable.
+         (assoc base :status "fail" :stage "dependency-scan" :error (.getMessage ^Throwable (:error scanned))
                 :jvm-usable true)
+
+         (seq missing)
+         (assoc base :status "unknown" :stage "missing-namespace" :exit 2
+                :missing-namespaces missing :jvm-usable false
+                :error (str "Loaded namespaces disappeared from disk: " (str/join ", " missing)
+                            ". Restart the test JVM before trusting a pass."))
+
+         :else
          (let [targets (:targets scanned)
                ;; Explicit :reload in dependency order (curtaincall variant) rather than
                ;; handing source namespaces to the probe as focus targets (CD variant):

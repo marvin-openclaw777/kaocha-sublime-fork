@@ -135,6 +135,46 @@ class ConfiguredProbeTest(unittest.TestCase):
                     if trigger:
                         trigger.unlink()
 
+    # INTENT-TEST: LOOP-VANISHED-081
+    def test_deleted_namespace(self):
+        library = self.write('src/price.clj', '(ns price) (def amount 9)')
+        unused = self.write('src/unused.clj', '(ns unused)')
+        self.write('test/shop_test.clj', '''(ns shop-test
+          (:require [price] [clojure.test :refer [is deftest]]))
+          (deftest amount (is (= 9 price/amount)))''')
+        self.start()
+        warm = self.focus(0, 'shop-test')['generation']
+        unused.unlink()
+        self.assertEqual(warm, self.focus(0, 'shop-test')['generation'])
+        library.unlink()
+        lost = self.focus(2, 'shop-test')
+        self.assertEqual('unknown', lost['status'])
+        self.assertEqual(['price'], lost['missing-namespaces'])
+        self.assertEqual(warm, lost['generation'])
+        cold = self.focus(1, 'shop-test')
+        self.assertNotEqual(warm, cold['generation'])
+        self.assertIn('price', cold['error'])
+        library.write_text('(ns price) (def amount 9)')
+        self.focus(0, 'shop-test')
+
+    # INTENT-TEST: LOOP-VANISHED-081
+    def test_renamed_lazy_namespace(self):
+        lib = self.write('src/early.clj', '(ns early) (def value 1)')
+        caller = self.write('test/use_test.clj', '''(ns use-test (:require [clojure.test :refer [is deftest]]))
+          (deftest use-it (is (= 1 @(requiring-resolve 'early/value))))''')
+        self.start()
+        warm = self.focus(0, 'use-test')['generation']
+        lib.rename(self.root / 'src/late.clj')
+        self.write('src/late.clj', '(ns late) (def value 1)')
+        refused = self.focus(2, 'use-test')
+        self.assertEqual('missing-namespace', refused['stage'])
+        self.assertEqual(['early'], refused['missing-namespaces'])
+        self.assertFalse(refused['jvm-usable'])
+        caller.write_text(caller.read_text().replace('early/value', 'late/value'))
+        fresh = self.focus(0, 'use-test')
+        self.assertNotEqual(warm, fresh['generation'])
+        self.assertEqual(1, fresh['counts']['pass'])
+
     # INTENT-TEST: LOOP-LAZY-070
     def test_lazy_links(self):
         self.write('src/dormant.clj', '(ns dormant) (spit "unwanted" "loaded")')

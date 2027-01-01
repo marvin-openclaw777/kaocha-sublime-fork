@@ -37,3 +37,10 @@ literal edges when deriving dependency order, then filter the ordered plan
 to mandatory namespaces and live dependencies. The first call through a
 dormant helper can now see an edited shared library without initializing the
 helper during reload. Compare seeded mixed graphs against a fresh JVM.
+
+### LOOP-VANISHED-081
+
+A missing file drops out of the reload plan. Compare the previous local
+namespace names with today's scan before reload. If a missing name is
+still loaded, return unknown and let the existing taint mechanism require
+a clean JVM. A dormant optional library can disappear without a restart.
