@@ -40,7 +40,9 @@ helper during reload. Compare seeded mixed graphs against a fresh JVM.
 
 ### LOOP-VANISHED-081
 
-A missing file drops out of the reload plan. Compare the previous local
-namespace names with today's scan before reload. If a missing name is
+A missing file drops out of the reload plan. At startup, record libraries
+already loaded from local source folders. A project's user.clj can load
+them before the first check. Compare the last known local namespace names
+with today's scan before reload. If a missing name is
 still loaded, return unknown and let the existing taint mechanism require
 a clean JVM. A dormant optional library can disappear without a restart.

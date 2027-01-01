@@ -907,7 +907,15 @@
 ;; INTENT: LOOP-VANISHED-081
 ;; A deleted namespace vanishes from the reload plan but require can still
 ;; find its old value. Checks are serialized by runner-lock.
-(defonce ^:private previous-locals (atom #{}))
+(defn- local-lib? [dirs lib]
+  (let [base (str/escape (str lib) {\- \_ \. \/})]
+    (some #(.isFile ^java.io.File %)
+          (for [dir dirs ext [".clj" ".cljc"]] (io/file dir (str base ext))))))
+
+;; The JVM can load project code before its first check (a user.clj on the
+;; classpath): what is loaded from a local file now counts as seen.
+(defonce ^:private previous-locals
+  (atom (let [dirs (source-dirs)] (set (filter #(local-lib? dirs %) (loaded-libs))))))
 
 (defn- check-local-inventory! [files]
   (let [missing (->> @previous-locals

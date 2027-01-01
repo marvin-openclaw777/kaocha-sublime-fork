@@ -661,9 +661,9 @@
    :tests [:test_through_lazy :test_lazy_graphs :dormant-runtime-cycle]
    :rationale "An earlier check can load a library through another path. The first use of a new caller must see edits."}
   {:id :LOOP-VANISHED-081 :status :active
-   :ears "If a previously scanned local namespace is still loaded but absent from the current scan, the runner shall refuse the check, name it and require a clean JVM."
+   :ears "If a previously seen local namespace is still loaded but absent from the current scan, the runner shall refuse the check, name it and require a clean JVM."
    :misreadings ["The JVM forgets a library when its file disappears." "Removing an unused file always needs a restart."]
-   :boundaries ["Loaded source deleted or renamed" "Never loaded source removed" "Recovery on a new JVM"]
-   :tests [:test_deleted_namespace :test_renamed_lazy_namespace]
+   :boundaries ["Loaded at startup before the first check" "Loaded source deleted or renamed" "Never loaded source removed" "Recovery on a new JVM"]
+   :tests [:test_deleted_namespace :test_renamed_lazy_namespace :test_deleted_before_first_check]
    :rationale "A developer can ship a broken require after the last copy of its dependency survives only in memory."}
 ]}

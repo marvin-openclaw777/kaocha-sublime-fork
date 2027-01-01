@@ -175,6 +175,18 @@ class ConfiguredProbeTest(unittest.TestCase):
         self.assertNotEqual(warm, fresh['generation'])
         self.assertEqual(1, fresh['counts']['pass'])
 
+    # INTENT-TEST: LOOP-VANISHED-081
+    def test_deleted_before_first_check(self):
+        self.write('deps.edn', (self.root/'deps.edn').read_text().replace('["test"]','["test" "dev"]'))
+        self.write('dev/user.clj', '(ns user (:require [price]))')
+        library = self.write('src/price.clj', '(ns price) (def amount 9)')
+        self.write('test/shop_test.clj', """(ns shop-test
+          (:require [price] [clojure.test :refer [is deftest]]))
+          (deftest amount (is (= 9 price/amount)))""")
+        self.start()
+        library.unlink()
+        self.assertEqual(['price'], self.focus(2, 'shop-test')['missing-namespaces'])
+
     # INTENT-TEST: LOOP-LAZY-070
     def test_lazy_links(self):
         self.write('src/dormant.clj', '(ns dormant) (spit "unwanted" "loaded")')
