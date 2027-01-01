@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Run independent test namespaces on a private pool of short-lived JVMs."""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+from sublime_batch import read, results, schedule, slots
+from sublime_stats import stats_path
+
+loop = runpy.run_path(str(Path(__file__).resolve().with_name('sublime-loop')))
+
+
+def run(root, directory, aliases, handles):
+    deps = loop['library_sdeps'](main='kaocha-sublime.batch')
+    children = []
+    deadline = time.monotonic() + 900
+    # INTENT: LOOP-CANCEL-071
+    # Never raise from a handler between spawn and recording the child's PID.
+    stopping = False
+
+    def cancel(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    previous = {sig: signal.signal(sig, cancel)
+                for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+    try:
+        for i, handle in enumerate(handles):
+            if stopping:
+                return [2]
+            worker = directory / str(i)
+            worker.mkdir()
+            cmd = ['clojure', '-Sdeps', deps, '-J-Xms64m', '-J-Xmx512m',
+                   '-J-Djava.io.tmpdir=' + str(worker), '-M' + aliases + loop['LIBRARY_ALIAS'],
+                   str(directory), worker.name]
+            with (worker / 'log').open('wb') as log:
+                children.append(subprocess.Popen(cmd, cwd=root, env=dict(os.environ, TMPDIR=str(worker)),
+                                                 pass_fds=(handle,), stdin=subprocess.DEVNULL, stdout=log,
+                                                 stderr=subprocess.STDOUT, start_new_session=True))
+        for child in children:
+            while not stopping and child.poll() is None:
+                try:
+                    child.wait(timeout=min(.1, max(0, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(exc, file=sys.stderr)
+        return [2]
+    finally:
+        for child in children:
+            if child.poll() is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return [2] if stopping else [child.returncode for child in children]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, default=Path.cwd())
+    parser.add_argument('--aliases')
+    parser.add_argument('--workers', type=int, default=2)
+    parser.add_argument('--shared-workers', type=int, default=4)
+    parser.add_argument('names', metavar='NS', nargs='+')
+    args = parser.parse_args()
+    root = args.root.resolve()
+    if not (root / 'deps.edn').is_file() or min(args.workers, args.shared_workers) < 1:
+        parser.error('expected project root with deps.edn and positive worker count')
+    if any('/' in n or not loop['valid_target'](n) for n in args.names):
+        parser.error('expected namespace names')
+    cache = root / '.dev-loop/batches'
+    cache.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(dir=cache))
+    history = cache / 'times.json'
+    jobs = schedule(list(dict.fromkeys(args.names)), history)
+    (directory / 'jobs').write_text('\n'.join(jobs), encoding='utf-8')
+    with slots(stats_path().parent / 'slots', min(args.workers, len(jobs)), args.shared_workers) as handles:
+        if not handles:
+            print(json.dumps(dict(status='unknown', error='all batch workers busy', authority=False)))
+            return 2
+        codes = run(root, directory, args.aliases or loop['default_aliases'](root), handles)
+    receipt = results(directory, jobs, codes)
+    print(json.dumps(receipt))
+    times = read(history)
+    for row in receipt['results']:
+        if row['status'] != 'pass':
+            print(f"{row['status']} {row['target']}  →  test-focus {row['target']}", file=sys.stderr)
+        elif 'ms' in row:
+            times[row['target']] = row['ms']
+    tmp = directory / 'times.json'
+    tmp.write_text(json.dumps(times))
+    tmp.replace(history)
+    return {'pass': 0, 'fail': 1, 'unknown': 2}[receipt['status']]
+
+
+if __name__ == '__main__':
+    sys.exit(main())

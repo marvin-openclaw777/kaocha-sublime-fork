@@ -10,6 +10,7 @@
             [kaocha.classpath :as classpath]
             [kaocha.testable :as testable]
             [kaocha.plugin.run-receipt :as receipt]
+            [kaocha-sublime.batch :as batch]
             [kaocha-sublime.agent-test :refer [records]]
             [kaocha-sublime.candidate :as candidate]
             [kaocha-sublime.image :as image]
@@ -812,3 +813,33 @@
         (let [answer (probe-run '[configured-hook-test] cfg)]
           (is (= exit (:exit answer)) (str (:error answer)))
           (is (= log @*configured-hook-log*)))))))
+
+;; INTENT-TEST: LOOP-JOINED-065
+(deftest joined-callback-fails-probe
+  (doseq [[n callback] [['thread-probe-test "(doto (Thread. (fn [] (is false))) .start .join)"]
+                        ['future-probe-test "@(future (is false))"]]]
+    (let [cfg (nested-fixture n "" (str "(do " callback " true)"))
+          answer (probe-run [n] cfg)
+          r (some-> (:path answer) slurp clojure.edn/read-string)]
+      (is (= 1 (:exit answer)) (str n))
+      (is (= {:pass 1 :fail 1 :assertions 2} (select-keys (:totals r) [:pass :fail :assertions])))
+      (is (= 1 (count (:failures r))))
+      (is (= :fail (get-in r [:tests 0 :outcome]))))))
+
+;; INTENT-TEST: LOOP-DISPATCH-066
+(deftest pulls-next-job
+  (let [dir (temp-dir)
+        jobs (mapv #(str "example-" % "-test") (range 20))
+        started (promise)
+        release (promise)
+        slow (future (batch/drain! dir jobs (fn [n] (deliver started n) (deref release 5000 nil)
+                                              {:worker "slow"})))]
+    (try
+      (is (= (first jobs) (deref started 3000 nil)))
+      (batch/drain! dir jobs (fn [_] {:worker "fast"}))
+      (finally (deliver release true)))
+    @slow
+    (doseq [[i job] (map-indexed vector jobs)]
+      (let [result (json/read-str (slurp (io/file dir (str i ".json"))))]
+        (is (= job (result "target")))
+        (is (= (if (zero? i) "slow" "fast") (result "worker")))))))

@@ -600,4 +600,64 @@
    :boundaries ["Git environment and argv" "Invalid path and content bytes" "Missing and oversized blobs" "Dot scopes" "Directory-only writes"]
    :tests [:git-environment-allowlist :replacement-objects-ignored :invalid-index-paths :invalid-blob-utf8 :untracked-does-not-affect-check :missing-index-blob :large-index-blob :dot-directory-scopes :snapshot-detects-empty-directory :report-line-shapes :visible-advisories-preserve-verdict :advisory-uses-configured-dirs :untracked-advisory-failure]
    :rationale "Restrict uncontrolled input and use Git primitives; fail closed without worktree-dependent verdicts."}
+  {:id :LOOP-BB-EXIT-063 :status :active
+   :ears "When a bb check finishes the child shall exit 0 for pass, 1 for fail and 2 for unknown and the parent shall reject inconsistent evidence."
+   :misreadings ["A JSON file alone proves a pass."]
+   :boundaries ["Isolated processes and joined callbacks"]
+   :tests [:test_worker_exit :test_conflicting_exit :test_explicit_classpath]
+   :rationale "A shell must see the same failures as the receipt."}
+  {:id :LOOP-DYNAMIC-064 :status :active
+   :ears "When a project uses literal require or requiring-resolve calls, affected selection and warm reload shall follow their local dependencies transitively."
+   :misreadings ["Runtime links replace declared dependencies."]
+   :boundaries ["Computed calls widen selection. Aliases and higher-order calls are outside the literal scan."]
+   :tests [:runtime-links :reloads-literal-target]
+   :rationale "A focused run can otherwise test stale code."}
+  {:id :LOOP-JOINED-065 :status :active
+   :ears "When a joined Java callback reports a failure during a serial probe the test counts and exit shall reflect that failure."
+   :misreadings ["Reporting to stderr is sufficient."]
+   :boundaries ["From begin-test-var until end-test-var"]
+   :tests [:joined-callback-fails-probe]
+   :rationale "Raw Java threads do not inherit Kaocha history or clojure.test counters."}
+  {:id :LOOP-DISPATCH-066 :status :active
+   :ears "When workers share a manifest each namespace shall be claimed at most once by the next free worker and produce an indexed outcome."
+   :misreadings ["A process exit proves every job ran."]
+   :boundaries ["One local filesystem and private worker directories."]
+   :tests [:pulls-next-job]
+   :rationale "A slow namespace should not pin a whole shard."}
+  {:id :LOOP-BATCH-067 :status :active
+   :ears "When test-batch runs named namespaces it shall start the slowest known jobs first and reject missing, mismatched or failed results and abnormal worker exits."
+   :misreadings ["A timing history defines the test set."]
+   :boundaries ["Explicit targets and opt-in JVM pool."]
+   :tests [:test_schedule :test_results :test_native_batch]
+   :rationale "Keep workers busy without losing evidence of scope."}
+  {:id :LOOP-SLOTS-068 :status :active
+   :ears "When concurrent batches use the same state directory and shared limit, the total number of reserved JVMs shall stay within it."
+   :misreadings ["Other launchers also participate."]
+   :boundaries ["Advisory locks, held by the parent until workers stop."]
+   :tests [:test_worker_slots]
+   :rationale "Several agents need timely feedback at once."}
+  {:id :LOOP-COMPUTED-069 :status :active
+   :ears "When a call computes its target, affected selection shall include the caller and its dependents for every source change."
+   :misreadings ["One computed call forces the full suite."]
+   :boundaries ["Literal calls and computed arguments of direct calls."]
+   :tests [:runtime-links]
+   :rationale "A generic reload helper makes every other edit expensive if selection gives up."}
+  {:id :LOOP-CANCEL-071 :status :active
+   :ears "When test-batch receives TERM, HUP or INT it shall stop its worker groups and return nonzero. A live worker shall retain its slot after a hard kill of the launcher."
+   :misreadings ["Only the parent needs to hold a slot."]
+   :boundaries ["Local POSIX file locks and workers inheriting their descriptor through exec."]
+   :tests [:test_batch_cancellation]
+   :rationale "Agent timeouts must not let successive batches exceed the shared budget."}
+  {:id :LOOP-LAZY-070 :status :active
+   :ears "When reloading a literal runtime dependency the runner shall leave unloaded targets to the application and refresh loaded ones before their callers."
+   :misreadings ["Finding a link obliges the runner to load its target."]
+   :boundaries ["Static dependencies and explicitly named targets remain mandatory."]
+   :tests [:test_lazy_links :reloads-literal-target]
+   :rationale "Optional code may have unavailable dependencies and observable initialization."}
+  {:id :LOOP-THROUGH-080 :status :active
+   :ears "When a literal link reaches a live dependency through dormant code, a warm check shall refresh the live dependency before use and leave dormant initialization to the application."
+   :misreadings ["An unloaded library implies its dependencies are unloaded."]
+   :boundaries ["Mixed static and literal paths. Static dependencies of the requested roots are mandatory. Runtime cycles preserve static order."]
+   :tests [:test_through_lazy :test_lazy_graphs :dormant-runtime-cycle]
+   :rationale "An earlier check can load a library through another path. The first use of a new caller must see edits."}
 ]}

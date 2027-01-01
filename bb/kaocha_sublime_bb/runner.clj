@@ -44,13 +44,16 @@
         failures (atom [])
         ;; INTENT: LOOP-BB-PARITY-046
         evidence (atom [])
+        active (atom nil)
         before (volatile! {})]
     (letfn [(report-receipt [{:keys [type var] :as event}]
               (case type
-                :begin-test-var (do (vreset! before @counts)
+                :begin-test-var (do (reset! active var)
+                                    (vreset! before @counts)
                                     (swap! counts update :tests inc))
                 :end-test-var
                 (do
+                  (reset! active nil)
                   (when (= (:assertions @before) (:assertions @counts))
                     (report-receipt
                      {:type :fail :test-var var
@@ -64,29 +67,31 @@
                 (:pass :fail :error)
                 (do (swap! counts #(-> % (update type inc) (update :assertions inc)))
                     (when (and (not= type :pass) (< (count @failures) 10))
-                      (swap! failures conj (failure event (or (:test-var event) (first t/*testing-vars*))))))
+                      (swap! failures conj (failure event (or (:test-var event) (first t/*testing-vars*) @active)))))
                 nil))
             (report [{:keys [type var] :as event}]
               (when (= :begin-test-var type)
                 (swap! executed conj var))
               (report-receipt event))]
-      (binding [t/*report-counters* (ref t/*initial-report-counters*)
-                t/report report]
-        (doseq [vars (vals groups)]
-          (try (t/test-vars (distinct vars))
-               (catch Throwable e
-                 (report {:type :error :actual e :message "Uncaught fixture exception"}))))))
+      ;; One process per selection. Joined Java threads lack the test thread's bindings.
+      (with-redefs [t/report report]
+        (binding [t/*report-counters* (ref t/*initial-report-counters*)]
+          (doseq [vars (vals groups)]
+            (try (t/test-vars (distinct vars))
+                 (catch Throwable e
+                   (report {:type :error :actual e :message "Uncaught fixture exception"})))))))
     (let [{:keys [tests fail error]} @counts
           empty-targets (keep (fn [[n vars]] (when (empty? vars) (str n))) groups)
           unexecuted (map test-id (set/difference selected @executed))
           missing (seq (take 10 (sort (concat empty-targets unexecuted))))
+          complete? (and (not missing) (= tests (count selected) (count @evidence)))
           status (cond (pos? (+ fail error)) "fail"
-                       (or missing (zero? tests)) "unknown"
+                       (or (not complete?) (zero? tests)) "unknown"
                        :else "pass")]
       (cond-> {:status status :counts @counts :failures @failures
                :tests (vec (sort (map test-id @executed)))
                :test-evidence @evidence
-               :test-evidence-complete (and (not missing) (= tests (count selected) (count @evidence)))
+               :test-evidence-complete complete?
                :failures-omitted (- (+ fail error) (count @failures))}
         (not= status "pass") (assoc :stage "run")
         (zero? tests) (assoc :error "No tests ran")
@@ -108,4 +113,5 @@
 
 (defn -main [_ result-file & targets]
   (let [result (binding [*out* *err*] (check targets))]
-    (spit result-file (json/generate-string result))))
+    (spit result-file (json/generate-string result))
+    (System/exit (case (:status result) "pass" 0 "fail" 1 2))))

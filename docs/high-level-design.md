@@ -85,3 +85,15 @@ Ordered: when two conflict, the higher one wins.
 - `docs/SETUP.md` — adoption, agent rules (§13), pitfalls and recipes (§14).
 - `docs/intent/registry.edn` — the requirement layer (EARS, append-only).
 - `docs/intent/<topic>/` — design documents for features that need design before code.
+
+### Parallel feedback
+
+A faster run earns trust one requested target at a time. Include literal runtime
+dependencies in the graph and require evidence of execution for every green result.
+A private pool can share pending work without sharing a warm image with the editor.
+
+Keep optional features lazy during development. A batch that stops early
+must keep accounting for its workers until they have exited.
+
+A warm JVM may have loaded a helper through another test. Its callers need the
+current definition even when this particular path has never run before.

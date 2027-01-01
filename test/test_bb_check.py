@@ -18,6 +18,41 @@ RECEIPT_KEYS = {
 
 
 class BbCheckTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('bb'), 'requires bb')
+    def test_explicit_classpath(self):
+        for case, code in [('one', 0), ('red', 1), ('crash', 2)]:
+            check = self.run_tool(BIN / 'bb-test', '-cp', '.', 'demo-test/' + case)
+            self.assertEqual(code, check.returncode, check.stderr)
+            self.assertFalse(json.loads(check.stdout)['authority'])
+            self.assertEqual('jvm evidence\n', self.latest.read_text())
+
+    # INTENT-TEST: LOOP-BB-EXIT-063
+    @unittest.skipUnless(shutil.which('bb'), 'requires bb')
+    def test_worker_exit(self):
+        with (self.root / 'demo_test.clj').open('a') as source:
+            source.write('(deftest joined (is true) (doto (Thread. (fn [] (is false))) .start .join))')
+        result = self.root / 'receipt.json'
+        for target, code, status in [('demo-test/red', 1, 'fail'), ('demo-test/one', 0, 'pass'),
+                                     ('missing-ns', 2, 'unknown'), ('demo-test/joined', 1, 'fail')]:
+            with self.subTest(target=target):
+                result.unlink(missing_ok=True)
+                done = self.run_tool('bb', '--classpath', os.pathsep.join([str(BIN.parent / 'bb'), '.']),
+                                     '-m', 'kaocha-sublime-bb.runner', '--result-file', str(result), target)
+                receipt = json.loads(result.read_text())
+                self.assertEqual((code, status), (done.returncode, receipt['status']), done.stderr)
+                if target.endswith('/joined'):
+                    self.assertEqual(1, receipt['counts']['fail'])
+                    self.assertEqual('demo-test/joined', receipt['failures'][0]['test'])
+
+    def test_conflicting_exit(self):
+        import sys
+        with patch.object(sys, 'path', [str(BIN), *sys.path]):
+            import sublime_bb
+        for status, code in [('fail', 0), ('pass', 1), ('pass', 0)]:
+            program = f'import sys;open(sys.argv[2],"w").write(\'{json.dumps({"status": status})}\');sys.exit({code})'
+            with self.assertRaises(sublime_bb.CensusError):
+                sublime_bb.run_check([sys.executable, '-c', program], self.root, [], 5, subprocess.DEVNULL)
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)

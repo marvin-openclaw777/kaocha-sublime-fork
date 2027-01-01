@@ -2,6 +2,8 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [clojure.tools.namespace.track :as track]
+            [kaocha-sublime.dynamic :as dynamic]
             [kaocha-sublime.reload :as reload]
             [kaocha-sublime.runner :as runner]))
 
@@ -1015,3 +1017,30 @@
         (swap! activity assoc :max-check-minutes 0)
         (is (= :passed (run 1800001)))
         (is (= 1 (count @stopped)))))))
+
+;; INTENT-TEST: LOOP-DYNAMIC-064
+(deftest reloads-literal-target
+  (let [v (requiring-resolve 'kaocha-sublime.runner-fixture/not-a-test)]
+    (try
+      (alter-var-root v (constantly :stale))
+      ;; Exercise reload under the current check. Starting a second check!
+      ;; here would try to take the same warm JVM's file lock twice.
+      (let [targets ["kaocha-sublime.dynamic-fixture/missing"]
+            r (#'runner/run-check! targets {} (volatile! targets))]
+        (is (= "focus" (:stage r)))
+        (is (= ["kaocha-sublime.runner-fixture" "kaocha-sublime.dynamic-fixture"]
+               (:reload-targets r)))
+        (is (= 1 @(requiring-resolve 'kaocha-sublime.dynamic-fixture/captured))))
+      (finally (alter-var-root v (constantly 1))))))
+
+;; INTENT-TEST: LOOP-THROUGH-080
+(deftest dormant-runtime-cycle
+  (let [deps '{root-test #{} asleep #{} bridge #{clojure.string} clojure.string #{}}
+        files (zipmap (keys deps) (keys deps))
+        tracker (track/add (track/tracker) deps)]
+    ;; Two dormant hops and a back edge. The live helper must precede the
+    ;; requested root, and the static edge must win over the runtime cycle.
+    (with-redefs [dynamic/links '{root-test #{asleep} asleep #{bridge} clojure.string #{asleep}}]
+      (let [[required order] (#'runner/reload-plan tracker files '[root-test] true)]
+        (is (= '[clojure.string root-test] (filterv required order)))
+        (is (< (.indexOf (vec order) 'clojure.string) (.indexOf (vec order) 'bridge)))))))

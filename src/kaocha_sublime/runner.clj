@@ -27,6 +27,7 @@
    [kaocha.config :as config]
    [kaocha.testable :as testable]
    [kaocha-sublime.agent :as agent]
+   [kaocha-sublime.dynamic :as dynamic]
    [kaocha-sublime.probe :as probe]
    [kaocha-sublime.reload :as reload]
    [kaocha-sublime.stale :as stale]
@@ -846,10 +847,42 @@
                                  (if (.startsWith p root) (str (.relativize root p)) %)))))
             entries))))
 
+;; INTENT: LOOP-DYNAMIC-064
+;; INTENT: LOOP-LAZY-070
+;; INTENT: LOOP-THROUGH-080
+(defn- reload-plan [tracker files requested reload?]
+  (let [initial (::track/deps tracker)
+        loaded (when reload? (loaded-libs))
+        roots (set requested)]
+    (loop [graph initial, pending (vec roots), seen #{}]
+      (if-let [n (peek pending)]
+        (if (or (seen n) (not (files n)))
+          (recur graph (pop pending) (conj seen n))
+          (let [links (when reload?
+                        (filter files (dynamic/links (files n))))
+                ;; A runtime cycle cannot change the mandatory static order.
+                g (reduce (fn [g link]
+                            (if (or (= n link) (dependency/depends? g link n))
+                              g (dependency/depend g n link)))
+                          graph (sort links))]
+            (recur g (into (into (pop pending) links) (dependency/immediate-dependencies initial n))
+                   (conj seen n))))
+        (let [;; An unloaded caller may lead to a helper loaded by a different test.
+              ;; Walk and order the whole graph. Only live libraries and mandatory
+              ;; static dependencies of active roots should actually initialize.
+              active (if reload?
+                       (into roots (filter #(and (files %) (loaded %) (find-ns %))) seen)
+                       roots)
+              required (if initial
+                         (into active (dependency/transitive-dependencies-set initial active))
+                         active)
+              order (::track/load tracker)]
+          [required (if (identical? initial graph) order (sort (dependency/topo-comparator graph) order))])))))
+
 (declare run-check!)
 
 (defn check!
-  "Reload the declared dependency closure of the requested namespaces, then run
+  "Reload declared and literal runtime dependencies of the requested namespaces, then run
   exactly those targets through the Sublime probe. A target is a namespace
   (\"my.app-test\") or one test var (\"my.app-test/adds\"); a var's namespace is
   reloaded as if it were named.
@@ -877,18 +910,17 @@
            base {:image-identity "unknown" :mode "development-probe"}
            scanned (try
                      (let [tracker (scan/scan-dirs (track/tracker) (source-dirs))
-                           graph (::track/deps tracker)
                            filemap (:clojure.tools.namespace.file/filemap tracker)
                            requested (if (and perf (empty? requested)) (test-namespaces filemap) requested)
                            requested-ns (vec (distinct (map #(symbol (or (namespace %) (name %))) requested)))
-                           closure (into (set requested-ns)
-                                         (mapcat #(dependency/transitive-dependencies graph %) requested-ns))
-                           ordered-ns (filterv (set requested-ns) (::track/load tracker))]
-                       {:targets (if reload (filterv closure (::track/load tracker)) [])
+                           files (into {} (map (fn [[f ns]] [ns f])) filemap)
+                           [closure order] (reload-plan tracker files requested-ns reload)
+                           ordered-ns (filterv (set requested-ns) order)]
+                       {:targets (if reload (filterv closure order) [])
                         :closure closure
                         :requested requested
                         :requested-reload (into ordered-ns (remove (set ordered-ns)) requested-ns)
-                        :files (into {} (map (fn [[f ns]] [ns f])) filemap)})
+                        :files files})
                      (catch Throwable t {:error t}))
            requested (vreset! running (or (:requested scanned) requested))
            base (cond-> base (not reload) (assoc :reloaded false))]
